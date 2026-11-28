@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +23,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
+	"github.com/cedar2025/xboard-node/internal/health"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
@@ -36,6 +39,7 @@ type Service struct {
 	source       controlplane.Source
 	sink         controlplane.Sink
 	kernel       kernel.Kernel
+	healthReg    *health.Registry
 	tracker      *tracker.Tracker
 	limiter      *limiter.Limiter
 	speedTracker *limiter.SpeedTracker
@@ -48,7 +52,9 @@ type Service struct {
 	nodeLog *nlog.NodeLog
 
 	// appliedState tracks the configuration and users that are currently
-	// successfully running in the kernel.
+	// successfully running in the kernel. appliedMu guards it: the
+	// AUTOHEAL collector reads it from its own goroutine (M-13 race fix).
+	appliedMu    sync.RWMutex
 	appliedState struct {
 		Config *model.NodeSpec
 		Users  []model.UserSpec
@@ -207,6 +213,41 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		s.tracker.EnablePersistence(filepath.Join(dir, name))
 	}
 	return s
+}
+
+// SetHealthRegistry attaches the machine-level SB-AUTOHEAL H0 health
+// registry (report-only; see internal/health).
+func (s *Service) SetHealthRegistry(reg *health.Registry) {
+	s.healthReg = reg
+}
+
+// HealthInfo snapshots this node's instance for the AUTOHEAL collector,
+// built from the currently APPLIED config (never the desired one).
+func (s *Service) HealthInfo() (health.InstanceInfo, bool) {
+	s.appliedMu.RLock()
+	cfg := s.appliedState.Config
+	s.appliedMu.RUnlock()
+	if cfg == nil {
+		return health.InstanceInfo{NodeID: s.cfg.Panel.NodeID, ConfigApplied: false}, true
+	}
+	host := cfg.ListenIP
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	proto := strings.ToLower(cfg.Protocol)
+	udp := proto == "hysteria" || proto == "hysteria2" || proto == "tuic"
+	tlsInbound := cfg.AutoTLS || cfg.CertConfig != nil || cfg.TLS > 0 ||
+		proto == "anytls" || proto == "trojan"
+	return health.InstanceInfo{
+		NodeID:     s.cfg.Panel.NodeID,
+		// ConfigApplied only states the kernel accepted this config.
+		// Liveness (Alive) is MEASURED by the collector's loopback check,
+		// never inferred from the presence of an applied config (M-13).
+		ConfigApplied: true,
+		ListenAddr: net.JoinHostPort(host, strconv.Itoa(cfg.ServerPort)),
+		TLS:        tlsInbound,
+		UDP:        udp,
+	}, true
 }
 
 func (s *Service) Run(ctx context.Context) error {
@@ -873,8 +914,10 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	if renewal != 0 && tls.HasCert() {
 		s.cert.ConfirmRenewal(renewal)
 	}
+	s.appliedMu.Lock()
 	s.appliedState.Config = nc
 	s.appliedState.Users = users
+	s.appliedMu.Unlock()
 
 	// Initialize node logger on first successful start
 	if s.nodeLog == nil {
@@ -1033,7 +1076,9 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 	s.applyRemoteOverrides(ctx, candidate)
 	if len(s.lastUsers) == 0 {
 		s.kernel.Stop()
+		s.appliedMu.Lock()
 		s.appliedState.Users = nil
+		s.appliedMu.Unlock()
 	} else {
 		reloaded := false
 		if s.kernel.IsRunning() {
@@ -1059,9 +1104,13 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 			}
 			return false
 		}
+		s.appliedMu.Lock()
 		s.appliedState.Users = s.lastUsers
+		s.appliedMu.Unlock()
 	}
+	s.appliedMu.Lock()
 	s.appliedState.Config = candidate
+	s.appliedMu.Unlock()
 	s.metricsMu.Lock()
 	s.lastConfig = candidate
 	s.metricsMu.Unlock()
