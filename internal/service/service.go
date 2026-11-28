@@ -9,11 +9,9 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,7 +21,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/health"
+	"github.com/cedar2025/xboard-node/internal/diagnostics"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
@@ -39,7 +37,7 @@ type Service struct {
 	source       controlplane.Source
 	sink         controlplane.Sink
 	kernel       kernel.Kernel
-	healthReg    *health.Registry
+	diag         *diagnostics.Collector
 	tracker      *tracker.Tracker
 	limiter      *limiter.Limiter
 	speedTracker *limiter.SpeedTracker
@@ -52,9 +50,7 @@ type Service struct {
 	nodeLog *nlog.NodeLog
 
 	// appliedState tracks the configuration and users that are currently
-	// successfully running in the kernel. appliedMu guards it: the
-	// AUTOHEAL collector reads it from its own goroutine (M-13 race fix).
-	appliedMu    sync.RWMutex
+	// successfully running in the kernel.
 	appliedState struct {
 		Config *model.NodeSpec
 		Users  []model.UserSpec
@@ -68,6 +64,29 @@ type Service struct {
 	lastConfigHash   string     // hash of full config for change detection
 	pullBackoff      apiBackoff // backoff for panel pull failures
 	pushBackoff      apiBackoff // backoff for panel push failures
+
+	// N1-12 UDP-1 (E): config-apply debounce state (see reload_sched.go).
+	// debounceWindow is zero in tests (applies are immediate) and set to
+	// reloadDebounceWindow by newService in production.
+	debounceWindow time.Duration
+	applyMu        sync.Mutex
+	pendingApply   *pendingConfigApply
+	applyTimer     *time.Timer
+	// debouncedApplyCh delivers a fired debounced apply back to the
+	// event loop (runEvents), which is the only goroutine allowed to
+	// execute it (F1: the debounce timer must never run applyConfigNow
+	// itself — service apply state is event-loop-owned, unsynchronized).
+	debouncedApplyCh       chan *pendingConfigApply
+	// applyEpoch is the config-intent generation (LOG-1-R1 M-01),
+	// guarded by applyMu. It advances on every store, cancel and
+	// superseding apply; a fired debounced snapshot is executed only
+	// while its epoch is still current.
+	applyEpoch             uint64
+	lastTLSHash            string // TLS material hash at the last successful apply
+	reloadSkippedUnchanged atomic.Uint64
+	reloadCoalesced        atomic.Uint64
+	reloadSecurityBypass   atomic.Uint64
+	reloadStaleDropped     atomic.Uint64
 
 	// pushDone is owned by the event loop. The sender closes it after committing its result.
 	pushDone   chan struct{}
@@ -187,17 +206,19 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	st := limiter.NewSpeedTracker(l)
 
 	s := &Service{
-		cfg:          cfg,
-		source:       cp,
-		sink:         cp,
-		kernel:       k,
-		tracker:      tracker.New(),
-		limiter:      l,
-		speedTracker: st,
-		cert:         certMgr,
-		wsEvents:     make(chan controlplane.Event, 16),
-		wsStatusCh:   make(chan controlplane.StatusChange, 4),
-		pullResults:  make(chan pullResult, 1),
+		cfg:              cfg,
+		source:           cp,
+		sink:             cp,
+		kernel:           k,
+		tracker:          tracker.New(),
+		limiter:          l,
+		speedTracker:     st,
+		cert:             certMgr,
+		wsEvents:         make(chan controlplane.Event, 16),
+		wsStatusCh:       make(chan controlplane.StatusChange, 4),
+		pullResults:      make(chan pullResult, 1),
+		debouncedApplyCh: make(chan *pendingConfigApply, 1),
+		debounceWindow:   reloadDebounceWindow,
 	}
 
 	// SB-TA-010: persist the unacknowledged traffic batch so a
@@ -215,39 +236,17 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	return s
 }
 
-// SetHealthRegistry attaches the machine-level SB-AUTOHEAL H0 health
-// registry (report-only; see internal/health).
-func (s *Service) SetHealthRegistry(reg *health.Registry) {
-	s.healthReg = reg
+func (s *Service) SetDiagnostics(collector *diagnostics.Collector) {
+	if kernel, ok := s.kernel.(*singbox.SingBox); ok {
+		s.diag = collector
+		kernel.SetDiagnostics(collector)
+	}
 }
 
-// HealthInfo snapshots this node's instance for the AUTOHEAL collector,
-// built from the currently APPLIED config (never the desired one).
-func (s *Service) HealthInfo() (health.InstanceInfo, bool) {
-	s.appliedMu.RLock()
-	cfg := s.appliedState.Config
-	s.appliedMu.RUnlock()
-	if cfg == nil {
-		return health.InstanceInfo{NodeID: s.cfg.Panel.NodeID, ConfigApplied: false}, true
+func (s *Service) updateDiagnosticsGeneration() {
+	if s.diag != nil {
+		s.diag.SetGeneration(s.appliedConfigRevision)
 	}
-	host := cfg.ListenIP
-	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
-	}
-	proto := strings.ToLower(cfg.Protocol)
-	udp := proto == "hysteria" || proto == "hysteria2" || proto == "tuic"
-	tlsInbound := cfg.AutoTLS || cfg.CertConfig != nil || cfg.TLS > 0 ||
-		proto == "anytls" || proto == "trojan"
-	return health.InstanceInfo{
-		NodeID:     s.cfg.Panel.NodeID,
-		// ConfigApplied only states the kernel accepted this config.
-		// Liveness (Alive) is MEASURED by the collector's loopback check,
-		// never inferred from the presence of an applied config (M-13).
-		ConfigApplied: true,
-		ListenAddr: net.JoinHostPort(host, strconv.Itoa(cfg.ServerPort)),
-		TLS:        tlsInbound,
-		UDP:        udp,
-	}, true
 }
 
 func (s *Service) Run(ctx context.Context) error {
@@ -265,6 +264,20 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 		return fmt.Errorf("cert manager: %w", err)
 	}
 	defer s.cert.Stop()
+	defer s.cancelPendingApply()
+
+	if s.diag != nil {
+		diagCtx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.diag.Run(diagCtx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 
 	// Handshake: get WS config + initial data in one call
 	if err := s.initialSetup(ctx); err != nil {
@@ -300,6 +313,7 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 }
 
 func (s *Service) runEvents(ctx context.Context, trackTicker, reportTicker, pullTicker, deviceReportTicker, wsDiscoveryTicker *time.Ticker) error {
+	debouncedApplyCh := s.debouncedApplyChannel()
 	renewalTicker := time.NewTicker(time.Second)
 	defer renewalTicker.Stop()
 	defer func() {
@@ -357,6 +371,12 @@ func (s *Service) runEvents(ctx context.Context, trackTicker, reportTicker, pull
 		case event := <-s.wsEvents:
 			s.checkWSDrops(ctx)
 			s.handleWSEvent(ctx, event)
+
+		case pending := <-debouncedApplyCh:
+			// F1: a fired debounced apply executes here, on the event
+			// loop goroutine — never on the timer goroutine — so
+			// applyConfigNow stays serialized with every other apply.
+			s.handleDebouncedApply(pending)
 		}
 	}
 }
@@ -411,6 +431,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 		return fmt.Errorf("apply initial configuration")
 	}
 	s.appliedConfigRevision, s.appliedUserRevision = bootstrap.ConfigRevision, bootstrap.UserRevision
+	s.updateDiagnosticsGeneration()
 	nlog.Core().Info("initial snapshot ready", "protocol", bootstrap.Config.Protocol,
 		"port", bootstrap.Config.ServerPort, "users", len(bootstrap.Users))
 	s.markMailboxReadyAndDrain(ctx)
@@ -679,6 +700,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			return
 		}
 		s.appliedConfigRevision = event.StateRevision
+		s.updateDiagnosticsGeneration()
 		s.wsConfigBaseline = event.Session
 
 	case controlplane.EventSyncUsers:
@@ -823,6 +845,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		s.polledConfigRevision = result.configRevision
 		if result.config != nil {
 			s.appliedConfigRevision = result.panelConfigRevision
+			s.updateDiagnosticsGeneration()
 		}
 	}
 	if usersApplied {
@@ -914,10 +937,8 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	if renewal != 0 && tls.HasCert() {
 		s.cert.ConfirmRenewal(renewal)
 	}
-	s.appliedMu.Lock()
 	s.appliedState.Config = nc
 	s.appliedState.Users = users
-	s.appliedMu.Unlock()
 
 	// Initialize node logger on first successful start
 	if s.nodeLog == nil {
@@ -1059,8 +1080,10 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 	return out
 }
 
-// applyConfig publishes the config and hash only after kernel confirmation.
-func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, hash string, users []model.UserSpec) bool {
+// applyConfigNow publishes the config and hash only after kernel confirmation.
+// Callers go through applyConfig (reload_sched.go), which adds the
+// unchanged-skip, the ordinary-change debounce and the security bypass.
+func (s *Service) applyConfigNow(ctx context.Context, candidate *model.NodeSpec, hash string, users []model.UserSpec) bool {
 	if hash == s.lastConfigHash && !s.configNeedsApply {
 		return true
 	}
@@ -1076,9 +1099,7 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 	s.applyRemoteOverrides(ctx, candidate)
 	if len(s.lastUsers) == 0 {
 		s.kernel.Stop()
-		s.appliedMu.Lock()
 		s.appliedState.Users = nil
-		s.appliedMu.Unlock()
 	} else {
 		reloaded := false
 		if s.kernel.IsRunning() {
@@ -1104,17 +1125,14 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 			}
 			return false
 		}
-		s.appliedMu.Lock()
 		s.appliedState.Users = s.lastUsers
-		s.appliedMu.Unlock()
 	}
-	s.appliedMu.Lock()
 	s.appliedState.Config = candidate
-	s.appliedMu.Unlock()
 	s.metricsMu.Lock()
 	s.lastConfig = candidate
 	s.metricsMu.Unlock()
 	s.lastConfigHash = hash
+	s.lastTLSHash = tlsMaterialHash(s.cert.TLSCert())
 	s.configNeedsApply = false
 	return true
 }
@@ -1278,6 +1296,14 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	m["speed_limiter"] = map[string]interface{}{
 		"has_limits":    s.speedTracker.HasLimits(),
 		"limited_users": s.speedTracker.LimitedUserCount(),
+	}
+
+	// N1-12 UDP-1 (E): reload scheduling counters — skipped unchanged
+	// applies, coalesced ordinary reloads, security bypasses.
+	m["reload_scheduling"] = map[string]interface{}{
+		"skipped_unchanged": s.reloadSkippedUnchanged.Load(),
+		"coalesced":         s.reloadCoalesced.Load(),
+		"security_bypass":   s.reloadSecurityBypass.Load(),
 	}
 
 	// GC metrics.

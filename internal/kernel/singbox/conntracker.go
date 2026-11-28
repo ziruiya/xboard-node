@@ -16,6 +16,7 @@ import (
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
 
+	"github.com/cedar2025/xboard-node/internal/diagnostics"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -150,11 +151,12 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Close callback to decrement IP refcounts
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
-	traffic *trafficCounters
-	usersMu sync.RWMutex
-	users   map[int]*userStats // userID → stats
-	uuidMap map[string]int     // UUID → userID (for lookup in RoutedConnection)
-	connMap map[string]connRef // connID → live connection
+	diagnostics *diagnostics.Collector
+	traffic     *trafficCounters
+	usersMu     sync.RWMutex
+	users       map[int]*userStats // userID → stats
+	uuidMap     map[string]int     // UUID → userID (for lookup in RoutedConnection)
+	connMap     map[string]connRef // connID → live connection
 
 	idCounter atomic.Int64
 
@@ -265,12 +267,21 @@ func (t *ConnTracker) RoutedConnection(
 	us := t.users[uid]
 	t.usersMu.RUnlock()
 
+	target := metadata.Destination.Addr
+	if !target.IsValid() && len(metadata.DestinationAddresses) > 0 {
+		target = metadata.DestinationAddresses[0]
+	}
+	diagnostic := t.diagnostics.Open(uid, metadata.Source.Addr, target, false)
+
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
 					"user_id", uid, "ip", sourceIP, "limit", limit)
+				// Local policy rejection before any outbound setup was
+				// attempted: not a connect error.
+				diagnostic.Close(false)
 				conn.Close()
 				return conn
 			}
@@ -290,14 +301,15 @@ func (t *ConnTracker) RoutedConnection(
 	}
 
 	tracked := &trackedConn{
-		Conn:     conn,
-		tracker:  t,
-		us:       us,
-		userID:   uid,
-		connID:   connID,
-		sourceIP: sourceIP,
-		limiter:  lim,
-		ctx:      ctx,
+		Conn:       conn,
+		tracker:    t,
+		us:         us,
+		userID:     uid,
+		connID:     connID,
+		sourceIP:   sourceIP,
+		limiter:    lim,
+		ctx:        ctx,
+		diagnostic: diagnostic,
 	}
 	if !t.registerConn(uuid, uid, connID, tracked) {
 		tracked.Close()
@@ -319,12 +331,21 @@ func (t *ConnTracker) RoutedPacketConnection(
 	us := t.users[uid]
 	t.usersMu.RUnlock()
 
+	target := metadata.Destination.Addr
+	if !target.IsValid() && len(metadata.DestinationAddresses) > 0 {
+		target = metadata.DestinationAddresses[0]
+	}
+	diagnostic := t.diagnostics.Open(uid, metadata.Source.Addr, target, true)
+
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
 		if limit, hasLimit := (*dlf)(uuid); hasLimit {
 			if t.checkDeviceGate(us, uid, sourceIP, limit) {
 				nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
 					"user_id", uid, "ip", sourceIP, "limit", limit)
+				// Local policy rejection before any outbound setup was
+				// attempted: not a connect error.
+				diagnostic.Close(false)
 				conn.Close()
 				return conn
 			}
@@ -351,6 +372,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
+		diagnostic: diagnostic,
 	}
 	if !t.registerConn(uuid, uid, connID, tracked) {
 		tracked.Close()
@@ -618,6 +640,7 @@ func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
 }
 
 type trackedConn struct {
+	diagnostic *diagnostics.Session
 	net.Conn
 	tracker   *ConnTracker
 	us        *userStats // per-user stats (upload/download atomics + IP tracking)
@@ -628,6 +651,50 @@ type trackedConn struct {
 	ctx       context.Context
 	closeOnce sync.Once
 	closeErr  error
+	// setupFailed is set by HandshakeFailure (kernel-signaled outbound
+	// setup failure) and cleared by HandshakeSuccess. Close passes it to
+	// the diagnostic session as the connect-error signal.
+	setupFailed atomic.Bool
+}
+
+// Compile-time guarantees that the kernel's handshake callbacks reach us:
+// sing-box's connection manager type-asserts the routed connection to
+// these interfaces (N.CloseOnHandshakeFailure /
+// N.ReportConnHandshakeSuccess in route/conn.go).
+var (
+	_ N.HandshakeFailure = (*trackedConn)(nil)
+	_ N.HandshakeSuccess = (*trackedConn)(nil)
+	_ N.HandshakeFailure = (*trackedPacketConn)(nil)
+	_ N.HandshakeSuccess = (*trackedPacketConn)(nil)
+)
+
+// HandshakeFailure implements N.HandshakeFailure. The connection manager
+// calls it when outbound connection setup fails — dial error, upstream
+// rejection, or a failed handshake-success report — immediately before
+// closing the connection. This is the kernel's own signal that the
+// session start failed setup; ordinary closes (peer disconnect, idle,
+// revocation) never pass through here. When the wrapped connection
+// implements the callback itself, the call is forwarded with its
+// semantics and return value preserved (LOG-1-R1 M-03): wrapping must
+// not silently truncate an inner connection's handshake handling.
+func (c *trackedConn) HandshakeFailure(err error) error {
+	c.setupFailed.Store(true)
+	if inner, ok := c.Conn.(N.HandshakeFailure); ok {
+		return inner.HandshakeFailure(err)
+	}
+	return nil
+}
+
+// HandshakeSuccess implements N.HandshakeSuccess. The connection manager
+// calls it once the outbound connection is established, positively
+// confirming this session start did not fail setup. Forwarded to the
+// wrapped connection when it implements the callback (M-03).
+func (c *trackedConn) HandshakeSuccess() error {
+	c.setupFailed.Store(false)
+	if inner, ok := c.Conn.(N.HandshakeSuccess); ok {
+		return inner.HandshakeSuccess()
+	}
+	return nil
 }
 
 func (c *trackedConn) Read(b []byte) (int, error) {
@@ -638,6 +705,7 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 	}
 	n, err := c.Conn.Read(b)
 	if n > 0 {
+		c.diagnostic.Bytes(int64(n), true)
 		if c.us != nil {
 			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
 		}
@@ -686,14 +754,18 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 	}
 
 	n, err := c.Conn.Write(b)
-	if n > 0 && c.us != nil {
-		c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
+	if n > 0 {
+		c.diagnostic.Bytes(int64(n), false)
+		if c.us != nil {
+			c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
+		}
 	}
 	return n, err
 }
 
 func (c *trackedConn) Close() error {
 	c.closeOnce.Do(func() {
+		c.diagnostic.Close(c.setupFailed.Load())
 		c.closeErr = c.Conn.Close()
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
@@ -705,12 +777,19 @@ func (c *trackedConn) Close() error {
 
 // makeCountFunc builds a CountFunc for zero-copy byte counting via sing's
 // ReadCounter/WriteCounter unwrap interfaces.
-func (c *trackedConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
+func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
 	if c.limiter == nil {
-		return func(n int64) { counter.Add(n) }
+		if c.diagnostic == nil {
+			return func(n int64) { counter.Add(n) }
+		}
+		return func(n int64) {
+			counter.Add(n)
+			c.diagnostic.Bytes(n, upload)
+		}
 	}
 	return func(n int64) {
 		counter.Add(n)
+		c.diagnostic.Bytes(n, upload)
 		// Non-blocking rate limiting with context cancellation
 		if !c.limiter.AllowN(time.Now(), int(n)) {
 			resv := c.limiter.ReserveN(time.Now(), int(n))
@@ -732,14 +811,14 @@ func (c *trackedConn) UnwrapReader() (io.Reader, []N.CountFunc) {
 	if c.us == nil {
 		return c.Conn, nil
 	}
-	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.upload)} // 从入站读取 = 用户上传
+	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.upload, true)} // 从入站读取 = 用户上传
 }
 
 func (c *trackedConn) UnwrapWriter() (io.Writer, []N.CountFunc) {
 	if c.us == nil {
 		return c.Conn, nil
 	}
-	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.download)} // 向入站写入 = 用户下载
+	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.download, false)} // 向入站写入 = 用户下载
 }
 
 func (c *trackedConn) Upstream() any           { return c.Conn }
@@ -749,6 +828,7 @@ func (c *trackedConn) WriterReplaceable() bool { return true }
 // ─── trackedPacketConn (UDP / QUIC) ─────────────────────────────────────────
 
 type trackedPacketConn struct {
+	diagnostic *diagnostics.Session
 	N.PacketConn
 	tracker   *ConnTracker
 	us        *userStats
@@ -759,12 +839,40 @@ type trackedPacketConn struct {
 	ctx       context.Context
 	closeOnce sync.Once
 	closeErr  error
+	// setupFailed mirrors trackedConn: set by HandshakeFailure, cleared
+	// by HandshakeSuccess, consumed by Close as the connect-error signal.
+	setupFailed atomic.Bool
+}
+
+// HandshakeFailure implements N.HandshakeFailure: the packet connection
+// manager calls it when outbound packet setup (dial / listen) fails,
+// immediately before closing the connection. Forwarded to the wrapped
+// packet connection when it implements the callback, preserving its
+// semantics and return value (LOG-1-R1 M-03).
+func (c *trackedPacketConn) HandshakeFailure(err error) error {
+	c.setupFailed.Store(true)
+	if inner, ok := c.PacketConn.(N.HandshakeFailure); ok {
+		return inner.HandshakeFailure(err)
+	}
+	return nil
+}
+
+// HandshakeSuccess implements N.HandshakeSuccess: called once the
+// outbound packet connection is established. Forwarded to the wrapped
+// packet connection when it implements the callback (M-03).
+func (c *trackedPacketConn) HandshakeSuccess() error {
+	c.setupFailed.Store(false)
+	if inner, ok := c.PacketConn.(N.HandshakeSuccess); ok {
+		return inner.HandshakeSuccess()
+	}
+	return nil
 }
 
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
 	dest, err := c.PacketConn.ReadPacket(buffer)
 	if err == nil {
 		n := int64(buffer.Len())
+		c.diagnostic.Bytes(n, true)
 		if c.us != nil {
 			c.us.upload.Add(n) // 从入站读取 = 用户上传
 		}
@@ -811,14 +919,18 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 	}
 
 	err := c.PacketConn.WritePacket(buffer, dest)
-	if err == nil && c.us != nil {
-		c.us.download.Add(n) // 向入站写入 = 用户下载
+	if err == nil {
+		c.diagnostic.Bytes(n, false)
+		if c.us != nil {
+			c.us.download.Add(n) // 向入站写入 = 用户下载
+		}
 	}
 	return err
 }
 
 func (c *trackedPacketConn) Close() error {
 	c.closeOnce.Do(func() {
+		c.diagnostic.Close(c.setupFailed.Load())
 		c.closeErr = c.PacketConn.Close()
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
@@ -828,12 +940,19 @@ func (c *trackedPacketConn) Close() error {
 	return c.closeErr
 }
 
-func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
+func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
 	if c.limiter == nil {
-		return func(n int64) { counter.Add(n) }
+		if c.diagnostic == nil {
+			return func(n int64) { counter.Add(n) }
+		}
+		return func(n int64) {
+			counter.Add(n)
+			c.diagnostic.Bytes(n, upload)
+		}
 	}
 	return func(n int64) {
 		counter.Add(n)
+		c.diagnostic.Bytes(n, upload)
 		// Non-blocking rate limiting with context cancellation
 		if !c.limiter.AllowN(time.Now(), int(n)) {
 			resv := c.limiter.ReserveN(time.Now(), int(n))
@@ -855,14 +974,14 @@ func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc)
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download, true)}
 }
 
 func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload, false)}
 }
 
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }

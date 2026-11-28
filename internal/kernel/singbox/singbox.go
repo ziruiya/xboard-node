@@ -24,6 +24,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/diagnostics"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
@@ -39,10 +40,13 @@ const drainTimeout = 5 * time.Second
 // UpdatableInbound interface, which hot-swaps user credentials without
 // restarting listeners — zero connection disruption.
 type SingBox struct {
-	cfg       config.KernelConfig
-	outbounds []byte // serialized outbound configuration of the running instance
-	routes    []byte
-	cachePath string
+	diagnostics *diagnostics.Collector
+	cfg         config.KernelConfig
+	outbounds   []byte // serialized outbound configuration of the running instance
+	routes      []byte
+	lastGenHash string // canonical hash of the generated config (see canonical.go)
+	reloadNoOps uint64 // Reload calls skipped as effective no-ops (under s.mu)
+	cachePath   string
 
 	platform adapter.PlatformInterface
 
@@ -100,6 +104,11 @@ func (s *SingBox) Protocols() []string {
 		"vmess", "vless", "trojan", "shadowsocks",
 		"hysteria", "hysteria2", "tuic", "naive", "socks", "http", "anytls", "mieru",
 	}
+}
+
+// SetDiagnostics attaches the node collector before the first Start.
+func (s *SingBox) SetDiagnostics(collector *diagnostics.Collector) {
+	s.diagnostics = collector
 }
 
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
@@ -173,6 +182,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	// Fresh tracker on full restart.
 	tracker := NewConnTracker(0)
 	tracker.traffic = &s.traffic
+	tracker.diagnostics = s.diagnostics
 	tracker.SetUserMap(buildUserMap(users))
 	if oldTracker != nil {
 		oldTracker.globalMu.RLock()
@@ -205,6 +215,12 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	s.box = instance
 	s.outbounds = outbounds
 	s.routes = routes
+	// M-04/M-04-R1: an unavailable hash is never recorded as the applied
+	// fingerprint, and a successful apply whose hash is unavailable
+	// CLEARS the previous fingerprint — otherwise returning to an older
+	// config would compare equal against its stale fingerprint and be
+	// wrongly skipped while a different config is actually running.
+	s.noteAppliedGenHash(canonicalGeneratedHash(cfgMap))
 	s.cachePath = cachePath
 	s.ctx = ctx
 	s.cancel = cancel
@@ -356,9 +372,30 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 
 	nopFactory := singLog.NewNOPFactory()
 
-	// Configuration hash check for inbound reconstruction
+	// Configuration hash check for inbound reconstruction. The decision
+	// uses the canonical hash of the GENERATED config (canonical.go),
+	// not the management-side spec hash: spec fields that do not reach
+	// the generated config for this protocol, and user-list ordering,
+	// must not count as changes — recreating an inbound closes its UDP
+	// listener socket and kills every UDP association it carries
+	// (N1-12-UDP-DRAIN UDP-0 finding).
 	tlsChanged := !bytes.Equal(s.tls.CertPEM, tls.CertPEM) || !bytes.Equal(s.tls.KeyPEM, tls.KeyPEM)
-	configChanged := tlsChanged || s.nodeConfig == nil || kernel.ComputeHash(nodeConfig, users) != kernel.ComputeHash(s.nodeConfig, s.users)
+	genHash, genHashOK := canonicalGeneratedHash(cfgMap)
+	// M-04: when the hash is unavailable the config counts as changed —
+	// an uncomputable hash must never enter the unchanged-skip path.
+	configChanged := tlsChanged || s.nodeConfig == nil || !genHashOK || genHash != s.lastGenHash
+	if !configChanged {
+		// Fully effective no-op: the generated config is identical, so
+		// no inbound is touched and no association is disturbed.
+		s.reloadNoOps++
+		nlog.Core().Info("sing-box reload skipped: generated config unchanged",
+			"gen_hash", shortHash(genHash), "skips_total", s.reloadNoOps)
+		s.updateTrackerUsersLocked(users)
+		s.users = users
+		s.nodeConfig = nodeConfig
+		s.tls = tls
+		return nil
+	}
 
 	for _, inb := range opts.Inbounds {
 		tag := inb.Tag
@@ -435,6 +472,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	s.users = users
 	s.nodeConfig = nodeConfig
 	s.tls = tls
+	s.noteAppliedGenHash(genHash, genHashOK)
 	return nil
 }
 

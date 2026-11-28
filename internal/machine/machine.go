@@ -10,7 +10,7 @@ import (
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/health"
+	"github.com/cedar2025/xboard-node/internal/diagnostics"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
@@ -43,6 +43,8 @@ type nodeRetry struct {
 //   - reports machine-level load via POST /machine/status
 type Orchestrator struct {
 	cfg    *config.Config
+	diag   *diagnostics.Channel
+	asn    *diagnostics.ASNTable
 	client *panel.Client // machine-level client (no node_id)
 
 	mu      sync.Mutex
@@ -68,36 +70,11 @@ type Orchestrator struct {
 	// same relay state path — before the final flush lands.
 	relayDone chan struct{}
 
-	healthReg *health.Registry
-	relayMgr  *relay.Manager
-
 	pullInterval time.Duration
 	pushInterval time.Duration
 }
 
 // New creates a machine orchestrator from the given config.
-// healthSource adapts orchestrator + relay state to the AUTOHEAL H0
-// health collector. Signals with no trustworthy local source (metering
-// ACK age, cert days, clock offset) report unknown and are omitted.
-type healthSource struct{ o *Orchestrator }
-
-func (s healthSource) Instances() []health.InstanceInfo {
-	if s.o.healthReg == nil {
-		return nil
-	}
-	return s.o.healthReg.Instances()
-}
-func (s healthSource) LegTargets() []health.LegTarget {
-	if s.o.relayMgr == nil {
-		return nil
-	}
-	return s.o.relayMgr.HealthSnapshot()
-}
-func (s healthSource) MeteringAge() (time.Duration, bool)  { return 0, false }
-func (s healthSource) CertDaysLeft() (int, bool)           { return 0, false }
-func (s healthSource) ClockOffset() (time.Duration, bool)  { return 0, false }
-func (s healthSource) DriftReason() string                 { return "" }
-
 func New(cfg *config.Config) *Orchestrator {
 	panelCfg := config.PanelConfig{
 		URL:       cfg.Panel.URL,
@@ -148,24 +125,36 @@ func (o *Orchestrator) RunWithGeneration(ctx context.Context, relayMgr *relay.Ma
 	// SB-RELAY-01: the embedded gost relay data plane runs alongside the
 	// nodes. It stays completely idle until the panel publishes a relay
 	// config for this machine and enables it there.
-	o.relayMgr = relayMgr
 	o.relayDone = make(chan struct{})
 	go func() {
 		defer close(o.relayDone)
 		relayMgr.RunWithGeneration(ctx)
 	}()
 
-	// SB-AUTOHEAL H0: health reporter (report-only, fail-safe). Starts
-	// after node services register; a construction failure disables the
-	// reporter silently and never affects the data plane.
-	o.healthReg = health.NewRegistry()
-	if hchan, err := health.NewChannel(o.cfg.Panel.URL, o.cfg.Machine.Token, o.cfg.Machine.MachineID); err == nil {
-		hcol := health.NewCollector(healthSource{o}, health.NextGeneration(o.cfg.Kernel.ConfigDir))
-		hctx, hcancel := context.WithCancel(context.Background())
-		defer hcancel()
-		go hchan.Run(hctx, hcol)
+	// Keep diagnostic shutdown after all node producers have stopped.
+	if channel, err := diagnostics.NewChannel(o.cfg.Panel.URL, o.cfg.Machine.Token, o.cfg.Kernel.ConfigDir, o.cfg.Machine.MachineID); err == nil {
+		if table, err := diagnostics.LoadASNTable(o.cfg.Machine.DiagnosticsASNTable); err == nil {
+			o.diag, o.asn = channel, table
+			diagCtx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				channel.Run(diagCtx)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+		} else {
+			nlog.Core().Warn("diagnostic ASN table unavailable")
+		}
 	} else {
-		nlog.Core().Warn("autoheal health reporter unavailable")
+		// LOG-1-R1 M-05: diagnostics stay disabled (the node runs
+		// normally without them), but the failure must not be silent —
+		// otherwise "no diagnostic data" is indistinguishable from
+		// "diagnostics never started". Fixed category only: the raw
+		// error may embed the panel URL or credential material.
+		nlog.Core().Warn("diagnostic channel unavailable", "category", "channel_init_failed")
 	}
 
 	// Start initial nodes.
@@ -280,11 +269,8 @@ func (o *Orchestrator) runNode(ctx context.Context, mn panel.MachineNode, mb *co
 
 	cp := controlplane.NewMachinePanelControlPlane(perNodeClient, nodeCfg.Kernel, push, registerFn)
 	svc := service.NewWithControlPlane(nodeCfg, cp)
-	if o.healthReg != nil {
-		svc.SetHealthRegistry(o.healthReg)
-		o.healthReg.Register(mn.ID, svc.HealthInfo)
-		// This function returns when the node service stops.
-		defer o.healthReg.Unregister(mn.ID)
+	if o.diag != nil && nodeCfg.Kernel.Type == "singbox" {
+		svc.SetDiagnostics(diagnostics.NewCollector(o.diag, o.asn, mn.ID))
 	}
 
 	return svc.RunWithReady(ctx, ready)

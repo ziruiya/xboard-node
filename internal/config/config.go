@@ -49,9 +49,10 @@ type Config struct {
 // MachineConfig identifies this process as a panel-managed machine that
 // dynamically discovers and runs all nodes bound to it.
 type MachineConfig struct {
-	MachineID int    `yaml:"machine_id"`
-	Token     string `yaml:"token"`
-	TokenEnv  string `yaml:"token_env,omitempty"`
+	MachineID           int    `yaml:"machine_id"`
+	Token               string `yaml:"token"`
+	TokenEnv            string `yaml:"token_env,omitempty"`
+	DiagnosticsASNTable string `yaml:"diagnostics_asn_table,omitempty"`
 }
 
 // NodeEntry describes a single node in multi-node mode.
