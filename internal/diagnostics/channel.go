@@ -64,12 +64,24 @@ type reportQueue struct {
 	nodes      map[int]time.Time
 	maxReports int
 	maxBytes   int
-	stride     int
+	// Fairness state for the singleton fallback in evictionIndex:
+	// order holds node IDs in first-appearance order (pos indexes
+	// it), and rot is the retention-priority rotation, advanced by
+	// one effective queue limit per new window (detected via the
+	// report window start), so the set of nodes whose single queued
+	// report is sacrificed rotates by stable node identity across
+	// windows instead of following slice positions.
+	order     []int
+	pos       map[int]int
+	rot       int
+	lastStart time.Time
+	hasStart  bool
 }
 
 func newReportQueue() *reportQueue {
 	return &reportQueue{
 		nodes:      make(map[int]time.Time),
+		pos:        make(map[int]int),
 		maxReports: maxQueueReports,
 		maxBytes:   maxQueueBytes,
 	}
@@ -94,23 +106,44 @@ func (q *reportQueue) softLimit() int {
 
 // push admits r, evicting queued reports (counted via onDrop) while
 // the queue exceeds its capacity model. It never blocks the producer.
+// A single report whose estimated size alone exceeds the byte hard
+// cap is rejected and counted, never queued (LOG1-M-06-R3-R1).
 //
 // Eviction order (LOG1-M-06 fairness): a node that holds several
 // queued reports gives up its oldest first — starting with the
 // incoming report's own node — so a node never loses its last queued
 // report while another node keeps duplicates. Only when every queued
-// node holds exactly one report does eviction fall back to a strided
-// pick that walks the queue, so even when capacity is below the node
-// count the loss rotates across nodes and windows instead of pinning
-// the same head-of-queue nodes on every window.
+// node holds exactly one report does the fallback apply: the report
+// of the node with the lowest retention priority is sacrificed,
+// where priority is a per-window rotation over stable node identity
+// (see the reportQueue fields), so even when capacity is below the
+// node count the retained set rotates across windows and no fixed
+// node starves (LOG1-M-06-R2-R1).
 func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	size := estimateReportSize(r)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.hasStart && r.Start.After(q.lastStart) {
+		step := q.softLimit()
+		if step < 1 {
+			step = 1
+		}
+		q.rot += step
+	}
+	if !q.hasStart || r.Start.After(q.lastStart) {
+		q.lastStart = r.Start
+		q.hasStart = true
+	}
 	q.nodes[r.NodeID] = now
+	if _, ok := q.pos[r.NodeID]; !ok {
+		q.pos[r.NodeID] = len(q.order)
+		q.order = append(q.order, r.NodeID)
+	}
+	pruned := false
 	for id, seen := range q.nodes {
 		if now.Sub(seen) > nodeStaleIn {
 			delete(q.nodes, id)
+			pruned = true
 		}
 	}
 	for len(q.nodes) > maxTrackedNodes {
@@ -121,23 +154,61 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 			}
 		}
 		delete(q.nodes, oldest)
+		pruned = true
+	}
+	if pruned {
+		kept := q.order[:0]
+		for _, id := range q.order {
+			if _, ok := q.nodes[id]; ok {
+				kept = append(kept, id)
+			}
+		}
+		// Zero the tail slots of the reused backing array.
+		for i := len(kept); i < len(q.order); i++ {
+			q.order[i] = 0
+		}
+		q.order = kept
+		q.pos = make(map[int]int, len(kept))
+		for i, id := range kept {
+			q.pos[id] = i
+		}
+	}
+	if size > q.maxBytes {
+		onDrop()
+		return
 	}
 	q.items = append(q.items, queuedReport{report: r, size: size})
 	q.bytes += size
 	limit := q.softLimit()
-	for len(q.items) > 1 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
+	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
 		idx := q.evictionIndex(r.NodeID)
-		evicted := q.items[idx]
-		q.items = append(q.items[:idx], q.items[idx+1:]...)
-		q.bytes -= evicted.size
+		q.bytes -= q.items[idx].size
+		q.removeAt(idx)
 		onDrop()
 	}
 }
 
+// rank returns the retention priority of a node under the current
+// rotation: the eviction fallback sacrifices the LARGEST rank.
+// Ranks are a cyclic rotation of first-appearance positions, so a
+// node's rank cycles through every value as windows advance.
+func (q *reportQueue) rank(node int) int {
+	n := len(q.order)
+	if n == 0 {
+		return 0
+	}
+	p, ok := q.pos[node]
+	if !ok {
+		return n // unseen identity: sacrifice first
+	}
+	return ((p-q.rot)%n + n) % n
+}
+
 // evictionIndex picks which queued report to sacrifice: the oldest
 // report of the incoming node when it holds at least two, otherwise
-// the oldest report of any node holding at least two, otherwise a
-// strided position that advances on every fallback eviction.
+// the oldest report of any node holding at least two, otherwise the
+// report whose node has the largest rotation rank (lowest retention
+// priority this window).
 func (q *reportQueue) evictionIndex(incoming int) int {
 	counts := make(map[int]int)
 	for _, item := range q.items {
@@ -155,9 +226,22 @@ func (q *reportQueue) evictionIndex(incoming int) int {
 			return i
 		}
 	}
-	idx := q.stride % len(q.items)
-	q.stride++
-	return idx
+	victim, largest := 0, -1
+	for i, item := range q.items {
+		if r := q.rank(item.report.NodeID); r > largest {
+			victim, largest = i, r
+		}
+	}
+	return victim
+}
+
+// removeAt deletes items[idx], clearing the vacated tail slot so the
+// backing array does not retain a reference to the removed report
+// (LOG1-M-06-R3-R1).
+func (q *reportQueue) removeAt(idx int) {
+	copy(q.items[idx:], q.items[idx+1:])
+	q.items[len(q.items)-1] = queuedReport{}
+	q.items = q.items[:len(q.items)-1]
 }
 
 func (q *reportQueue) pop() (Report, bool) {
@@ -167,6 +251,7 @@ func (q *reportQueue) pop() (Report, bool) {
 		return Report{}, false
 	}
 	item := q.items[0]
+	q.items[0] = queuedReport{} // release the reference before reslicing
 	q.items = q.items[1:]
 	q.bytes -= item.size
 	return item.report, true

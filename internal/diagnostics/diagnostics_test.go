@@ -331,8 +331,11 @@ func TestQueueFullCountsDrop(t *testing.T) {
 		t.Fatalf("drops = %d, want 1", got)
 	}
 	head, ok := channel.queue.pop()
-	if !ok || head.NodeID != 2 {
-		t.Fatalf("survivor node = %d (ok=%v), want 2 (oldest evicted)", head.NodeID, ok)
+	// LOG1-M-06-R2-R1: with identity-rotation priority, node 1 holds
+	// the higher retention priority in the initial window, so the
+	// incoming node 2 report is the one sacrificed.
+	if !ok || head.NodeID != 1 {
+		t.Fatalf("survivor node = %d (ok=%v), want 1 (rotation priority)", head.NodeID, ok)
 	}
 }
 
