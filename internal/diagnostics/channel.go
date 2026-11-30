@@ -67,10 +67,10 @@ type reportQueue struct {
 	// Fairness state for the singleton fallback in evictionIndex:
 	// order holds node IDs in first-appearance order (pos indexes
 	// it), and rot is the retention-priority rotation, advanced by
-	// one effective queue limit per new window (detected via the
-	// report window start), so the set of nodes whose single queued
-	// report is sacrificed rotates by stable node identity across
-	// windows instead of following slice positions.
+	// exactly one per new window (detected via the report window
+	// start), so the set of nodes whose single queued report is
+	// sacrificed rotates by stable node identity across windows
+	// instead of following slice positions.
 	order     []int
 	pos       map[int]int
 	rot       int
@@ -124,11 +124,13 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.hasStart && r.Start.After(q.lastStart) {
-		step := q.softLimit()
-		if step < 1 {
-			step = 1
-		}
-		q.rot += step
+		// Fixed step 1 (LOG1-M-06-R2-R1-R1): the rotation must not
+		// depend on any capacity figure — when the byte cap binds
+		// before the count limit, a capacity-derived step can be a
+		// multiple of the node count and the priority would never
+		// actually rotate. Step 1 cycles every node through the
+		// highest retention priority over successive windows.
+		q.rot++
 	}
 	if !q.hasStart || r.Start.After(q.lastStart) {
 		q.lastStart = r.Start

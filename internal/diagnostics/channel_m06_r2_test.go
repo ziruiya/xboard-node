@@ -75,9 +75,11 @@ func TestM06R2SustainedOverloadEvictionFairness(t *testing.T) {
 func TestM06R2CapacityBelowNodeCountRotation(t *testing.T) {
 	ch := &Channel{queue: newReportQueue()}
 	ch.queue.maxReports = 10
-	base := time.Now().Add(-6 * windowSize).Truncate(windowSize)
+	base := time.Now().Add(-10 * windowSize).Truncate(windowSize)
 	const nodes = 17
-	const windows = 6
+	// Step-1 rotation sweeps the retained set by one node per
+	// window; covering 17 nodes at capacity 10 needs 8 windows.
+	const windows = 10
 	snapshots := make([]map[int]bool, 0, windows)
 	for w := 0; w < windows; w++ {
 		start := base.Add(time.Duration(w) * windowSize)

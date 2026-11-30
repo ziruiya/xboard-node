@@ -47,12 +47,15 @@ func TestM06R2R1RotationSweep(t *testing.T) {
 	combos := []struct{ nodes, cap int }{
 		{2, 1}, {3, 1}, {5, 2}, {17, 3}, {17, 10},
 	}
-	base := time.Now().Add(-12 * windowSize).Truncate(windowSize)
+	base := time.Now().Add(-20 * windowSize).Truncate(windowSize)
 	for _, combo := range combos {
 		ch := &Channel{queue: newReportQueue()}
 		ch.queue.maxReports = combo.cap
 		union := make(map[int]bool)
-		for w := 0; w < 12; w++ {
+		// Step-1 rotation sweeps the retained set by one node per
+		// window, so full coverage needs nodes-cap+1 windows; 20
+		// covers every combo here.
+		for w := 0; w < 20; w++ {
 			start := base.Add(time.Duration(w) * windowSize)
 			for n := 1; n <= combo.nodes; n++ {
 				ch.enqueue(windowReport(n, start))
@@ -69,6 +72,39 @@ func TestM06R2R1RotationSweep(t *testing.T) {
 		}
 		if got := ch.drops.Load(); got == 0 {
 			t.Fatalf("nodes=%d cap=%d: drops = 0, eviction never triggered", combo.nodes, combo.cap)
+		}
+	}
+}
+
+// GPT M-06-R2-R1-R1 regression: the reviewer's byte-cap
+// counterexample — 2 nodes, 512B reports, 1000B byte hard cap, so
+// exactly one report is retainable while the count soft limit is
+// 128. A capacity-derived rotation step (128 mod 2 = 0) would never
+// rotate priority and node 2 would starve. With the fixed step of
+// 1, retention must alternate and both nodes must be retained.
+func TestM06R2R1R1ByteCapRotation(t *testing.T) {
+	ch := &Channel{queue: newReportQueue()}
+	ch.queue.maxBytes = 1000 // one 512B report fits; two do not
+	base := time.Now().Add(-4 * windowSize).Truncate(windowSize)
+	retained := make(map[int]int)
+	for w := 0; w < 4; w++ {
+		start := base.Add(time.Duration(w) * windowSize)
+		for n := 1; n <= 2; n++ {
+			ch.enqueue(windowReport(n, start))
+		}
+		if got := ch.queue.len(); got != 1 {
+			t.Fatalf("window %d: queued = %d, want 1 (byte cap)", w, got)
+		}
+		ch.queue.mu.Lock()
+		retained[ch.queue.items[0].report.NodeID]++
+		ch.queue.mu.Unlock()
+	}
+	if got := ch.drops.Load(); got == 0 {
+		t.Fatal("drops = 0: byte-cap eviction never triggered")
+	}
+	for n := 1; n <= 2; n++ {
+		if retained[n] == 0 {
+			t.Fatalf("node %d never retained under byte-cap rotation (starved); retained=%v", n, retained)
 		}
 	}
 }
