@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/cedar2025/xboard-node/internal/cert"
 	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -425,6 +427,15 @@ func (s *Service) runEvents(ctx context.Context, trackTicker, reportTicker, pull
 func (s *Service) initialSetup(ctx context.Context) error {
 	// Register speed limit lookup with kernel unconditionally (before push/poll branch).
 	s.kernel.SetSpeedLimitFunc(s.speedTracker.GetLimiter)
+	// Kernels whose consumers capture the limiter pointer once per
+	// connection (xray's patched dispatcher) additionally receive the
+	// stable-handle lookup so governance transitions reach existing
+	// connections (G1-R1 P0-01).
+	if sk, ok := s.kernel.(interface {
+		SetStableSpeedLimitFunc(func(string) *rate.Limiter)
+	}); ok {
+		sk.SetStableSpeedLimitFunc(s.speedTracker.StableLimiter)
+	}
 	s.kernel.SetDeviceLimitFunc(s.limiter.GetDeviceLimitByUUID)
 
 	bootstrap, err := s.source.Initial(ctx, s.wsMetrics, s.wsEvents, s.wsStatusCh)

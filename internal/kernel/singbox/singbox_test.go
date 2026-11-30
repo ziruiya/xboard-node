@@ -183,11 +183,16 @@ func TestConnTrackerCloseByIDClosesTrackedConnection(t *testing.T) {
 func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	tracker := NewConnTracker(0)
 	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	// The lookup contract is a SHARED per-user bucket (as
+	// SpeedTracker.GetLimiter provides): connections resolve the
+	// limiter per operation (G1-R1 P0-01), so the double must return
+	// the same object on every call for pacing state to persist.
+	shared := rate.NewLimiter(rate.Limit(1), 1)
 	tracker.SetSpeedLimitFunc(func(uuid string) *rate.Limiter {
 		if uuid != "uuid-1" {
 			return nil
 		}
-		return rate.NewLimiter(rate.Limit(1), 1)
+		return shared
 	})
 
 	readCtx, cancelRead := context.WithCancel(context.Background())

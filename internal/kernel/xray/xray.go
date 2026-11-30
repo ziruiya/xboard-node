@@ -74,6 +74,13 @@ type Xray struct {
 	retiring        sync.WaitGroup
 	stopRetiring    chan struct{}
 	speedLimitFunc  func(string) *rate.Limiter
+	// stableSpeedLimitFunc, when set, is preferred over
+	// speedLimitFunc: it returns persistent per-user handles whose
+	// limit mirrors the current spec, which is what the patched
+	// dispatcher's capture-at-dispatch writer needs in order to
+	// observe governance transitions on existing connections
+	// (G1-R1 P0-01).
+	stableSpeedLimitFunc func(string) *rate.Limiter
 
 	// running is set after a successful Start and cleared before shutdown.
 	// Atomic so IsRunning / GetConnections never block.
@@ -279,6 +286,17 @@ func (x *Xray) CloseUserConnections(_ context.Context, _ string) error {
 func (x *Xray) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
 	x.mu.Lock()
 	x.speedLimitFunc = fn
+	x.mu.Unlock()
+	x.updateBandwidthLimits(nil)
+}
+
+// SetStableSpeedLimitFunc wires the stable-handle variant of the
+// speed limit callback (SpeedTracker.StableLimiter). Optional
+// kernel capability: the service layer sets it when the kernel
+// exposes it.
+func (x *Xray) SetStableSpeedLimitFunc(fn func(string) *rate.Limiter) {
+	x.mu.Lock()
+	x.stableSpeedLimitFunc = fn
 	x.mu.Unlock()
 	x.updateBandwidthLimits(nil)
 }
@@ -787,6 +805,7 @@ func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 	x.mu.Lock()
 	inst := x.instance
 	fn := x.speedLimitFunc
+	stableFn := x.stableSpeedLimitFunc
 	currentUsers := x.users
 	x.mu.Unlock()
 	if inst == nil {
@@ -806,6 +825,14 @@ func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 	}
 	for _, u := range users {
 		email := userEmail(u.ID)
+		if stableFn != nil {
+			// Stable handles are never nil for known users and
+			// never deleted by the manager (rate.Inf while
+			// unlimited), so a writer wrapped at dispatch time
+			// keeps following governance transitions.
+			bm.SetUserLimiter(email, stableFn(u.UUID))
+			continue
+		}
 		if fn != nil {
 			bm.SetUserLimiter(email, fn(u.UUID))
 			continue
