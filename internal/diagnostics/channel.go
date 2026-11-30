@@ -37,6 +37,10 @@ const (
 	maxQueueBytes   = 32 << 20
 	nodeHeadroom    = 4
 	nodeMargin      = 32
+	// maxTrackedNodes hard-bounds the node-statistics map: entries are
+	// pruned after nodeStaleIn, and if a burst of distinct node IDs
+	// still exceeds this cap the least recently seen are dropped.
+	maxTrackedNodes = 8192
 )
 
 // queuedReport is one undelivered window report plus its estimated
@@ -60,6 +64,7 @@ type reportQueue struct {
 	nodes      map[int]time.Time
 	maxReports int
 	maxBytes   int
+	stride     int
 }
 
 func newReportQueue() *reportQueue {
@@ -94,8 +99,10 @@ func (q *reportQueue) softLimit() int {
 // queued reports gives up its oldest first — starting with the
 // incoming report's own node — so a node never loses its last queued
 // report while another node keeps duplicates. Only when every queued
-// node holds exactly one report does eviction fall back to the
-// globally oldest entry, rotating the loss across windows.
+// node holds exactly one report does eviction fall back to a strided
+// pick that walks the queue, so even when capacity is below the node
+// count the loss rotates across nodes and windows instead of pinning
+// the same head-of-queue nodes on every window.
 func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	size := estimateReportSize(r)
 	q.mu.Lock()
@@ -105,6 +112,15 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 		if now.Sub(seen) > nodeStaleIn {
 			delete(q.nodes, id)
 		}
+	}
+	for len(q.nodes) > maxTrackedNodes {
+		oldest, oldestSeen := -1, time.Time{}
+		for id, seen := range q.nodes {
+			if oldest < 0 || seen.Before(oldestSeen) {
+				oldest, oldestSeen = id, seen
+			}
+		}
+		delete(q.nodes, oldest)
 	}
 	q.items = append(q.items, queuedReport{report: r, size: size})
 	q.bytes += size
@@ -120,8 +136,8 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 
 // evictionIndex picks which queued report to sacrifice: the oldest
 // report of the incoming node when it holds at least two, otherwise
-// the oldest report of any node holding at least two, otherwise the
-// globally oldest report.
+// the oldest report of any node holding at least two, otherwise a
+// strided position that advances on every fallback eviction.
 func (q *reportQueue) evictionIndex(incoming int) int {
 	counts := make(map[int]int)
 	for _, item := range q.items {
@@ -139,7 +155,9 @@ func (q *reportQueue) evictionIndex(incoming int) int {
 			return i
 		}
 	}
-	return 0
+	idx := q.stride % len(q.items)
+	q.stride++
+	return idx
 }
 
 func (q *reportQueue) pop() (Report, bool) {
