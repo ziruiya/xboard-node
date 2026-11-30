@@ -258,6 +258,10 @@ type User struct {
 	UUID        string `json:"uuid"`
 	SpeedLimit  int    `json:"speed_limit"`  // Mbps, 0 = unlimited
 	DeviceLimit int    `json:"device_limit"` // max devices, 0 = unlimited
+	// SpeedLimitBps is the SB-GOV governance effective limit in
+	// bytes/sec. It takes precedence over the Mbps field when > 0.
+	// Older agents ignore this unknown field and keep the Mbps path.
+	SpeedLimitBps int64 `json:"speed_limit_bps,omitempty"`
 }
 
 type UsersResponse struct {

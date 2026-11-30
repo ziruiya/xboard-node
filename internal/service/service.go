@@ -1341,10 +1341,14 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"load15": status.Load15,
 	}
 
-	// Speed Limiter metrics
+	// Speed Limiter metrics. bps_supported is the SB-GOV G1 capability
+	// marker: agents built before G1 never report it, which is how the
+	// panel detects nodes that would silently ignore speed_limit_bps.
 	m["speed_limiter"] = map[string]interface{}{
-		"has_limits":    s.speedTracker.HasLimits(),
-		"limited_users": s.speedTracker.LimitedUserCount(),
+		"has_limits":        s.speedTracker.HasLimits(),
+		"limited_users":     s.speedTracker.LimitedUserCount(),
+		"bps_supported":     true,
+		"bps_limited_users": s.speedTracker.BpsLimitedUserCount(),
 	}
 
 	// N1-12 UDP-1 (E): reload scheduling counters — skipped unchanged
@@ -1417,6 +1421,8 @@ func computeUserHash(users []model.UserSpec) string {
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.SpeedLimit))
 		h.Write(buf[:])
 		binary.LittleEndian.PutUint64(buf[:], uint64(u.DeviceLimit))
+		h.Write(buf[:])
+		binary.LittleEndian.PutUint64(buf[:], uint64(u.SpeedLimitBps))
 		h.Write(buf[:])
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))

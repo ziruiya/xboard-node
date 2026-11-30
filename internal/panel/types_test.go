@@ -138,3 +138,22 @@ func TestUsersResponse_Unmarshal(t *testing.T) {
 		t.Errorf("user[1].device_limit: got %d", resp.Users[1].DeviceLimit)
 	}
 }
+
+// SB-GOV G1: a payload carrying speed_limit_bps decodes into the new
+// field; a legacy payload without it leaves it zero (Mbps fallback).
+func TestUsersResponse_UnmarshalWithSpeedLimitBps(t *testing.T) {
+	body := []byte(`{"users":[{"id":7,"uuid":"u-7","speed_limit":100,"device_limit":2,"speed_limit_bps":102400},{"id":8,"uuid":"u-8","speed_limit":5,"device_limit":0}]}`)
+	var resp UsersResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(resp.Users) != 2 {
+		t.Fatalf("users: got %d, want 2", len(resp.Users))
+	}
+	if resp.Users[0].SpeedLimitBps != 102400 {
+		t.Errorf("bps: got %d, want 102400", resp.Users[0].SpeedLimitBps)
+	}
+	if resp.Users[1].SpeedLimitBps != 0 {
+		t.Errorf("legacy user bps: got %d, want 0", resp.Users[1].SpeedLimitBps)
+	}
+}

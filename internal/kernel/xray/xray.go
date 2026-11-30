@@ -810,7 +810,7 @@ func (x *Xray) updateBandwidthLimits(users []model.UserSpec) {
 			bm.SetUserLimiter(email, fn(u.UUID))
 			continue
 		}
-		bps := int64(u.SpeedLimit) * 1_000_000 / 8
+		bps := u.EffectiveSpeedBps()
 		bm.SetUserLimit(email, bps)
 	}
 }

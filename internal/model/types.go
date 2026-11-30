@@ -82,6 +82,23 @@ type UserSpec struct {
 	UUID        string
 	SpeedLimit  int
 	DeviceLimit int
+	// SpeedLimitBps is the governance effective limit in bytes/sec
+	// (SB-GOV speed_limit_bps protocol field); 0 = not governed.
+	SpeedLimitBps int64
+}
+
+// EffectiveSpeedBps returns the user's speed limit in bytes/sec.
+// The governance bps field wins when present; otherwise the legacy
+// Mbps field converts as Mbps * 1,000,000 / 8 (the long-standing
+// agent semantics). 0 means unlimited.
+func (u UserSpec) EffectiveSpeedBps() int64 {
+	if u.SpeedLimitBps > 0 {
+		return u.SpeedLimitBps
+	}
+	if u.SpeedLimit > 0 {
+		return int64(u.SpeedLimit) * 1_000_000 / 8
+	}
+	return 0
 }
 
 func (n *NodeSpec) GetProxyProtocol() bool {
