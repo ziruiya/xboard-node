@@ -585,6 +585,15 @@ func (t *ConnTracker) removeConnRef(connID string) {
 // rate. Chunking every request to at most Burst() keeps each WaitN
 // valid; nothing is truncated, dropped or uncounted — the caller
 // simply blocks, exactly as the sub-burst path always did.
+//
+// G1-R2 P0-04-R1: governance is a DYNAMIC change of both limit and
+// burst, so the burst is re-read for every chunk. If the burst
+// shrinks below the in-flight chunk size, WaitN fails immediately
+// with an over-burst error that is NOT a cancellation: the loop
+// re-chunks against the current burst and keeps pacing the
+// remainder — it never silently abandons the wait. Only context
+// cancellation (or a limiter that fails repeatedly without any
+// progress) is returned to the caller.
 func waitForTokens(ctx context.Context, lim *rate.Limiter, n int) error {
 	if n <= 0 || lim == nil {
 		return nil
@@ -592,21 +601,47 @@ func waitForTokens(ctx context.Context, lim *rate.Limiter, n int) error {
 	if lim.AllowN(time.Now(), n) {
 		return nil
 	}
-	burst := lim.Burst()
-	if burst <= 0 {
-		burst = n
-	}
-	for n > 0 {
-		chunk := n
+	remaining := n
+	stalled := 0
+	for remaining > 0 {
+		burst := lim.Burst()
+		if burst <= 0 {
+			burst = remaining
+		}
+		chunk := remaining
 		if chunk > burst {
 			chunk = burst
 		}
 		if err := lim.WaitN(ctx, chunk); err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Non-cancellation failure (burst shrank under the
+			// chunk): re-chunk and continue. Bail out only if
+			// the limiter fails repeatedly with zero progress.
+			if stalled++; stalled >= 3 {
+				return err
+			}
+			continue
 		}
-		n -= chunk
+		stalled = 0
+		remaining -= chunk
 	}
 	return nil
+}
+
+// paceCounted paces a zero-copy counted chunk. The CountFunc
+// signature has no error return: context cancellation (connection
+// teardown) ends the wait quietly by design, but any OTHER pacing
+// failure is logged — never silently swallowed (G1-R2 P0-04-R1).
+// With waitForTokens re-chunking on dynamic burst changes, a
+// non-cancellation error here means the limiter failed repeatedly
+// without progress, which is exactly what must stay visible.
+func paceCounted(ctx context.Context, lim *rate.Limiter, n int64, userID int) {
+	if err := waitForTokens(ctx, lim, int(n)); err != nil && ctx.Err() == nil {
+		nlog.Core().Warn("singbox: rate-limit pacing failed on counted path",
+			"user_id", userID, "bytes", n, "err", err)
+	}
 }
 
 // RateLimitedWriter wraps a Writer with non-blocking rate limiting.
@@ -617,18 +652,34 @@ type RateLimitedWriter struct {
 	ctx     context.Context
 }
 
-// Write implements io.Writer with rate limiting.
+// Write implements io.Writer with rate limiting. The full buffer
+// is written in burst-sized chunks (G1-R2 P0-04-R1): the previous
+// truncate-to-burst behaviour could return n < len(b) with a nil
+// error, violating the io.Writer contract.
 func (w *RateLimitedWriter) Write(b []byte) (int, error) {
-	// Truncate to burst size
-	if burst := w.limiter.Burst(); len(b) > burst {
-		b = b[:burst]
+	written := 0
+	for written < len(b) {
+		chunk := b[written:]
+		if w.limiter != nil {
+			if burst := w.limiter.Burst(); len(chunk) > burst {
+				chunk = chunk[:burst]
+			}
+			if err := waitForTokens(w.ctx, w.limiter, len(chunk)); err != nil {
+				return written, err
+			}
+		}
+		n, err := w.writer.Write(chunk)
+		if n > 0 {
+			written += n
+		}
+		if err != nil {
+			return written, err
+		}
+		if n == 0 {
+			return written, io.ErrShortWrite
+		}
 	}
-
-	if err := waitForTokens(w.ctx, w.limiter, len(b)); err != nil {
-		return 0, err
-	}
-
-	return w.writer.Write(b)
+	return written, nil
 }
 
 // RateLimitedReadCloser wraps a Reader with non-blocking rate limiting.
@@ -744,24 +795,38 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 }
 
 func (c *trackedConn) Write(b []byte) (int, error) {
-	// Apply rate limiting before write, resolved at call time.
-	if lim := c.currentLimiter(); lim != nil {
-		if burst := lim.Burst(); len(b) > burst {
-			b = b[:burst]
+	// Apply rate limiting before write, resolved at call time. The
+	// full buffer is written in burst-sized chunks (G1-R2
+	// P0-04-R1): truncating to one burst and returning a short
+	// count with a nil error violated the io.Writer contract.
+	lim := c.currentLimiter()
+	written := 0
+	for written < len(b) {
+		chunk := b[written:]
+		if lim != nil {
+			if burst := lim.Burst(); len(chunk) > burst {
+				chunk = chunk[:burst]
+			}
+			if err := waitForTokens(c.ctx, lim, len(chunk)); err != nil {
+				return written, err
+			}
 		}
-		if err := waitForTokens(c.ctx, lim, len(b)); err != nil {
-			return 0, err
+		n, err := c.Conn.Write(chunk)
+		if n > 0 {
+			written += n
+			c.diagnostic.Bytes(int64(n), false)
+			if c.us != nil {
+				c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
+			}
+		}
+		if err != nil {
+			return written, err
+		}
+		if n == 0 {
+			return written, io.ErrShortWrite
 		}
 	}
-
-	n, err := c.Conn.Write(b)
-	if n > 0 {
-		c.diagnostic.Bytes(int64(n), false)
-		if c.us != nil {
-			c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
-		}
-	}
-	return n, err
+	return written, nil
 }
 
 func (c *trackedConn) Close() error {
@@ -790,10 +855,7 @@ func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountF
 			c.diagnostic.Bytes(n, upload)
 		}
 		if lim := c.currentLimiter(); lim != nil {
-			// The callback has no error return; a cancelled
-			// context simply ends the wait, mirroring the
-			// previous reservation-cancel behaviour.
-			_ = waitForTokens(c.ctx, lim, int(n))
+			paceCounted(c.ctx, lim, n, c.userID)
 		}
 	}
 }
@@ -927,7 +989,7 @@ func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64, upload bool) N.
 			c.diagnostic.Bytes(n, upload)
 		}
 		if lim := c.currentLimiter(); lim != nil {
-			_ = waitForTokens(c.ctx, lim, int(n))
+			paceCounted(c.ctx, lim, n, c.userID)
 		}
 	}
 }
