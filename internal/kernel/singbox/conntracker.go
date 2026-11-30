@@ -632,15 +632,23 @@ func waitForTokens(ctx context.Context, lim *rate.Limiter, n int) error {
 
 // paceCounted paces a zero-copy counted chunk. The CountFunc
 // signature has no error return: context cancellation (connection
-// teardown) ends the wait quietly by design, but any OTHER pacing
-// failure is logged — never silently swallowed (G1-R2 P0-04-R1).
-// With waitForTokens re-chunking on dynamic burst changes, a
-// non-cancellation error here means the limiter failed repeatedly
-// without progress, which is exactly what must stay visible.
-func paceCounted(ctx context.Context, lim *rate.Limiter, n int64, userID int) {
+// teardown) ends the wait quietly by design. Any OTHER pacing
+// failure means the limiter failed repeatedly without progress and
+// this chunk's pacing was NOT completed: recording the failure is
+// not enforcement, and letting the connection carry on unpaced
+// would silently void the limit. The failure is therefore logged
+// AND handed to onPacingFailure, which converges the owning
+// connection abnormally (closes it) — G1-R3 P0-04-R2. A typical
+// trigger is WaitN refusing a wait that would exceed the context
+// deadline: it errors immediately while ctx.Err() is still nil, so
+// no amount of retrying inside waitForTokens can complete it.
+func paceCounted(ctx context.Context, lim *rate.Limiter, n int64, userID int, onPacingFailure func(err error)) {
 	if err := waitForTokens(ctx, lim, int(n)); err != nil && ctx.Err() == nil {
-		nlog.Core().Warn("singbox: rate-limit pacing failed on counted path",
+		nlog.Core().Warn("singbox: rate-limit pacing failed on counted path, closing connection",
 			"user_id", userID, "bytes", n, "err", err)
+		if onPacingFailure != nil {
+			onPacingFailure(err)
+		}
 	}
 }
 
@@ -847,7 +855,10 @@ func (c *trackedConn) Close() error {
 // unlimited still throttles once governance activates mid-connection,
 // and stops throttling the moment it is released. Counting always
 // happens in full and first — pacing never drops or truncates bytes
-// (G1-R1 P0-04 chunked waiting lives in waitForTokens).
+// (G1-R1 P0-04 chunked waiting lives in waitForTokens). A
+// non-cancellation pacing failure closes this connection (G1-R3
+// P0-04-R2): the CountFunc cannot return an error, so abnormal
+// convergence is the only way to stop unpaced transmission.
 func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
 	return func(n int64) {
 		counter.Add(n)
@@ -855,7 +866,7 @@ func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountF
 			c.diagnostic.Bytes(n, upload)
 		}
 		if lim := c.currentLimiter(); lim != nil {
-			paceCounted(c.ctx, lim, n, c.userID)
+			paceCounted(c.ctx, lim, n, c.userID, func(error) { _ = c.Close() })
 		}
 	}
 }
@@ -982,14 +993,15 @@ func (c *trackedPacketConn) Close() error {
 func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
 	// Same contract as trackedConn.makeCountFunc: count in full,
 	// resolve the limiter per invocation (P0-01), pace with chunked
-	// waiting (P0-04).
+	// waiting (P0-04), close the connection on a non-cancellation
+	// pacing failure (G1-R3 P0-04-R2).
 	return func(n int64) {
 		counter.Add(n)
 		if c.diagnostic != nil {
 			c.diagnostic.Bytes(n, upload)
 		}
 		if lim := c.currentLimiter(); lim != nil {
-			paceCounted(c.ctx, lim, n, c.userID)
+			paceCounted(c.ctx, lim, n, c.userID, func(error) { _ = c.Close() })
 		}
 	}
 }
