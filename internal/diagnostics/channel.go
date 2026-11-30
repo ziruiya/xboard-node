@@ -11,23 +11,276 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 const (
-	ingestPath   = "/api/v2/diagnostics/log1/ingest"
-	maxBody      = 4 << 20
-	maxCounter   = (1 << 53) - 1
-	queueSize    = 8
-	sendInterval = 10 * time.Second
+	ingestPath  = "/api/v2/diagnostics/log1/ingest"
+	maxBody     = 4 << 20
+	maxCounter  = (1 << 53) - 1
+	retryDelay  = 30 * time.Second
+	tickPeriod  = 200 * time.Millisecond
+	reportTTL   = 7 * 24 * time.Hour
+	nodeStaleIn = 15 * time.Minute
+
+	// LOG1-M-06 capacity model. A machine produces one report per node
+	// per window, all sealed at the same window boundary, so admission
+	// capacity must absorb a full window burst plus the previous
+	// window's undelivered residue. The soft limit tracks the number of
+	// distinct reporting nodes actually observed (4x headroom plus a
+	// fixed margin), never a fleet-specific node count. Hard caps bound
+	// memory regardless of producer behaviour.
+	minQueueReports = 128
+	maxQueueReports = 4096
+	maxQueueBytes   = 32 << 20
+	nodeHeadroom    = 4
+	nodeMargin      = 32
+	// maxTrackedNodes hard-bounds the node-statistics map: entries are
+	// pruned after nodeStaleIn, and if a burst of distinct node IDs
+	// still exceeds this cap the least recently seen are dropped.
+	maxTrackedNodes = 8192
 )
+
+// queuedReport is one undelivered window report plus its estimated
+// encoded size, used for the queue byte bound.
+type queuedReport struct {
+	report Report
+	size   int
+}
+
+// reportQueue is the bounded FIFO buffer between the per-node
+// collectors and the channel sender. When admission would exceed the
+// capacity model, queued reports are evicted and counted as dropped
+// under the fair eviction order documented on push: under sustained
+// overload the loss is shared across nodes and rotates across windows
+// instead of starving a fixed tail of nodes on every window
+// (LOG1-M-06 fairness requirement).
+type reportQueue struct {
+	mu         sync.Mutex
+	items      []queuedReport
+	bytes      int
+	nodes      map[int]time.Time
+	maxReports int
+	maxBytes   int
+	// Fairness state for the singleton fallback in evictionIndex:
+	// order holds node IDs in first-appearance order (pos indexes
+	// it), and rot is the retention-priority rotation, advanced by
+	// exactly one per new window (detected via the report window
+	// start), so the set of nodes whose single queued report is
+	// sacrificed rotates by stable node identity across windows
+	// instead of following slice positions.
+	order     []int
+	pos       map[int]int
+	rot       int
+	lastStart time.Time
+	hasStart  bool
+}
+
+func newReportQueue() *reportQueue {
+	return &reportQueue{
+		nodes:      make(map[int]time.Time),
+		pos:        make(map[int]int),
+		maxReports: maxQueueReports,
+		maxBytes:   maxQueueBytes,
+	}
+}
+
+func estimateReportSize(r Report) int {
+	return 512 + len(r.Users)*160 + len(r.Auth)*80 + len(r.Categories)*96
+}
+
+// softLimit is the admission limit implied by the capacity model for
+// the set of nodes observed recently.
+func (q *reportQueue) softLimit() int {
+	limit := nodeHeadroom*len(q.nodes) + nodeMargin
+	if limit < minQueueReports {
+		limit = minQueueReports
+	}
+	if limit > q.maxReports {
+		limit = q.maxReports
+	}
+	return limit
+}
+
+// push admits r, evicting queued reports (counted via onDrop) while
+// the queue exceeds its capacity model. It never blocks the producer.
+// A single report whose estimated size alone exceeds the byte hard
+// cap is rejected and counted, never queued (LOG1-M-06-R3-R1).
+//
+// Eviction order (LOG1-M-06 fairness): a node that holds several
+// queued reports gives up its oldest first — starting with the
+// incoming report's own node — so a node never loses its last queued
+// report while another node keeps duplicates. Only when every queued
+// node holds exactly one report does the fallback apply: the report
+// of the node with the lowest retention priority is sacrificed,
+// where priority is a per-window rotation over stable node identity
+// (see the reportQueue fields), so even when capacity is below the
+// node count the retained set rotates across windows and no fixed
+// node starves (LOG1-M-06-R2-R1).
+func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
+	size := estimateReportSize(r)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.hasStart && r.Start.After(q.lastStart) {
+		// Fixed step 1 (LOG1-M-06-R2-R1-R1): the rotation must not
+		// depend on any capacity figure — when the byte cap binds
+		// before the count limit, a capacity-derived step can be a
+		// multiple of the node count and the priority would never
+		// actually rotate. Step 1 cycles every node through the
+		// highest retention priority over successive windows.
+		q.rot++
+	}
+	if !q.hasStart || r.Start.After(q.lastStart) {
+		q.lastStart = r.Start
+		q.hasStart = true
+	}
+	q.nodes[r.NodeID] = now
+	if _, ok := q.pos[r.NodeID]; !ok {
+		q.pos[r.NodeID] = len(q.order)
+		q.order = append(q.order, r.NodeID)
+	}
+	pruned := false
+	for id, seen := range q.nodes {
+		if now.Sub(seen) > nodeStaleIn {
+			delete(q.nodes, id)
+			pruned = true
+		}
+	}
+	for len(q.nodes) > maxTrackedNodes {
+		oldest, oldestSeen := -1, time.Time{}
+		for id, seen := range q.nodes {
+			if oldest < 0 || seen.Before(oldestSeen) {
+				oldest, oldestSeen = id, seen
+			}
+		}
+		delete(q.nodes, oldest)
+		pruned = true
+	}
+	if pruned {
+		kept := q.order[:0]
+		for _, id := range q.order {
+			if _, ok := q.nodes[id]; ok {
+				kept = append(kept, id)
+			}
+		}
+		// Zero the tail slots of the reused backing array.
+		for i := len(kept); i < len(q.order); i++ {
+			q.order[i] = 0
+		}
+		q.order = kept
+		q.pos = make(map[int]int, len(kept))
+		for i, id := range kept {
+			q.pos[id] = i
+		}
+	}
+	if size > q.maxBytes {
+		onDrop()
+		return
+	}
+	q.items = append(q.items, queuedReport{report: r, size: size})
+	q.bytes += size
+	limit := q.softLimit()
+	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
+		idx := q.evictionIndex(r.NodeID)
+		q.bytes -= q.items[idx].size
+		q.removeAt(idx)
+		onDrop()
+	}
+}
+
+// rank returns the retention priority of a node under the current
+// rotation: the eviction fallback sacrifices the LARGEST rank.
+// Ranks are a cyclic rotation of first-appearance positions, so a
+// node's rank cycles through every value as windows advance.
+func (q *reportQueue) rank(node int) int {
+	n := len(q.order)
+	if n == 0 {
+		return 0
+	}
+	p, ok := q.pos[node]
+	if !ok {
+		return n // unseen identity: sacrifice first
+	}
+	return ((p-q.rot)%n + n) % n
+}
+
+// evictionIndex picks which queued report to sacrifice: the oldest
+// report of the incoming node when it holds at least two, otherwise
+// the oldest report of any node holding at least two, otherwise the
+// report whose node has the largest rotation rank (lowest retention
+// priority this window).
+func (q *reportQueue) evictionIndex(incoming int) int {
+	counts := make(map[int]int)
+	for _, item := range q.items {
+		counts[item.report.NodeID]++
+	}
+	if counts[incoming] >= 2 {
+		for i, item := range q.items {
+			if item.report.NodeID == incoming {
+				return i
+			}
+		}
+	}
+	for i, item := range q.items {
+		if counts[item.report.NodeID] >= 2 {
+			return i
+		}
+	}
+	victim, largest := 0, -1
+	for i, item := range q.items {
+		if r := q.rank(item.report.NodeID); r > largest {
+			victim, largest = i, r
+		}
+	}
+	return victim
+}
+
+// removeAt deletes items[idx], clearing the vacated tail slot so the
+// backing array does not retain a reference to the removed report
+// (LOG1-M-06-R3-R1).
+func (q *reportQueue) removeAt(idx int) {
+	copy(q.items[idx:], q.items[idx+1:])
+	q.items[len(q.items)-1] = queuedReport{}
+	q.items = q.items[:len(q.items)-1]
+}
+
+func (q *reportQueue) pop() (Report, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return Report{}, false
+	}
+	item := q.items[0]
+	q.items[0] = queuedReport{} // release the reference before reslicing
+	q.items = q.items[1:]
+	q.bytes -= item.size
+	return item.report, true
+}
+
+func (q *reportQueue) len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items)
+}
+
+// drain removes every queued report and returns how many there were,
+// for shutdown accounting.
+func (q *reportQueue) drain() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	n := len(q.items)
+	q.items = nil
+	q.bytes = 0
+	return n
+}
 
 type Channel struct {
 	endpoint, token, state string
 	machine                int
 	client                 *http.Client
-	queue                  chan Report
+	queue                  *reportQueue
 	drops                  atomic.Uint64
 	persisted              uint64
 }
@@ -43,7 +296,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	transport := &http.Transport{MaxIdleConns: 1, IdleConnTimeout: time.Minute}
 	c := &Channel{endpoint: url.String(), token: token, machine: machine,
 		state: filepath.Join(stateDir, "diag-m1-dropped-"+strconv.Itoa(machine)),
-		queue: make(chan Report, queueSize),
+		queue: newReportQueue(),
 		client: &http.Client{Transport: transport, Timeout: 5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
@@ -76,18 +329,18 @@ func (c *Channel) enqueue(r Report) {
 		c.drop()
 		return
 	}
-	select {
-	case c.queue <- r:
-	default:
-		c.drop()
-	}
+	c.queue.push(r, time.Now(), c.drop)
 }
 
 // Run owns delivery and persistence. Producers only interact with the
-// bounded report channel and the atomic counter.
+// bounded report queue and the atomic counter. While a backlog exists
+// the sender drains it tick by tick (5 sends/second plus round-trip),
+// which clears a full window burst long before the next window closes;
+// a retryable failure keeps the existing 30s backoff, and the 7-day
+// report TTL is unchanged (LOG1-M-06, semantics per M06-06 preserved).
 func (c *Channel) Run(ctx context.Context) {
 	defer c.client.CloseIdleConnections()
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(tickPeriod)
 	defer ticker.Stop()
 	var pending *Report
 	var next time.Time
@@ -95,8 +348,7 @@ func (c *Channel) Run(ctx context.Context) {
 		if pending != nil {
 			c.drop()
 		}
-		for len(c.queue) > 0 {
-			<-c.queue
+		for n := c.queue.drain(); n > 0; n-- {
 			c.drop()
 		}
 		_ = c.persist()
@@ -110,28 +362,27 @@ func (c *Channel) Run(ctx context.Context) {
 				continue
 			}
 			if pending == nil {
-				select {
-				case report := <-c.queue:
-					pending = &report
-				default:
+				report, ok := c.queue.pop()
+				if !ok {
 					continue
 				}
+				pending = &report
 			}
-			if now.Sub(pending.End) >= 7*24*time.Hour {
+			if now.Sub(pending.End) >= reportTTL {
 				c.drop()
 				pending = nil
 				continue
 			}
 			retry, accepted := c.send(ctx, *pending)
-			next = time.Now().Add(sendInterval)
 			if retry {
-				next = time.Now().Add(30 * time.Second)
+				next = time.Now().Add(retryDelay)
 				continue
 			}
 			if !accepted {
 				c.drop()
 			}
 			pending = nil
+			next = time.Now()
 		}
 	}
 }
