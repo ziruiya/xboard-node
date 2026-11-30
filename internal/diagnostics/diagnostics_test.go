@@ -33,7 +33,7 @@ func testTable(t *testing.T) *ASNTable {
 
 func testCollector(t *testing.T) (*Collector, *Channel) {
 	t.Helper()
-	channel := &Channel{queue: make(chan Report, 16)}
+	channel := &Channel{queue: newReportQueue()}
 	c := NewCollector(channel, testTable(t), 42)
 	generation := uint64(7)
 	c.SetGeneration(&generation)
@@ -49,13 +49,11 @@ func testCollector(t *testing.T) (*Collector, *Channel) {
 
 func drainReport(t *testing.T, channel *Channel) Report {
 	t.Helper()
-	select {
-	case r := <-channel.queue:
-		return r
-	default:
+	r, ok := channel.queue.pop()
+	if !ok {
 		t.Fatal("no report was enqueued at seal")
-		return Report{}
 	}
+	return r
 }
 
 func TestAggregationFixture(t *testing.T) {
@@ -176,8 +174,8 @@ func TestUnauthenticatedSeparation(t *testing.T) {
 	c, channel := testCollector(t)
 	c.unauthenticated(testBase.Add(5*time.Second), "vless", "policy_close", true)
 	c.unauthenticated(testBase.Add(6*time.Second), "vless", "policy_close", false)
-	c.unauthenticated(testBase.Add(7*time.Second), "bogus", "policy_close", true)   // dropped: protocol
-	c.unauthenticated(testBase.Add(8*time.Second), "vless", "not_a_class", true)   // dropped: class
+	c.unauthenticated(testBase.Add(7*time.Second), "bogus", "policy_close", true) // dropped: protocol
+	c.unauthenticated(testBase.Add(8*time.Second), "vless", "not_a_class", true)  // dropped: class
 	c.advance(testBase.Add(windowSize))
 	r := drainReport(t, channel)
 	if len(r.Users) != 0 {
@@ -325,11 +323,19 @@ func TestDroppedCounterPersistsAcrossRestart(t *testing.T) {
 }
 
 func TestQueueFullCountsDrop(t *testing.T) {
-	channel := &Channel{queue: make(chan Report, 1)}
-	channel.enqueue(Report{})
-	channel.enqueue(Report{}) // queue full -> drop
+	channel := &Channel{queue: newReportQueue()}
+	channel.queue.maxReports = 1
+	channel.enqueue(Report{NodeID: 1})
+	channel.enqueue(Report{NodeID: 2}) // over capacity -> oldest evicted + counted
 	if got := channel.drops.Load(); got != 1 {
 		t.Fatalf("drops = %d, want 1", got)
+	}
+	head, ok := channel.queue.pop()
+	// LOG1-M-06-R2-R1: with identity-rotation priority, node 1 holds
+	// the higher retention priority in the initial window, so the
+	// incoming node 2 report is the one sacrificed.
+	if !ok || head.NodeID != 1 {
+		t.Fatalf("survivor node = %d (ok=%v), want 1 (rotation priority)", head.NodeID, ok)
 	}
 }
 
