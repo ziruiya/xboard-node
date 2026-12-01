@@ -126,8 +126,22 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 			}
 		}
 	} else {
-		for k, v := range oc.Settings {
-			m[k] = v
+		arrayKey := xrayOutboundArrayKey(oc.Protocol)
+		if arrayKey == "" {
+			for k, v := range oc.Settings {
+				m[k] = v
+			}
+		} else if first, ok := firstOutboundObject(oc.Settings[arrayKey]); ok {
+			for k, v := range oc.Settings {
+				if k != arrayKey {
+					m[k] = v
+				}
+			}
+			translateXrayOutboundSettings(m, oc.Protocol, first)
+		} else {
+			for k, v := range oc.Settings {
+				m[k] = v
+			}
 		}
 	}
 
@@ -135,6 +149,83 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 		m["proxy_tag"] = oc.ProxyTag
 	}
 	return m
+}
+
+func xrayOutboundArrayKey(protocol string) string {
+	switch protocol {
+	case "socks", "http", "trojan", "shadowsocks":
+		return "servers"
+	case "vmess", "vless":
+		return "vnext"
+	default:
+		return ""
+	}
+}
+
+func firstOutboundObject(value any) (map[string]any, bool) {
+	items, ok := value.([]any)
+	if !ok || len(items) == 0 {
+		return nil, false
+	}
+	object, ok := items[0].(map[string]any)
+	return object, ok
+}
+
+func translateXrayOutboundSettings(outbound M, protocol string, first map[string]any) {
+	copyOutboundFields(outbound, first, map[string]string{
+		"address": "server",
+		"port":    "server_port",
+	})
+
+	switch protocol {
+	case "socks", "http":
+		copyOutboundFields(outbound, firstOutboundUser(first), map[string]string{
+			"user": "username",
+			"pass": "password",
+		})
+	case "vmess":
+		user := firstOutboundUser(first)
+		copyOutboundFields(outbound, user, map[string]string{
+			"id":      "uuid",
+			"alterId": "alter_id",
+		})
+		if security, ok := user["security"].(string); ok && security != "" {
+			outbound["security"] = security
+		}
+	case "vless":
+		user := firstOutboundUser(first)
+		copyOutboundFields(outbound, user, map[string]string{
+			"id": "uuid",
+		})
+		if flow, ok := user["flow"].(string); ok && flow != "" {
+			outbound["flow"] = flow
+		}
+	case "trojan":
+		copyOutboundFields(outbound, first, map[string]string{"password": "password"})
+	case "shadowsocks":
+		copyOutboundFields(outbound, first, map[string]string{
+			"method":   "method",
+			"password": "password",
+		})
+	}
+}
+
+func firstOutboundUser(first map[string]any) map[string]any {
+	user, _ := firstOutboundObject(first["users"])
+	return user
+}
+
+func copyOutboundFields(outbound M, source map[string]any, fields map[string]string) {
+	for sourceKey, targetKey := range fields {
+		if value, ok := source[sourceKey]; ok {
+			if targetKey == "server_port" {
+				if port, ok := value.(float64); ok {
+					value = int(port)
+				}
+			}
+			outbound[targetKey] = value
+		}
+	}
 }
 
 func mergeRouteList(a, b []map[string]any) []map[string]any {
