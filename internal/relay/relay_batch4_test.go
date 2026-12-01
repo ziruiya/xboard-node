@@ -280,6 +280,22 @@ func TestBuildRuleUDPUsesUDPMaxSessions(t *testing.T) {
 		m.mu.Unlock()
 		t.Fatalf("buildRuntimeLocked: %v", err)
 	}
+	// Another manager using the same rule code must not reuse component
+	// names or unregister this runtime's limiter when it closes.
+	other := NewManager(nil, 99, t.TempDir())
+	other.mu.Lock()
+	otherSpec := spec
+	otherSpec.ListenPort = freePort(t)
+	otherRT, otherErr := other.buildRuntimeLocked(otherSpec)
+	if otherErr != nil {
+		other.mu.Unlock()
+		m.closeRuntimeLocked(rt)
+		m.mu.Unlock()
+		t.Fatalf("second manager buildRuntimeLocked: %v", otherErr)
+	}
+	other.closeRuntimeLocked(otherRT)
+	other.mu.Unlock()
+
 	var climName string
 	for _, c := range rt.components {
 		if c.kind == "clim" {

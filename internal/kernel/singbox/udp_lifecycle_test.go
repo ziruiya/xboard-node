@@ -1,9 +1,11 @@
 package singbox
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -37,6 +39,23 @@ import (
 // see the UDP-0 report. The invariant across protocols is that no UDP
 // association survives an instance replacement.)
 func TestUDPLifecycleAcrossInstanceReplacement(t *testing.T) {
+	// This fixture reserves its proxy port with a TCPv6 wildcard socket.
+	// Muse's failures classify as the host lacking that capability, not a
+	// UDP lifecycle failure; keep running wherever TCPv6 binding is available.
+	reserved, err := net.Listen("tcp6", "[::]:0")
+	if err != nil {
+		if errors.Is(err, syscall.EAFNOSUPPORT) ||
+			errors.Is(err, syscall.EPROTONOSUPPORT) ||
+			errors.Is(err, syscall.EADDRNOTAVAIL) {
+			t.Skipf("TCPv6 wildcard binding is unavailable: %v", err)
+		}
+		t.Fatalf("reserve TCPv6 proxy port: %v", err)
+	}
+	port := reserved.Addr().(*net.TCPAddr).Port
+	if err := reserved.Close(); err != nil {
+		t.Fatalf("release reserved proxy port: %v", err)
+	}
+
 	// UDP echo server.
 	udpEcho, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -58,13 +77,6 @@ func TestUDPLifecycleAcrossInstanceReplacement(t *testing.T) {
 	udpEchoAddr := udpEcho.LocalAddr().(*net.UDPAddr)
 
 	tcpEcho := routingTestEcho(t)
-
-	reserved, err := net.Listen("tcp6", "[::]:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := reserved.Addr().(*net.TCPAddr).Port
-	reserved.Close()
 
 	// The generated config blocks private ranges by default; allow the
 	// loopback echo destinations explicitly in BOTH specs so the only

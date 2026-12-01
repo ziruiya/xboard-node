@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -62,6 +63,11 @@ const (
 
 	fdWarnRatio = 0.70
 	fdStopRatio = 0.85
+)
+
+var (
+	gostInitOnce             sync.Once
+	relayComponentGeneration atomic.Int64
 )
 
 // counters is one rule's folded traffic totals.
@@ -203,8 +209,6 @@ type Manager struct {
 	flushMu        sync.Mutex      // NODE-003: serializes flushTraffic end to end
 	stateReleased  bool            // guarded by mu; a retired manager can never write again
 	runCtx         context.Context // guarded by mu
-	gostInitOnce   sync.Once
-	genCounter     atomic.Int64 // R04: per-start generation, suffixes gost component names
 	state          *diskState
 	running        map[string]*ruleRuntime
 	zombies        map[string][]*ruleRuntime // closed services still draining; folded once idle
@@ -785,12 +789,11 @@ func unregisterComponents(rt *ruleRuntime) {
 	rt.components = nil
 }
 
-// ensureGostInit performs the one-time gost runtime initialization
-// (default logger + TLS config). This is the ONLY loader.Load call in
-// the process: its group-replacement semantics close everything
-// previously registered, so per-rule work uses the parser directly.
+// ensureGostInit performs gost runtime initialization once per process.
+// loader.Load replaces process-global registries, so a per-manager once
+// would let another Manager close components already in use.
 func (m *Manager) ensureGostInit() {
-	m.gostInitOnce.Do(func() {
+	gostInitOnce.Do(func() {
 		if err := loader.Load(&xconfig.Config{Log: &xconfig.LogConfig{Level: "error"}}); err != nil {
 			nlog.Core().Warn("relay gost init failed", "error", err)
 		}
@@ -818,7 +821,7 @@ func (m *Manager) ensureGostInit() {
 // Caller holds m.mu.
 func (m *Manager) buildRuntimeLocked(spec panel.RelayRule, pinnedIP ...string) (*ruleRuntime, error) {
 	m.ensureGostInit()
-	gen := m.genCounter.Add(1)
+	gen := relayComponentGeneration.Add(1)
 	targetIP := spec.TargetHost
 	if len(pinnedIP) != 0 {
 		targetIP = pinnedIP[0]
@@ -970,6 +973,16 @@ func (m *Manager) buildRule(spec panel.RelayRule, gen int64, targetIP string) (r
 				return nil, fmt.Errorf("register conn limiter %s: %w", climName, err)
 			}
 			built.components = append(built.components, componentRef{kind: "clim", name: climName})
+			// gost initializes conn limiter generators asynchronously; do not
+			// return a runtime until its limiter can serve a key.
+			const probeKey = "203.0.113.7"
+			deadline := time.Now().Add(10 * time.Second)
+			for lim.Limiter(probeKey) == nil {
+				if !time.Now().Before(deadline) {
+					return nil, fmt.Errorf("conn limiter %s readiness timed out after 10s", climName)
+				}
+				runtime.Gosched()
+			}
 			svcCfg.CLimiter = climName
 		}
 		if spec.RateInBps != nil || spec.RateOutBps != nil {
