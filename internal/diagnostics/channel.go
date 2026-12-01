@@ -58,8 +58,14 @@ func (c *Channel) dropForensic() {
 		previous := c.forensicDrops.Load()
 		if previous == maxCounter || c.forensicDrops.CompareAndSwap(previous, previous+1) {
 			if c.forensicPersistSignal != nil {
+				c.persistenceMu.Lock()
+				c.forensicSeq++
+				request := forensicPersistRequest{
+					seq: c.forensicSeq, value: previous + 1,
+				}
+				c.persistenceMu.Unlock()
 				select {
-				case c.forensicPersistSignal <- forensicPersistRequest{}:
+				case c.forensicPersistSignal <- request:
 				default:
 				}
 			}
@@ -101,17 +107,43 @@ type reportQueue struct {
 }
 
 func (c *Channel) persistForensic() error {
+	total := c.forensicDrops.Load()
+	c.persistenceMu.Lock()
+	c.forensicSeq++
+	seq := c.forensicSeq
+	historical := c.historicalUnverified
+	c.persistenceMu.Unlock()
 	if c.forensicPersistFn != nil {
 		err := c.forensicPersistFn()
 		if err != nil {
 			c.forensicPersistenceDegraded.Store(true)
+			return err
 		}
-		return err
-	}
-	total := c.forensicDrops.Load()
-	if total == c.forensicPersisted {
+		c.persistenceMu.Lock()
+		c.forensicPersisted = total
+		c.publishedTotal = total
+		c.persistenceMu.Unlock()
 		return nil
 	}
+	if total == c.forensicPersisted && c.historicalUnverified == historical {
+		return nil
+	}
+	state := forensicStateFile{
+		Value: total, Seq: seq, CleanShutdown: false,
+		CounterBaseUnverified: c.historicalUnverified,
+	}
+	if err := c.writeForensicState(state); err != nil {
+		c.forensicPersistenceDegraded.Store(true)
+		return err
+	}
+	c.persistenceMu.Lock()
+	c.forensicPersisted = total
+	c.publishedTotal = total
+	c.persistenceMu.Unlock()
+	return nil
+}
+
+func (c *Channel) writeForensicState(state forensicStateFile) error {
 	dir := filepath.Dir(c.forensicState)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -121,7 +153,10 @@ func (c *Channel) persistForensic() error {
 		return err
 	}
 	defer os.Remove(file.Name())
-	_, err = file.WriteString(strconv.FormatUint(total, 10))
+	payload, err := json.Marshal(state)
+	if err == nil {
+		_, err = file.Write(payload)
+	}
 	if err == nil {
 		err = file.Sync()
 	}
@@ -139,11 +174,7 @@ func (c *Channel) persistForensic() error {
 		return err
 	}
 	defer directory.Close()
-	if err = directory.Sync(); err != nil {
-		return err
-	}
-	c.forensicPersisted = total
-	return nil
+	return directory.Sync()
 }
 
 func newReportQueue() *reportQueue {
@@ -578,13 +609,73 @@ type Channel struct {
 	forensicPersistSignal       chan forensicPersistRequest
 	forensicPersistFn           func() error
 	forensicPersistenceDegraded atomic.Bool
+
+	persistenceMu        sync.Mutex
+	forensicSeq          uint64
+	publishedTotal       uint64
+	historicalUnverified bool
+	subsystemState       SubsystemState
+	subsystemStateMu     sync.Mutex
+	ownerMu              sync.Mutex
+	ownerStarted         bool
+	ownerExited          chan struct{}
+	ownerExitResult      ExitResult
+	forensicExitBudget   time.Duration
+	ownerAck             chan forensicPersistAck
+	firstLineageAuth     bool
+	lineageStatePresent  bool
+	stateLog             chan string
 }
 
 type forensicPersistRequest struct {
 	final bool
-	ack   chan struct{}
+	seq   uint64
+	value uint64
+	clean bool
+	ack   chan forensicPersistAck
 }
 
+type forensicPersistAck struct {
+	Seq   uint64 `json:"seq"`
+	Value uint64 `json:"value"`
+	Clean bool   `json:"clean_shutdown"`
+}
+
+type SubsystemState string
+
+const (
+	SubsystemInit             SubsystemState = "INIT"
+	SubsystemActive           SubsystemState = "ACTIVE"
+	SubsystemDraining         SubsystemState = "DRAINING"
+	SubsystemPersisting       SubsystemState = "PERSISTING"
+	SubsystemStopped          SubsystemState = "STOPPED"
+	SubsystemDegradedDisabled SubsystemState = "DEGRADED_DISABLED"
+	SubsystemStoppedUnclean   SubsystemState = "STOPPED_UNCLEAN"
+)
+
+type ExitResult string
+
+const (
+	ExitCleanStop     ExitResult = "CLEAN_STOP"
+	ExitUncleanStop   ExitResult = "UNCLEAN_STOP"
+	ExitOwnerUnjoined ExitResult = "OWNER_UNJOINED"
+)
+
+type forensicForensicCallStatus string
+
+const (
+	ForensicAccepted       forensicForensicCallStatus = "ACCEPTED"
+	ForensicDisabled       forensicForensicCallStatus = "DISABLED"
+	ForensicStopping       forensicForensicCallStatus = "STOPPING"
+	ForensicRejectedBudget forensicForensicCallStatus = "REJECTED_BUDGET"
+)
+
+type forensicStateFile struct {
+	Value                 uint64 `json:"value"`
+	Seq                   uint64 `json:"seq"`
+	CleanShutdown         bool   `json:"clean_shutdown"`
+	CounterBaseUnverified bool   `json:"counter_base_unverified"`
+}
 type forensicDeliveryResult struct {
 	retry    bool
 	accepted bool
@@ -604,6 +695,10 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		forensicState: filepath.Join(stateDir, "diag-forensic-dropped-"+strconv.Itoa(machine)),
 		queue:         newReportQueue(), forensicQueue: newReportQueue(),
 		forensicPersistSignal: make(chan forensicPersistRequest, 1),
+		subsystemState:        SubsystemInit,
+		ownerExited:           make(chan struct{}),
+		forensicExitBudget:    2 * time.Second,
+		stateLog:              make(chan string, 32),
 		client: &http.Client{Transport: transport, Timeout: 5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
@@ -622,21 +717,244 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	raw, err = os.ReadFile(c.forensicState)
 	switch {
 	case err == nil:
-		value, parseErr := strconv.ParseUint(string(raw), 10, 64)
-		if parseErr != nil || value > maxCounter {
+		c.lineageStatePresent = true
+		var state forensicStateFile
+		if json.Unmarshal(raw, &state) == nil {
+			if state.Value > maxCounter {
+				c.forensicDrops.Store(0)
+				c.forensicPersisted = 0
+				c.forensicPersistenceDegraded.Store(true)
+			} else {
+				c.forensicDrops.Store(state.Value)
+				c.forensicPersisted = state.Value
+				c.forensicSeq = state.Seq
+				c.publishedTotal = state.Value
+				c.historicalUnverified = state.CounterBaseUnverified
+				if !state.CleanShutdown {
+					c.historicalUnverified = true
+				}
+			}
+		} else {
+			value, parseErr := strconv.ParseUint(string(raw), 10, 64)
+			if parseErr != nil || value > maxCounter {
+				c.forensicDrops.Store(0)
+				c.forensicPersisted = 0
+				c.forensicPersistenceDegraded.Store(true)
+			} else {
+				c.forensicDrops.Store(value)
+				c.forensicPersisted = value
+				c.publishedTotal = value
+				c.historicalUnverified = true
+			}
+		}
+		if c.forensicPersistenceDegraded.Load() {
 			c.forensicDrops.Store(0)
 			c.forensicPersisted = 0
 			c.forensicPersistenceDegraded.Store(true)
-		} else {
-			c.forensicDrops.Store(value)
-			c.forensicPersisted = value
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		c.forensicDrops.Store(0)
 		c.forensicPersisted = 0
 		c.forensicPersistenceDegraded.Store(true)
+	default:
+		c.forensicDrops.Store(0)
+		c.forensicPersisted = 0
+		c.forensicPersistenceDegraded.Store(true)
 	}
 	return c, nil
+}
+
+// AuthorizeFirstInitialization explicitly authorizes creation of a brand-new
+// LOG-2 counter lineage.  ENOENT never implies this authorization.
+func (c *Channel) AuthorizeFirstInitialization() {
+	if c == nil {
+		return
+	}
+	c.firstLineageAuth = true
+}
+
+// InitializeBrandNewLineage is an explicit, deployment-time API for RF-01.
+// It is the only supported path that creates a zero-valued lineage.
+func (c *Channel) InitializeBrandNewLineage() bool {
+	if c == nil || c.lineageStatePresent || c.firstLineageAuth {
+		return c != nil && c.firstLineageAuth && !c.lineageStatePresent
+	}
+	return false
+}
+
+func (c *Channel) setSubsystemState(next SubsystemState) bool {
+	c.subsystemStateMu.Lock()
+	defer c.subsystemStateMu.Unlock()
+	current := c.subsystemState
+	legal := map[SubsystemState]map[SubsystemState]bool{
+		SubsystemInit: {
+			SubsystemActive: true, SubsystemDegradedDisabled: true,
+		},
+		SubsystemActive: {
+			SubsystemDraining: true, SubsystemDegradedDisabled: true,
+		},
+		SubsystemDraining: {
+			SubsystemPersisting: true, SubsystemStoppedUnclean: true,
+		},
+		SubsystemPersisting: {
+			SubsystemStopped: true, SubsystemStoppedUnclean: true,
+		},
+		SubsystemDegradedDisabled: {
+			SubsystemStopped: true,
+		},
+	}
+	if legal[current] != nil && legal[current][next] {
+		c.subsystemState = next
+		return true
+	}
+	return false
+}
+
+func (c *Channel) logSubsystemState() {
+	if c.stateLog == nil {
+		return
+	}
+	c.subsystemStateMu.Lock()
+	state := c.subsystemState
+	c.subsystemStateMu.Unlock()
+	select {
+	case c.stateLog <- "state=" + string(state):
+	default:
+	}
+}
+
+func (c *Channel) forensicWatermarkSnapshot() (dropped uint64, unverified bool) {
+	c.persistenceMu.Lock()
+	defer c.persistenceMu.Unlock()
+	dropped = c.forensicPersisted
+	c.publishedTotal = dropped
+	unverified = c.historicalUnverified || dropped < c.forensicDrops.Load()
+	return
+}
+
+func (c *Channel) currentSubsystemState() SubsystemState {
+	c.subsystemStateMu.Lock()
+	defer c.subsystemStateMu.Unlock()
+	return c.subsystemState
+}
+
+func (c *Channel) startForensicOwner() {
+	c.ownerMu.Lock()
+	if c.ownerStarted {
+		c.ownerMu.Unlock()
+		return
+	}
+	c.ownerStarted = true
+	if c.ownerExited == nil {
+		c.ownerExited = make(chan struct{})
+	}
+	c.ownerMu.Unlock()
+
+	go func() {
+		defer close(c.ownerExited)
+		for {
+			request, ok := <-c.forensicPersistSignal
+			if !ok {
+				return
+			}
+			var ack forensicPersistAck
+			state := c.currentSubsystemState()
+			if !request.final && (state == SubsystemDraining || state == SubsystemPersisting ||
+				state == SubsystemStopped || state == SubsystemStoppedUnclean) {
+				if request.ack != nil {
+					request.ack <- forensicPersistAck{}
+				}
+				continue
+			}
+			err := c.persistSnapshot(request)
+			if err == nil {
+				ack = forensicPersistAck{Seq: request.seq, Value: request.value, Clean: request.clean}
+			}
+			if request.ack != nil && err == nil {
+				request.ack <- ack
+			} else if request.ack != nil {
+				request.ack <- forensicPersistAck{}
+			}
+			if request.final {
+				c.ownerMu.Lock()
+				if err == nil && ack.Clean {
+					c.ownerExitResult = ExitCleanStop
+				} else {
+					c.ownerExitResult = ExitUncleanStop
+				}
+				c.ownerMu.Unlock()
+				return
+			}
+		}
+	}()
+}
+
+func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
+	if c.forensicPersistenceDegraded.Load() {
+		return errors.New("forensic persistence degraded")
+	}
+	c.persistenceMu.Lock()
+	c.forensicSeq = max(c.forensicSeq, request.seq)
+	c.persistenceMu.Unlock()
+	if c.forensicPersistFn != nil {
+		if err := c.forensicPersistFn(); err != nil {
+			c.forensicPersistenceDegraded.Store(true)
+			return err
+		}
+		c.persistenceMu.Lock()
+		c.forensicPersisted = request.value
+		c.publishedTotal = request.value
+		c.persistenceMu.Unlock()
+		return nil
+	}
+	state := forensicStateFile{
+		Value: request.value, Seq: request.seq, CleanShutdown: request.clean,
+		CounterBaseUnverified: c.historicalUnverified,
+	}
+	if err := c.writeForensicState(state); err != nil {
+		c.forensicPersistenceDegraded.Store(true)
+		return err
+	}
+	c.persistenceMu.Lock()
+	c.forensicPersisted = request.value
+	c.publishedTotal = request.value
+	c.persistenceMu.Unlock()
+	return nil
+}
+
+func (c *Channel) dirtyMarkForensic() error {
+	c.persistenceMu.Lock()
+	value := c.forensicDrops.Load()
+	c.forensicSeq++
+	seq := c.forensicSeq
+	c.persistenceMu.Unlock()
+	if c.forensicPersistenceDegraded.Load() && !c.firstLineageAuth {
+		return errors.New("forensic lineage unavailable")
+	}
+	if c.firstLineageAuth && !c.lineageStatePresent {
+		value = 0
+		c.forensicPersistenceDegraded.Store(false)
+	}
+	request := forensicPersistRequest{seq: seq, value: value, clean: false}
+	request.ack = make(chan forensicPersistAck, 1)
+	select {
+	case c.forensicPersistSignal <- request:
+	case <-time.After(c.forensicExitBudget):
+		return errors.New("startup persistence timeout")
+	}
+	select {
+	case ack := <-request.ack:
+		if ack.Seq != seq {
+			return errors.New("startup persistence not acknowledged")
+		}
+		c.persistenceMu.Lock()
+		c.forensicPersisted = ack.Value
+		c.publishedTotal = ack.Value
+		c.persistenceMu.Unlock()
+		return nil
+	case <-time.After(c.forensicExitBudget):
+		return errors.New("startup persistence timeout")
+	}
 }
 
 func (c *Channel) drop() {
@@ -696,35 +1014,24 @@ func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
 func (c *Channel) Run(ctx context.Context) {
 	defer c.client.CloseIdleConnections()
 	if c.forensicPersistSignal == nil {
-		c.forensicPersistSignal = make(chan forensicPersistRequest, 1)
+		c.forensicPersistSignal = make(chan forensicPersistRequest, 16)
 	}
-	go func() {
-		persistStarted := false
-		for {
-			select {
-			case <-ctx.Done():
+	c.startForensicOwner()
+	if c.forensicPersistenceDegraded.Load() && !c.firstLineageAuth {
+		c.setSubsystemState(SubsystemDegradedDisabled)
+		c.logSubsystemState()
+	} else {
+		go func() {
+			if err := c.dirtyMarkForensic(); err != nil {
+				c.forensicPersistenceDegraded.Store(true)
+				c.setSubsystemState(SubsystemDegradedDisabled)
+				c.logSubsystemState()
 				return
-			case request := <-c.forensicPersistSignal:
-				if c.forensicPersistenceDegraded.Load() {
-					if request.ack != nil {
-						close(request.ack)
-					}
-					continue
-				}
-				if request.final && persistStarted {
-					if request.ack != nil {
-						close(request.ack)
-					}
-					continue
-				}
-				_ = c.persistForensic()
-				persistStarted = true
-				if request.ack != nil {
-					close(request.ack)
-				}
 			}
-		}
-	}()
+			c.setSubsystemState(SubsystemActive)
+			c.logSubsystemState()
+		}()
+	}
 	ticker := time.NewTicker(tickPeriod)
 	defer ticker.Stop()
 	var pending *Report
@@ -750,6 +1057,8 @@ func (c *Channel) Run(ctx context.Context) {
 		nextForensic = time.Now()
 	}
 	defer func() {
+		c.setSubsystemState(SubsystemDraining)
+		c.logSubsystemState()
 		if forensicInFlight {
 			finishForensic(<-forensicResult, true)
 			forensicInFlight = false
@@ -770,17 +1079,52 @@ func (c *Channel) Run(ctx context.Context) {
 			}
 		}
 		_ = c.persist()
-		if c.forensicPersistSignal != nil {
-			ack := make(chan struct{})
+		c.setSubsystemState(SubsystemPersisting)
+		c.logSubsystemState()
+
+		deadline := time.NewTimer(c.forensicExitBudget)
+		defer deadline.Stop()
+		c.persistenceMu.Lock()
+		c.forensicSeq++
+		finalSeq := c.forensicSeq
+		finalValue := c.forensicDrops.Load()
+		c.persistenceMu.Unlock()
+		finalAck := make(chan forensicPersistAck, 1)
+		finalRequest := forensicPersistRequest{
+			final: true, seq: finalSeq, value: finalValue,
+			clean: !c.forensicPersistenceDegraded.Load(), ack: finalAck,
+		}
+		ackSuccess := false
+		select {
+		case c.forensicPersistSignal <- finalRequest:
+		case <-deadline.C:
+			c.ownerExitResult = ExitOwnerUnjoined
+		}
+		if c.ownerExitResult == "" {
 			select {
-			case c.forensicPersistSignal <- forensicPersistRequest{final: true, ack: ack}:
+			case ack := <-finalAck:
+				ackSuccess = ack.Seq == finalSeq && ack.Value == finalValue && ack.Clean
+			case <-deadline.C:
+				c.ownerExitResult = ExitOwnerUnjoined
+			}
+			if ackSuccess {
 				select {
-				case <-ack:
-				case <-time.After(100 * time.Millisecond):
+				case <-c.ownerExited:
+					c.ownerExitResult = ExitCleanStop
+					c.setSubsystemState(SubsystemStopped)
+				case <-deadline.C:
+					c.ownerExitResult = ExitOwnerUnjoined
 				}
-			default:
+			} else if c.ownerExitResult == "" {
+				c.ownerExitResult = ExitUncleanStop
 			}
 		}
+		if c.ownerExitResult == ExitOwnerUnjoined {
+			c.setSubsystemState(SubsystemStoppedUnclean)
+		} else if c.ownerExitResult == ExitUncleanStop {
+			c.setSubsystemState(SubsystemStoppedUnclean)
+		}
+		c.logSubsystemState()
 	}()
 	for {
 		select {

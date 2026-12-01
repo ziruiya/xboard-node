@@ -1007,6 +1007,7 @@ func TestSketchOverflowLimit(t *testing.T) {
 		s.closeReason(testBase.Add(time.Duration(user+1)*time.Millisecond), ReasonEstablished)
 	}
 	c.channel.forensicDrops.Store(37)
+	c.channel.forensicPersisted = 37
 	c.advance(testBase.Add(windowSize))
 	rows := 0
 	overflow := uint64(0)

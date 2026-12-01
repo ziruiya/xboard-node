@@ -22,21 +22,22 @@ type Report struct {
 // ForensicReport is the IF-06 forensic envelope. Estimates leave the
 // process; their source sketches and the per-window salt stay in memory.
 type ForensicReport struct {
-	Type                    string    `json:"type"`
-	MachineID               int       `json:"machine_id"`
-	Token                   string    `json:"token"`
-	NodeID                  int       `json:"node_id"`
-	Generation              uint64    `json:"agent_generation"`
-	Start                   time.Time `json:"window_start_utc"`
-	End                     time.Time `json:"window_end_utc"`
-	ShardIndex              int       `json:"shard_index"`
-	ShardTotal              int       `json:"shard_total"`
-	Dropped                 uint64    `json:"dropped_total"`
-	ObservedConnections     uint64    `json:"observed_connections"`
-	ClockOffsetMS           *int64    `json:"clock_offset_ms,omitempty"`
-	ClockSyncState          *string   `json:"clock_sync_state,omitempty"`
-	SketchOverflowUsers     uint64    `json:"sketch_overflow_users"`
-	SketchOverflowSaturated bool      `json:"sketch_overflow_saturated"`
+	Type                         string    `json:"type"`
+	MachineID                    int       `json:"machine_id"`
+	Token                        string    `json:"token"`
+	NodeID                       int       `json:"node_id"`
+	Generation                   uint64    `json:"agent_generation"`
+	Start                        time.Time `json:"window_start_utc"`
+	End                          time.Time `json:"window_end_utc"`
+	ShardIndex                   int       `json:"shard_index"`
+	ShardTotal                   int       `json:"shard_total"`
+	Dropped                      uint64    `json:"dropped_total"`
+	DroppedCounterBaseUnverified *bool     `json:"dropped_counter_base_unverified,omitempty"`
+	ObservedConnections          uint64    `json:"observed_connections"`
+	ClockOffsetMS                *int64    `json:"clock_offset_ms,omitempty"`
+	ClockSyncState               *string   `json:"clock_sync_state,omitempty"`
+	SketchOverflowUsers          uint64    `json:"sketch_overflow_users"`
+	SketchOverflowSaturated      bool      `json:"sketch_overflow_saturated"`
 	// carried_domain_unattributed_sessions counts carried domain sessions
 	// whose salted domain identity cannot be re-derived in the new window.
 	CarriedDomainUnattributedSessions uint64        `json:"carried_domain_unattributed_sessions"`

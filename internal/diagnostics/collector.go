@@ -38,6 +38,18 @@ type categoryWindow struct {
 	users [64]uint64
 }
 
+type WindowState string
+
+const (
+	WindowOpen             WindowState = "OPEN"
+	WindowSealed           WindowState = "SEALED"
+	WindowDelivering       WindowState = "DELIVERING"
+	WindowDelivered        WindowState = "DELIVERED"
+	WindowPartiallyDropped WindowState = "PARTIALLY_DROPPED"
+	WindowDropped          WindowState = "DROPPED"
+	WindowAbandoned        WindowState = "ABANDONED"
+)
+
 type Collector struct {
 	mu                                sync.Mutex
 	table                             *ASNTable
@@ -72,6 +84,7 @@ type Collector struct {
 	forensicSessionEntryCharge        int
 	carriedDomainUnattributedSessions uint64
 	domainTargetSessions              uint64
+	windowState                       WindowState
 }
 
 type Session struct {
@@ -90,7 +103,7 @@ type Session struct {
 
 func NewCollector(channel *Channel, table *ASNTable, node int) *Collector {
 	return &Collector{channel: channel, table: table, node: node, seed: maphash.MakeSeed(),
-		active: make(map[*Session]struct{}), forensicEnabled: true}
+		active: make(map[*Session]struct{}), forensicEnabled: true, windowState: WindowOpen}
 }
 
 // SetForensicEnabled toggles forensic collection without changing M1 collection.
@@ -107,6 +120,7 @@ func (c *Collector) SetForensicEnabled(enabled bool) {
 	}
 	c.forensicEnabled = enabled
 	if !enabled {
+		c.windowState = WindowAbandoned
 		c.releaseForensicUsers()
 		c.releaseForensicSessions()
 		return
@@ -189,6 +203,7 @@ func (c *Collector) reset(start, since time.Time) {
 	c.releaseForensicUsers()
 	c.releaseForensicSessionLedger()
 	c.start, c.since, c.last = start, since, since
+	c.windowState = WindowOpen
 	c.users = make(map[int]*userWindow)
 	c.auth = make(map[authKey]AuthRow)
 	c.forensicSalt = randomSalt()
@@ -529,6 +544,7 @@ func (c *Collector) addCategory(label category, s *Session) {
 }
 
 func (c *Collector) seal(until time.Time) {
+	c.windowState = WindowSealed
 	r := Report{Type: "diag.m1.v1", NodeID: c.node, Generation: c.generation,
 		Start: c.start, End: c.start.Add(windowSize), ObservedConnections: c.observed,
 		Users: []UserRow{}, Auth: []AuthRow{}, Categories: []CategoryRow{}}
@@ -591,6 +607,7 @@ func (c *Collector) seal(until time.Time) {
 // Concentration uses exact opened plus carried-session observations as the denominator.
 func (c *Collector) sealForensic() {
 	if !c.forensicEnabled {
+		c.windowState = WindowAbandoned
 		return
 	}
 	rowCount := len(c.forensicUsers) + len(c.forensicCounts)
@@ -599,6 +616,7 @@ func (c *Collector) sealForensic() {
 		c.channel.dropForensic()
 		return
 	}
+	c.windowState = WindowDelivering
 	defer agentForensicBudget.release(forensicBufferClass, bufferCharge)
 	rows := make([]ForensicRow, 0, rowCount)
 	for id, u := range c.forensicUsers {
@@ -612,13 +630,22 @@ func (c *Collector) sealForensic() {
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].UserID < rows[j].UserID })
 	chunks := shardForensicRows(rows)
-	droppedTotal := c.channel.forensicDrops.Load()
+	droppedTotal, counterUnverified := c.channel.forensicWatermarkSnapshot()
+	var counterUnverifiedPtr *bool
+	subsystemState := c.channel.currentSubsystemState()
+	if subsystemState == SubsystemActive ||
+		subsystemState == SubsystemDraining ||
+		subsystemState == SubsystemPersisting {
+		value := counterUnverified
+		counterUnverifiedPtr = &value
+	}
 	offset, state, hasClock := c.channel.clockState(c.start, c.start.Add(windowSize))
 	for i, chunk := range chunks {
 		fr := ForensicReport{Type: "diag.forensic.v1", NodeID: c.node,
 			Generation: c.generation, Start: c.start, End: c.start.Add(windowSize),
 			ShardIndex: i + 1, ShardTotal: len(chunks),
 			Dropped: droppedTotal, ObservedConnections: c.observed,
+			DroppedCounterBaseUnverified:      counterUnverifiedPtr,
 			SketchOverflowUsers:               c.sketchOverflowUsers,
 			SketchOverflowSaturated:           c.forensicOverflowSaturated,
 			CarriedDomainUnattributedSessions: c.carriedDomainUnattributedSessions,
