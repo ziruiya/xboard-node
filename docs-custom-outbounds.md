@@ -23,6 +23,22 @@
 }
 ```
 
+## Settings Format
+
+The canonical panel format is Xray-style settings. For sing-box, the kernel
+translates the first `servers` or `vnext` entry into sing-box's flat outbound
+fields:
+
+| Protocol | Xray-style fields | Sing-box fields |
+|----------|-------------------|-----------------|
+| socks, http | `servers[0].address`, `port`, `users[0].user`, `pass` | `server`, `server_port`, `username`, `password` |
+| vmess | `vnext[0].address`, `port`, `users[0].id`, `alterId`, `security` | `server`, `server_port`, `uuid`, `alter_id`, `security` |
+| vless | `vnext[0].address`, `port`, `users[0].id`, `flow` | `server`, `server_port`, `uuid`, `flow` |
+| trojan | `servers[0].address`, `port`, `password` | `server`, `server_port`, `password` |
+| shadowsocks | `servers[0].address`, `port`, `method`, `password` | `server`, `server_port`, `method`, `password` |
+
+Sing-box-native flat settings are also accepted and passed through unchanged.
+
 ## Supported Protocols
 
 | Protocol | Xray | Sing-box |
