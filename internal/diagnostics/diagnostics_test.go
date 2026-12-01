@@ -379,6 +379,61 @@ func TestChannelIsolationUnreachablePanel(t *testing.T) {
 	}
 }
 
+func TestCorruptForensicDropStateDegradesWithoutBlockingM1(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "diag-m1-dropped-9"), []byte("3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "diag-forensic-dropped-9"), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 9)
+	if err != nil {
+		t.Fatalf("corrupt forensic state prevented channel creation: %v", err)
+	}
+	if got := ch.forensicDrops.Load(); got != 0 {
+		t.Fatalf("corrupt forensic state loaded as %d, want 0", got)
+	}
+	if !ch.forensicPersistenceDegraded.Load() {
+		t.Fatal("corrupt forensic state did not mark persistence degraded")
+	}
+	ch.enqueue(Report{NodeID: 1, Start: testBase, End: testBase.Add(windowSize)})
+	if _, ok := ch.queue.pop(); !ok {
+		t.Fatal("M1 send path could not queue after corrupt forensic state")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "diag-m1-dropped-9"), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewChannel("https://panel.example.invalid", "token", dir, 9); err == nil {
+		t.Fatal("corrupt M1 state unexpectedly allowed channel creation")
+	}
+}
+
+func TestForensicNodeFairEviction(t *testing.T) {
+	q := newReportQueue()
+	q.maxReports = 3
+	start := testBase
+	for round := 0; round < 30; round++ {
+		node := round%3 + 1
+		q.enqueueForensic(ForensicReport{NodeID: node, Start: start.Add(time.Duration(round) * windowSize), Rows: []ForensicRow{{UserID: node}}},
+			time.Now(), func() {})
+	}
+	minBacklog, maxBacklog := 100, 0
+	for node := 1; node <= 3; node++ {
+		n := q.forensicNodeCounts[node]
+		if n < minBacklog {
+			minBacklog = n
+		}
+		if n > maxBacklog {
+			maxBacklog = n
+		}
+	}
+	if maxBacklog-minBacklog > 1 {
+		t.Fatalf("queued forensic backlogs are not node-fair: %v", q.forensicNodeCounts)
+	}
+}
+
 func TestEmbeddedASNTableLoads(t *testing.T) {
 	table, err := LoadASNTable("")
 	if err != nil {

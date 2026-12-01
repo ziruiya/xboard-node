@@ -161,21 +161,19 @@ func TestSpaceSavingConcentrationScenarios(t *testing.T) {
 				}
 			}
 			if len(sketch.counters) != len(scenario.counts) {
-				t.Fatalf("counter count=%d, want exact distinct count %d", len(sketch.counters), len(scenario.counts))
+				t.Fatalf("counter count=%d, want %d", len(sketch.counters), len(scenario.counts))
 			}
 			for _, counter := range sketch.counters {
 				if counter.estimate != 0 {
-					t.Fatalf("no-replacement scenario has estimate error=%d", counter.estimate)
+					t.Fatalf("no-replacement estimate=%d", counter.estimate)
 				}
 			}
 		})
 	}
-
 	t.Run("more than 64 distinct targets with replacement", func(t *testing.T) {
-		const targets = SpaceSavingCapacity + 36
 		sketch := NewSpaceSaving()
-		exact := make([]uint64, targets)
-		for i := 0; i < targets; i++ {
+		exact := make([]uint64, SpaceSavingCapacity+36)
+		for i := range exact {
 			exact[i] = uint64(i + 1)
 		}
 		for repeat := 0; repeat < 20; repeat++ {
@@ -184,15 +182,85 @@ func TestSpaceSavingConcentrationScenarios(t *testing.T) {
 			}
 		}
 		if len(sketch.counters) != SpaceSavingCapacity {
-			t.Fatalf("stored targets=%d, want bounded capacity %d", len(sketch.counters), SpaceSavingCapacity)
+			t.Fatalf("stored=%d, want %d", len(sketch.counters), SpaceSavingCapacity)
 		}
 		for _, counter := range sketch.counters {
 			if counter.count == 0 || counter.count+counter.estimate == 0 {
-				t.Fatalf("invalid replacement counter: %+v", counter)
+				t.Fatalf("invalid counter: %+v", counter)
 			}
 		}
-		// count+estimate is the SpaceSaving estimate, not an exact frequency;
-		// replacements can leave targets absent when cardinality exceeds capacity.
+	})
+}
+
+func TestSpaceSavingProductionShareReconciliation(t *testing.T) {
+	t.Run("no replacement exact top shares", func(t *testing.T) {
+		exact := map[uint64]uint64{1: 500, 2: 300, 3: 150, 4: 50}
+		u := &forensicUserWindow{top: NewSpaceSaving()}
+		total := uint64(0)
+		for key, count := range exact {
+			for i := uint64(0); i < count; i++ {
+				u.top.Add(key)
+			}
+			total += count
+		}
+		u.observed = total
+		top1, top5, ok := estimatedShares(u)
+		if !ok {
+			t.Fatal("estimated shares unavailable")
+		}
+		if math.Abs(top1-float64(500)/float64(total)) > 1e-12 || math.Abs(top5-1) > 1e-12 {
+			t.Fatalf("no-replacement shares top1=%f top5=%f", top1, top5)
+		}
+	})
+	t.Run("replacement classic error bound", func(t *testing.T) {
+		for _, reverse := range []bool{false, true} {
+			u := &forensicUserWindow{top: NewSpaceSaving()}
+			total := uint64(0)
+			exact := make(map[uint64]uint64)
+			for key := uint64(1); key <= 100; key++ {
+				exact[key] = 1
+			}
+			exact[1], exact[2], exact[3], exact[4], exact[5] = 1200, 900, 700, 500, 300
+			for _, count := range exact {
+				total += count
+			}
+			keys := make([]uint64, 0, len(exact))
+			for key := range exact {
+				keys = append(keys, key)
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				if reverse {
+					return keys[i] > keys[j]
+				}
+				return keys[i] < keys[j]
+			})
+			for _, key := range keys {
+				for i := uint64(0); i < exact[key]; i++ {
+					u.top.Add(key)
+				}
+			}
+			u.observed = total
+			top1, top5, ok := estimatedShares(u)
+			if !ok {
+				t.Fatal("estimated shares unavailable")
+			}
+			trueTop1 := float64(exact[1]) / float64(total)
+			trueTop5 := float64(exact[1]+exact[2]+exact[3]+exact[4]+exact[5]) / float64(total)
+			bound := float64(total/uint64(SpaceSavingCapacity)) / float64(total)
+			if math.Abs(top1-trueTop1) > bound+1e-12 || math.Abs(top5-trueTop5) > bound+1e-12 {
+				t.Errorf("shares top1=%f/%f top5=%f/%f bound=%f", top1, trueTop1, top5, trueTop5, bound)
+			}
+			top := u.top.Top(5)
+			found := make(map[uint64]bool)
+			for _, v := range top {
+				found[v.key] = true
+			}
+			for key := uint64(1); key <= 5; key++ {
+				if !found[key] {
+					t.Errorf("true top-5 key %d was not retained", key)
+				}
+			}
+		}
 	})
 }
 
@@ -689,6 +757,162 @@ func int64Ptr(v int64) *int64 { return &v }
 
 func stringPtr(v string) *string { return &v }
 
+func TestMonotonicDegradedUserRegistry(t *testing.T) {
+	c, ch := testCollector(t)
+	c.recordForensicOverflow(77)
+	c.recordForensicOverflow(77)
+	c.ensureCountsOnlyUser(77)
+	if got := c.sketchOverflowUsers; got != 1 {
+		t.Fatalf("distinct degraded users=%d, want 1", got)
+	}
+	if c.forensicCounts[77] == nil {
+		t.Fatal("degraded user missing counts-only row")
+	}
+
+	c.ensureForensicUser(77)
+	c.ensureForensicUser(77)
+	if _, full := c.forensicUsers[77]; full {
+		t.Fatal("degraded user was re-promoted to a full sketch")
+	}
+	c.sealForensic()
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok {
+		t.Fatal("degraded forensic report missing")
+	}
+	if fr.SketchOverflowUsers != 1 || fr.SketchOverflowSaturated {
+		t.Fatalf("degraded header=%+v", fr)
+	}
+}
+
+func TestDegradedUserCountsUnavailableGapAndMigration(t *testing.T) {
+	t.Run("counts unavailable then storage recovered", func(t *testing.T) {
+		c, ch := testCollector(t)
+
+		if !c.reserveForensicMapBase() {
+			t.Fatal("failed to reserve shared forensic counts map base")
+		}
+		c.forensicOverflowUsers = make(map[int]struct{})
+
+		_, used := agentForensicBudget.snapshot()
+		leave := forensicCountsBudget - used[forensicCountsClass] - 64
+		if leave <= 0 || !agentForensicBudget.reserve(forensicCountsClass, leave) {
+			t.Fatal("failed to exhaust forensic counts budget for degraded-user gap")
+		}
+		heldBudget := true
+		defer func() {
+			if heldBudget {
+				agentForensicBudget.release(forensicCountsClass, leave)
+			}
+		}()
+
+		c.markForensicDegraded(77)
+		if c.forensicCounts[77] != nil {
+			t.Fatal("counts row unexpectedly allocated while counts budget was exhausted")
+		}
+		if got := c.sketchOverflowUsers; got != 1 {
+			t.Fatalf("degraded registry count=%d, want 1", got)
+		}
+
+		agentForensicBudget.release(forensicCountsClass, leave)
+		heldBudget = false
+
+		for i := 0; i < 3; i++ {
+			_, counts := c.ensureForensicUser(77)
+			if counts == nil {
+				t.Fatalf("ensureForensicUser %d returned no counts-only row after recovery", i)
+			}
+			counts.observed++
+		}
+		if _, full := c.forensicUsers[77]; full {
+			t.Fatal("degraded user received a full forensic sketch")
+		}
+		if got := c.sketchOverflowUsers; got != 1 {
+			t.Fatalf("sketchOverflowUsers=%d, want exactly once", got)
+		}
+		if got := c.forensicCounts[77]; got == nil || got.observed != 3 {
+			t.Fatalf("counts-only row after recovery=%+v, want observed=3", got)
+		}
+
+		c.sealForensic()
+		fr, ok := ch.forensicQueue.popForensic()
+		if !ok {
+			t.Fatal("counts-only forensic report missing")
+		}
+		if len(fr.Rows) != 1 {
+			t.Fatalf("emitted forensic rows=%d, want 1", len(fr.Rows))
+		}
+		row := fr.Rows[0]
+		if row.UserID != 77 {
+			t.Fatalf("emitted row=%+v, want counts-only user 77", row)
+		}
+		if row.DestIPEstV4 != nil || row.DestPortEst != nil {
+			t.Fatalf("degraded user emitted sketch fields: %+v", row)
+		}
+	})
+
+	t.Run("live sketch migrates on degradation", func(t *testing.T) {
+		c, ch := testCollector(t)
+		u, counts := c.ensureForensicUser(88)
+		if u == nil || counts != nil {
+			t.Fatal("user 88 did not allocate a live sketch")
+		}
+		u.histogram.Web = 3
+		u.histogram.DNS = 2
+		u.dialFail = 4
+		u.policyClose = 5
+		u.establishedClose = 6
+		u.observed = 7
+		u.initial = 8
+
+		c.markForensicDegraded(88)
+		if _, full := c.forensicUsers[88]; full {
+			t.Fatal("live sketch remained after migration to counts-only")
+		}
+		got := c.forensicCounts[88]
+		if got == nil {
+			t.Fatal("migration did not create counts-only row")
+		}
+		if got.histogram.Web != 3 || got.histogram.DNS != 2 ||
+			got.dialFail != 4 || got.policyClose != 5 ||
+			got.establishedClose != 6 || got.observed != 7 || got.initial != 8 {
+			t.Fatalf("migrated counts=%+v, want live sketch totals", got)
+		}
+		if got := c.sketchOverflowUsers; got != 1 {
+			t.Fatalf("sketchOverflowUsers=%d, want 1", got)
+		}
+
+		c.sealForensic()
+		fr, ok := ch.forensicQueue.popForensic()
+		if !ok {
+			t.Fatal("migrated forensic report missing")
+		}
+		if len(fr.Rows) != 1 {
+			t.Fatalf("emitted forensic rows=%d, want 1", len(fr.Rows))
+		}
+		row := fr.Rows[0]
+		if row.UserID != 88 || row.PortWeb != 3 || row.PortDNS != 2 ||
+			row.TaxonomyDialFail != 4 || row.TaxonomyPolicyClose != 5 ||
+			row.TaxonomyEstablishedClose != 6 {
+			t.Fatalf("migrated emitted row=%+v", row)
+		}
+	})
+}
+
+func TestDegradedUserRegistrySaturation(t *testing.T) {
+	c, _ := testCollector(t)
+	for i := 1; i <= MaxForensicOverflowUsers; i++ {
+		c.markForensicDegraded(i)
+	}
+	c.markForensicDegraded(MaxForensicOverflowUsers + 1)
+	if !c.forensicOverflowSaturated {
+		t.Fatal("registry saturation did not set overflowSaturated")
+	}
+	if c.sketchOverflowUsers != MaxForensicOverflowUsers {
+		t.Fatalf("sketchOverflowUsers=%d, want saturated count %d", c.sketchOverflowUsers, MaxForensicOverflowUsers)
+	}
+	c.sealForensic()
+}
+
 func TestSketchOverflowLimit(t *testing.T) {
 	c, ch := testCollector(t)
 	dst := netip.MustParseAddr("203.0.113.9")
@@ -758,6 +982,75 @@ func TestSketchOverflowLimit(t *testing.T) {
 		overflowRow.DestPrefixEstV4 != nil || overflowRow.DestPrefixEstV6 != nil ||
 		overflowRow.DestPortEst != nil || overflowRow.DestTop1Share != nil || overflowRow.DestTop5Share != nil {
 		t.Fatalf("counts-only user has sketch output: %+v", *overflowRow)
+	}
+}
+
+func TestForensicSealSnapshotsClockHeaderAcrossShards(t *testing.T) {
+	c, ch := testCollector(t)
+	dst := netip.MustParseAddr("203.0.113.9")
+	src := netip.MustParseAddr("192.0.2.1")
+	for user := 1; user <= 1025; user++ {
+		s := c.open(testBase.Add(time.Duration(user)*time.Millisecond), user, src, dst, false, 80)
+		if s == nil {
+			t.Fatalf("session %d not opened", user)
+		}
+		s.closeReason(testBase.Add(time.Duration(user+1)*time.Millisecond), ReasonEstablished)
+	}
+
+	for i := 0; i < 3; i++ {
+		received := testBase.Add(time.Duration(10+i) * time.Second)
+		ch.sampleClock(received.Add(100*time.Millisecond), 0, received)
+	}
+
+	stopMutating := make(chan struct{})
+	mutateDone := make(chan struct{})
+	go func() {
+		defer close(mutateDone)
+		i := 0
+		for {
+			select {
+			case <-stopMutating:
+				return
+			default:
+				received := testBase.Add(time.Duration(10+i%20) * time.Second)
+				offset := int64(100)
+				if i%2 != 0 {
+					offset = 9000
+				}
+				ch.sampleClock(received.Add(time.Duration(offset)*time.Millisecond), 0, received)
+				i++
+			}
+		}
+	}()
+
+	c.sealForensic()
+	close(stopMutating)
+	<-mutateDone
+
+	var firstOffset *int64
+	var firstState *string
+	shards := 0
+	for {
+		fr, ok := ch.forensicQueue.popForensic()
+		if !ok {
+			break
+		}
+		shards++
+		if shards == 1 {
+			firstOffset = fr.ClockOffsetMS
+			firstState = fr.ClockSyncState
+		} else {
+			if (firstOffset == nil) != (fr.ClockOffsetMS == nil) ||
+				(firstState == nil) != (fr.ClockSyncState == nil) ||
+				(firstOffset != nil && *firstOffset != *fr.ClockOffsetMS) ||
+				(firstState != nil && *firstState != *fr.ClockSyncState) {
+				t.Fatalf("clock header differs across shards: first=(%v,%v) shard=(%v,%v)",
+					firstOffset, firstState, fr.ClockOffsetMS, fr.ClockSyncState)
+			}
+		}
+	}
+	if shards < 2 {
+		t.Fatalf("seal emitted %d shard(s), want at least 2", shards)
 	}
 }
 

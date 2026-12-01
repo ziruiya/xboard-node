@@ -364,6 +364,9 @@ func (h *PortCategoryCounts) Add(port uint16, udp bool) {
 }
 
 func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCountsOnlyUser) {
+	if _, degraded := c.forensicOverflowUsers[id]; degraded {
+		return nil, c.ensureCountsOnlyUser(id)
+	}
 	u := c.forensicUsers[id]
 	if u != nil {
 		return u, nil
@@ -375,7 +378,7 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 	}
 	if len(c.forensicUsers) < MaxForensicUsers &&
 		agentForensicBudget.reserve(forensicSketchClass, forensicSketchCharge()) {
-		if c.forensicUsers == nil && !c.reserveForensicMapBase() {
+		if c.forensicUsers == nil && !c.reserveForensicUserMapBase() {
 			agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
 			return nil, c.ensureCountsOnlyUser(id)
 		}
@@ -389,58 +392,94 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 	if counts := c.ensureCountsOnlyUser(id); counts != nil {
 		return nil, counts
 	}
-	_, exists := c.forensicOverflowUsers[id]
-	if !exists && len(c.forensicOverflowUsers) < MaxForensicOverflowUsers &&
-		agentForensicBudget.reserve(forensicCountsClass, forensicMapEntryCharge) {
-		if c.forensicOverflowUsers == nil && !c.reserveForensicMapBase() {
-			agentForensicBudget.release(forensicCountsClass, forensicMapEntryCharge)
-			return nil, nil
-		}
-		if c.forensicOverflowUsers == nil {
-			c.forensicOverflowUsers = make(map[int]struct{})
-		}
-		c.forensicOverflowUsers[id] = struct{}{}
-		c.sketchOverflowUsers++
-	}
+	c.markForensicDegraded(id)
 	return nil, nil
 }
 
 func (c *Collector) ensureCountsOnlyUser(id int) *forensicCountsOnlyUser {
+	c.markForensicDegraded(id)
+	return c.forensicCounts[id]
+}
+
+// markForensicDegraded is the single monotonic degradation registry for a window.
+// Once a user is marked, all later sessions are counts-only and the full sketch
+// is never re-enabled for that user.
+func (c *Collector) markForensicDegraded(id int) {
+	if _, exists := c.forensicOverflowUsers[id]; exists {
+		if c.forensicCounts[id] == nil {
+			c.ensureCountsOnlyStorage(id)
+		}
+		return
+	}
+	counts := c.ensureCountsOnlyStorage(id)
+
+	if len(c.forensicOverflowUsers) >= MaxForensicOverflowUsers {
+		c.forensicOverflowSaturated = true
+		return
+	}
+	if c.forensicOverflowUsers == nil {
+		if c.forensicMapBaseCharge == 0 && !c.reserveForensicMapBase() {
+			c.forensicOverflowSaturated = true
+			return
+		}
+		c.forensicOverflowUsers = make(map[int]struct{})
+	}
+	if !agentForensicBudget.reserve(forensicCountsClass, forensicMapEntryCharge) {
+		c.forensicOverflowSaturated = true
+		return
+	}
+	c.forensicOverflowUsers[id] = struct{}{}
+	c.sketchOverflowUsers = uint64(len(c.forensicOverflowUsers))
+	_ = counts
+}
+
+func (c *Collector) ensureCountsOnlyStorage(id int) *forensicCountsOnlyUser {
 	if counts := c.forensicCounts[id]; counts != nil {
+		return counts
+	}
+	if u := c.forensicUsers[id]; u != nil {
+		if len(c.forensicCounts) >= MaxForensicCountsOnlyUsers ||
+			!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
+			c.forensicOverflowSaturated = true
+			return nil
+		}
+		counts := &forensicCountsOnlyUser{
+			histogram: u.histogram, dialFail: u.dialFail, policyClose: u.policyClose,
+			establishedClose: u.establishedClose, observed: u.observed, initial: u.initial,
+		}
+		if c.forensicCounts == nil {
+			if c.forensicMapBaseCharge == 0 && !c.reserveForensicMapBase() {
+				agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
+				c.forensicOverflowSaturated = true
+				return nil
+			}
+			c.forensicCounts = make(map[int]*forensicCountsOnlyUser)
+		}
+		delete(c.forensicUsers, id)
+		agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
+		c.forensicCounts[id] = counts
 		return counts
 	}
 	if len(c.forensicCounts) >= MaxForensicCountsOnlyUsers ||
 		!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
-		return nil
-	}
-	if c.forensicCounts == nil && !c.reserveForensicMapBase() {
-		agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
+		c.forensicOverflowSaturated = true
 		return nil
 	}
 	if c.forensicCounts == nil {
+		if c.forensicMapBaseCharge == 0 && !c.reserveForensicMapBase() {
+			agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
+			c.forensicOverflowSaturated = true
+			return nil
+		}
 		c.forensicCounts = make(map[int]*forensicCountsOnlyUser)
 	}
 	counts := &forensicCountsOnlyUser{}
 	c.forensicCounts[id] = counts
-	c.sketchOverflowUsers++
 	return counts
 }
 
 func (c *Collector) recordForensicOverflow(id int) {
-	if _, exists := c.forensicOverflowUsers[id]; exists ||
-		len(c.forensicOverflowUsers) >= MaxForensicOverflowUsers ||
-		!agentForensicBudget.reserve(forensicCountsClass, forensicMapEntryCharge) {
-		return
-	}
-	if c.forensicOverflowUsers == nil && !c.reserveForensicMapBase() {
-		agentForensicBudget.release(forensicCountsClass, forensicMapEntryCharge)
-		return
-	}
-	if c.forensicOverflowUsers == nil {
-		c.forensicOverflowUsers = make(map[int]struct{})
-	}
-	c.forensicOverflowUsers[id] = struct{}{}
-	c.sketchOverflowUsers++
+	c.markForensicDegraded(id)
 }
 
 func (c *Collector) reserveForensicMapBase() bool {
@@ -448,6 +487,14 @@ func (c *Collector) reserveForensicMapBase() bool {
 		return false
 	}
 	c.forensicMapBaseCharge += forensicMapBaseCharge
+	return true
+}
+
+func (c *Collector) reserveForensicUserMapBase() bool {
+	if !agentForensicBudget.reserve(forensicSketchClass, forensicMapBaseCharge) {
+		return false
+	}
+	c.forensicUserMapBaseCharge += forensicMapBaseCharge
 	return true
 }
 
@@ -462,11 +509,14 @@ func (c *Collector) releaseForensicUsers() {
 		agentForensicBudget.release(forensicCountsClass, forensicMapEntryCharge)
 	}
 	agentForensicBudget.release(forensicCountsClass, c.forensicMapBaseCharge)
+	agentForensicBudget.release(forensicSketchClass, c.forensicUserMapBaseCharge)
 	c.forensicUsers = nil
 	c.forensicCounts = nil
 	c.forensicOverflowUsers = nil
 	c.forensicMapBaseCharge = 0
+	c.forensicUserMapBaseCharge = 0
 	c.sketchOverflowUsers = 0
+	c.forensicOverflowSaturated = false
 }
 
 func (c *Collector) addSaltedSketchKey(h *HyperLogLog, raw []byte) {

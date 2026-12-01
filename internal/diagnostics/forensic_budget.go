@@ -1,5 +1,26 @@
 package diagnostics
 
+/*
+Forensic budget category ledger (16 MiB process-wide):
+
+category             charge basis
+forensicUsers        each user: p=10 HLL register arrays (5 x 1024 bytes),
+                     SpaceSaving counter slice at capacity 64, user struct, map entry
+                     at high-water capacity; user-map header/buckets also charged
+forensicCounts       counts-only user struct plus map entry at high-water capacity,
+                     overflow registry entry/map, shared map base/buckets
+forensicOverflowUsers distinct degraded-user registry entries at high-water capacity
+forensicSketch       per-user HLL/SpaceSaving backing structures and sidecar pointers
+forensicSession      session sidecar struct plus map entry/header/bucket high-water
+forensicQueue        both M1 and forensic reportQueue backing arrays at capacity;
+                     growth reserves old plus new backing arrays; pending reports
+                     include their encoded/struct and pending row charges
+forensicBuffer       seal row buffer and JSON/marshal staging charges
+
+The global ceiling remains ForensicMemoryBudget (16 MiB); class caps in
+forensicBudgetCaps are advisory class partitions and never raise the ceiling.
+*/
+
 import (
 	"sync"
 )
@@ -7,8 +28,8 @@ import (
 const (
 	ForensicMemoryBudget = 16 << 20
 
-	forensicSketchBudget        = 8 << 20
-	forensicCountsBudget        = 3 << 20
+	forensicSketchBudget        = 7 << 20
+	forensicCountsBudget        = 4 << 20
 	forensicSessionBudget       = 1 << 20
 	forensicQueueBudget         = 2 << 20
 	forensicBufferBudget        = 2 << 20

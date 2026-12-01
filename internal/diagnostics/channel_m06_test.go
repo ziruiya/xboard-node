@@ -147,6 +147,69 @@ func runChannel(t *testing.T, ch *Channel) (cancel context.CancelFunc, done chan
 	return cancel, done
 }
 
+func TestBlockedForensicPersistDoesNotStallM1(t *testing.T) {
+	ingest := &fakeIngest{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(ingest.handler))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	ch, err := NewChannel(srv.URL, "token", dir, 9)
+	if err != nil {
+		t.Fatalf("NewChannel: %v", err)
+	}
+	ch.client = srv.Client()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var persistMu sync.Mutex
+	persistCalls := 0
+	ch.forensicPersistFn = func() error {
+		persistMu.Lock()
+		persistCalls++
+		persistMu.Unlock()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	}
+
+	cancel, done := runChannel(t, ch)
+	ch.dropForensic()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("forensic persist goroutine did not enter blocked persist")
+	}
+
+	now := time.Now()
+	ch.enqueue(Report{NodeID: 42, Start: now.Add(-windowSize), End: now})
+	deadline := time.Now().Add(3 * time.Second)
+	for ingest.landedM1Total() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := ingest.landedM1Total(); got != 1 {
+		cancel()
+		t.Fatalf("M1 reports delivered=%d, want 1 while forensic persist blocked", got)
+	}
+
+	close(release)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Channel.Run did not return after cancellation")
+	}
+	persistMu.Lock()
+	calls := persistCalls
+	persistMu.Unlock()
+	if calls < 1 {
+		t.Fatalf("forensic persist call count=%d, want >=1 after release", calls)
+	}
+}
+
 func windowReport(node int, start time.Time) Report {
 	return Report{
 		Type:   "log1_window",

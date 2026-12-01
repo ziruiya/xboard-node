@@ -61,7 +61,9 @@ type Collector struct {
 	forensicCounts                    map[int]*forensicCountsOnlyUser
 	sketchOverflowUsers               uint64
 	forensicOverflowUsers             map[int]struct{}
+	forensicOverflowSaturated         bool
 	forensicMapBaseCharge             int
+	forensicUserMapBaseCharge         int
 	forensicSessions                  map[*Session]*forensicSessionState
 	forensicSessionMapCharge          int
 	carriedDomainUnattributedSessions uint64
@@ -187,6 +189,9 @@ func (c *Collector) reset(start, since time.Time) {
 	if c.forensicEnabled {
 		c.forensicUsers = nil
 		c.forensicCounts = nil
+		c.forensicOverflowUsers = nil
+		c.sketchOverflowUsers = 0
+		c.forensicOverflowSaturated = false
 	}
 	c.carriedDomainUnattributedSessions = 0
 	c.categories = [categoryCount]categoryWindow{}
@@ -459,7 +464,10 @@ func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseRe
 	}
 	bucket := c.bucket(u)
 	bucket.Closed++
-	if c.forensicSessions[s] != nil && c.forensicEnabled {
+	if c.forensicEnabled {
+		if c.forensicSessions[s] == nil {
+			c.markForensicDegraded(s.user)
+		}
 		fu, counts := c.ensureForensicUser(s.user)
 		if fu != nil {
 			incrementTaxonomy(&fu.dialFail, &fu.policyClose, &fu.establishedClose, reason)
@@ -574,6 +582,9 @@ func (c *Collector) sealForensic() {
 	defer agentForensicBudget.release(forensicBufferClass, bufferCharge)
 	rows := make([]ForensicRow, 0, rowCount)
 	for id, u := range c.forensicUsers {
+		if _, degraded := c.forensicOverflowUsers[id]; degraded {
+			continue
+		}
 		rows = append(rows, forensicRow(id, u))
 	}
 	for id, u := range c.forensicCounts {
@@ -582,15 +593,17 @@ func (c *Collector) sealForensic() {
 	sort.Slice(rows, func(i, j int) bool { return rows[i].UserID < rows[j].UserID })
 	chunks := shardForensicRows(rows)
 	droppedTotal := c.channel.forensicDrops.Load()
+	offset, state, hasClock := c.channel.clockState(c.start, c.start.Add(windowSize))
 	for i, chunk := range chunks {
 		fr := ForensicReport{Type: "diag.forensic.v1", NodeID: c.node,
 			Generation: c.generation, Start: c.start, End: c.start.Add(windowSize),
 			ShardIndex: i + 1, ShardTotal: len(chunks),
 			Dropped: droppedTotal, ObservedConnections: c.observed,
 			SketchOverflowUsers:               c.sketchOverflowUsers,
+			SketchOverflowSaturated:           c.forensicOverflowSaturated,
 			CarriedDomainUnattributedSessions: c.carriedDomainUnattributedSessions,
 			Rows:                              chunk}
-		if offset, state, ok := c.channel.clockState(c.start, c.start.Add(windowSize)); ok {
+		if hasClock {
 			fr.ClockOffsetMS = &offset
 			fr.ClockSyncState = &state
 		}

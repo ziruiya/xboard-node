@@ -57,6 +57,12 @@ func (c *Channel) dropForensic() {
 	for {
 		previous := c.forensicDrops.Load()
 		if previous == maxCounter || c.forensicDrops.CompareAndSwap(previous, previous+1) {
+			if c.forensicPersistSignal != nil {
+				select {
+				case c.forensicPersistSignal <- struct{}{}:
+				default:
+				}
+			}
 			return
 		}
 	}
@@ -84,14 +90,22 @@ type reportQueue struct {
 	// start), so the set of nodes whose single queued report is
 	// sacrificed rotates by stable node identity across windows
 	// instead of following slice positions.
-	order     []int
-	pos       map[int]int
-	rot       int
-	lastStart time.Time
-	hasStart  bool
+	order              []int
+	pos                map[int]int
+	rot                int
+	lastStart          time.Time
+	hasStart           bool
+	forensicNodeCounts map[int]int
 }
 
 func (c *Channel) persistForensic() error {
+	if c.forensicPersistFn != nil {
+		err := c.forensicPersistFn()
+		if err != nil {
+			c.forensicPersistenceDegraded.Store(true)
+		}
+		return err
+	}
 	total := c.forensicDrops.Load()
 	if total == c.forensicPersisted {
 		return nil
@@ -132,8 +146,9 @@ func (c *Channel) persistForensic() error {
 
 func newReportQueue() *reportQueue {
 	return &reportQueue{
-		maxReports: maxQueueReports,
-		maxBytes:   maxQueueBytes,
+		maxReports:         maxQueueReports,
+		maxBytes:           maxQueueBytes,
+		forensicNodeCounts: make(map[int]int),
 	}
 }
 
@@ -295,6 +310,14 @@ func (q *reportQueue) evictionIndex(incoming int) int {
 // backing array does not retain a reference to the removed report
 // (LOG1-M-06-R3-R1).
 func (q *reportQueue) removeAt(idx int) {
+	if idx >= 0 && idx < len(q.items) && q.items[idx].forensic != nil {
+		node := q.items[idx].forensic.NodeID
+		if q.forensicNodeCounts[node] <= 1 {
+			delete(q.forensicNodeCounts, node)
+		} else {
+			q.forensicNodeCounts[node]--
+		}
+	}
 	copy(q.items[idx:], q.items[idx+1:])
 	q.items[len(q.items)-1] = queuedReport{}
 	q.items = q.items[:len(q.items)-1]
@@ -362,7 +385,9 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		if nextCap > q.maxReports {
 			nextCap = q.maxReports
 		}
-		requiredItemsCharge = nextCap * int(unsafe.Sizeof(queuedReport{}))
+		oldCharge := cap(q.items) * int(unsafe.Sizeof(queuedReport{}))
+		newCharge := nextCap * int(unsafe.Sizeof(queuedReport{}))
+		requiredItemsCharge = oldCharge + newCharge
 	}
 	additionalItemsCharge := requiredItemsCharge - q.forensicItemsCharge
 	if additionalItemsCharge > 0 {
@@ -384,15 +409,13 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	}
 	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes})
 	q.bytes += size
+	if q.forensicNodeCounts == nil {
+		q.forensicNodeCounts = make(map[int]int)
+	}
+	q.forensicNodeCounts[r.NodeID]++
 	limit := q.softLimit()
 	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
-		idx := -1
-		for i := range q.items {
-			if q.items[i].forensic != nil {
-				idx = i
-				break
-			}
-		}
+		idx := q.evictIndexForensicLocked()
 		if idx < 0 {
 			idx = q.evictionIndex(r.NodeID)
 		}
@@ -401,6 +424,40 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		q.removeAt(idx)
 		onDrop()
 	}
+}
+
+// evictIndexForensicLocked chooses the largest node backlog, then the oldest
+// queued report within that node. q.mu must be held by the caller.
+func (q *reportQueue) evictIndexForensicLocked() int {
+	victimNode, maxCount, found := 0, 0, false
+	for node, count := range q.forensicNodeCounts {
+		if !found || count > maxCount {
+			victimNode, maxCount, found = node, count, true
+		} else if count == maxCount {
+			// Equal-sized backlogs are resolved by the oldest report overall.
+			current, candidate := len(q.items), len(q.items)
+			for i, item := range q.items {
+				if item.forensic != nil && item.forensic.NodeID == victimNode && i < current {
+					current = i
+				}
+				if item.forensic != nil && item.forensic.NodeID == node && i < candidate {
+					candidate = i
+				}
+			}
+			if candidate < current {
+				victimNode = node
+			}
+		}
+	}
+	if !found {
+		return -1
+	}
+	for i, item := range q.items {
+		if item.forensic != nil && item.forensic.NodeID == victimNode {
+			return i
+		}
+	}
+	return -1
 }
 
 func (q *reportQueue) popForensic() (*ForensicReport, bool) {
@@ -429,17 +486,16 @@ func (q *reportQueue) popForensicWithCharge() (*ForensicReport, int, bool) {
 func (q *reportQueue) evictOldestForensic(onDrop func()) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for i, item := range q.items {
-		if item.forensic == nil {
-			continue
-		}
-		q.bytes -= item.size
-		agentForensicBudget.release(forensicQueueClass, item.budgetBytes)
-		q.removeAt(i)
-		onDrop()
-		return true
+	idx := q.evictIndexForensicLocked()
+	if idx < 0 {
+		return false
 	}
-	return false
+	item := q.items[idx]
+	q.bytes -= item.size
+	agentForensicBudget.release(forensicQueueClass, item.budgetBytes)
+	q.removeAt(idx)
+	onDrop()
+	return true
 }
 
 func (q *reportQueue) len() int {
@@ -459,6 +515,7 @@ func (q *reportQueue) drain() int {
 	}
 	q.items = nil
 	q.bytes = 0
+	q.forensicNodeCounts = make(map[int]int)
 	agentForensicBudget.release(forensicQueueClass, q.forensicItemsCharge)
 	q.forensicItemsCharge = 0
 	return n
@@ -471,20 +528,23 @@ func (q *reportQueue) stats() (int, int) {
 }
 
 type Channel struct {
-	endpoint, token, state string
-	forensicState          string
-	machine                int
-	client                 *http.Client
-	queue                  *reportQueue
-	forensicQueue          *reportQueue
-	queueMu                sync.Mutex
-	drops                  atomic.Uint64
-	forensicDrops          atomic.Uint64
-	persisted              uint64
-	forensicPersisted      uint64
-	forensicRetryDelay     time.Duration
-	clockMu                sync.Mutex
-	clockSamples           []clockSample
+	endpoint, token, state      string
+	forensicState               string
+	machine                     int
+	client                      *http.Client
+	queue                       *reportQueue
+	forensicQueue               *reportQueue
+	queueMu                     sync.Mutex
+	drops                       atomic.Uint64
+	forensicDrops               atomic.Uint64
+	persisted                   uint64
+	forensicPersisted           uint64
+	forensicRetryDelay          time.Duration
+	clockMu                     sync.Mutex
+	clockSamples                []clockSample
+	forensicPersistSignal       chan struct{}
+	forensicPersistFn           func() error
+	forensicPersistenceDegraded atomic.Bool
 }
 
 type forensicDeliveryResult struct {
@@ -505,6 +565,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		state:         filepath.Join(stateDir, "diag-m1-dropped-"+strconv.Itoa(machine)),
 		forensicState: filepath.Join(stateDir, "diag-forensic-dropped-"+strconv.Itoa(machine)),
 		queue:         newReportQueue(), forensicQueue: newReportQueue(),
+		forensicPersistSignal: make(chan struct{}, 1),
 		client: &http.Client{Transport: transport, Timeout: 5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
@@ -525,12 +586,17 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	case err == nil:
 		value, parseErr := strconv.ParseUint(string(raw), 10, 64)
 		if parseErr != nil || value > maxCounter {
-			return nil, errors.New("invalid forensic diagnostic drop state")
+			c.forensicDrops.Store(0)
+			c.forensicPersisted = 0
+			c.forensicPersistenceDegraded.Store(true)
+		} else {
+			c.forensicDrops.Store(value)
+			c.forensicPersisted = value
 		}
-		c.forensicDrops.Store(value)
-		c.forensicPersisted = value
 	case !errors.Is(err, os.ErrNotExist):
-		return nil, errors.New("cannot read forensic diagnostic drop state")
+		c.forensicDrops.Store(0)
+		c.forensicPersisted = 0
+		c.forensicPersistenceDegraded.Store(true)
 	}
 	return c, nil
 }
@@ -591,6 +657,22 @@ func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
 // report TTL is unchanged (LOG1-M-06, semantics per M06-06 preserved).
 func (c *Channel) Run(ctx context.Context) {
 	defer c.client.CloseIdleConnections()
+	if c.forensicPersistSignal == nil {
+		c.forensicPersistSignal = make(chan struct{}, 1)
+	}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.forensicPersistSignal:
+				if c.forensicPersistenceDegraded.Load() {
+					continue
+				}
+				_ = c.persistForensic()
+			}
+		}
+	}()
 	ticker := time.NewTicker(tickPeriod)
 	defer ticker.Stop()
 	var pending *Report
@@ -647,7 +729,6 @@ func (c *Channel) Run(ctx context.Context) {
 			finishForensic(result, false)
 		case now := <-ticker.C:
 			m1Persisted := c.persist() == nil
-			forensicPersisted := c.persistForensic() == nil
 			if pending == nil {
 				if report, ok := c.queue.pop(); ok {
 					pending = &report
@@ -674,7 +755,7 @@ func (c *Channel) Run(ctx context.Context) {
 			if pendingForensic == nil && c.forensicQueue != nil {
 				pendingForensic, pendingForensicCharge, _ = c.forensicQueue.popForensicWithCharge()
 			}
-			if pendingForensic != nil && forensicPersisted && !forensicInFlight &&
+			if pendingForensic != nil && !forensicInFlight &&
 				!now.Before(nextForensic) {
 				if now.Sub(pendingForensic.End) >= reportTTL {
 					agentForensicBudget.release(forensicQueueClass, pendingForensicCharge)
