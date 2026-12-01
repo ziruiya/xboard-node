@@ -784,7 +784,7 @@ func TestMonotonicDegradedUserRegistry(t *testing.T) {
 	}
 }
 
-func TestDegradedUserCountsUnavailableGapAndMigration(t *testing.T) {
+func TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts(t *testing.T) {
 	t.Run("counts unavailable then storage recovered", func(t *testing.T) {
 		c, ch := testCollector(t)
 
@@ -913,7 +913,7 @@ func TestDegradedUserRegistrySaturation(t *testing.T) {
 	c.sealForensic()
 }
 
-func TestA02R2CombinedRegistryCountsRecovery(t *testing.T) {
+func TestF3T4RegistryCountsRecoveryOnlyAppliesNextWindow(t *testing.T) {
 	c, ch := testCollector(t)
 
 	// Fill the overflow identity registry to its hard limit.
@@ -1207,53 +1207,217 @@ func TestForensicShardJSONSizeBound(t *testing.T) {
 	}
 }
 
-func TestR3DomainTargetSessionField(t *testing.T) {
+func TestP02T1ResolvedDomainConnectionEntersIPSketchWithZeroDomainCount(t *testing.T) {
 	c, ch := testCollector(t)
 	src := netip.MustParseAddr("192.0.2.1")
 	dst := netip.MustParseAddr("198.51.100.9")
-
-	ip := c.open(testBase, 1001, src, dst, false, 443)
 	domain := c.openDomain(testBase, 1001, src, dst, false, 443, "one.example")
-	domain2 := c.openDomain(testBase, 1001, src, dst, false, 8443, "two.example")
-	if ip == nil || domain == nil || domain2 == nil {
-		t.Fatal("failed to open mixed sessions")
+	if domain == nil {
+		t.Fatal("failed to open resolved domain session")
 	}
-	ip.closeWithFacts(testBase, false, ReasonEstablished)
-	domain.closeWithFacts(testBase, false, ReasonEstablished)
-	domain2.closeWithFacts(testBase, false, ReasonEstablished)
 	c.sealForensic()
-
 	fr, ok := ch.forensicQueue.popForensic()
 	if !ok || len(fr.Rows) != 1 {
 		t.Fatalf("forensic report missing: %+v", fr)
 	}
 	row := fr.Rows[0]
-	if row.DomainTargetSessions != 2 {
-		t.Fatalf("mixed-user domain_target_sessions=%d, want 2", row.DomainTargetSessions)
+	if row.DomainTargetSessions != 0 ||
+		row.DestIPEstV4 == nil || *row.DestIPEstV4 != 1 ||
+		row.DestPrefixEstV4 == nil || *row.DestPrefixEstV4 != 1 {
+		t.Fatalf("resolved domain attribution mismatch: %+v", row)
 	}
+}
 
-	c.advance(testBase.Add(windowSize))
-	if _, ok := ch.forensicQueue.popForensic(); !ok {
-		t.Fatal("window transition forensic report missing")
+func TestP02T2UnresolvedCountAtObservationDoesNotRollBack(t *testing.T) {
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.1")
+	session := c.openDomain(testBase, 1001, src, netip.Addr{}, false, 443, "late.example")
+	if session == nil {
+		t.Fatal("failed to open unresolved domain session")
 	}
-	pureIP := c.open(testBase.Add(windowSize), 1002, src, dst, false, 443)
-	if pureIP == nil {
-		t.Fatal("failed to open pure IP session")
-	}
-	pureIP.closeWithFacts(testBase.Add(windowSize), false, ReasonEstablished)
+	dst := netip.MustParseAddr("198.51.100.9")
+	session.target = dst
+	session.targetValid = true
+	c.observeDomainForensic(session)
 	c.sealForensic()
-	fr, ok = ch.forensicQueue.popForensic()
-	if !ok {
-		t.Fatal("pure IP forensic report missing")
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok || len(fr.Rows) != 1 {
+		t.Fatalf("forensic report missing: %+v", fr)
 	}
-	var pureIPRow *ForensicRow
-	for i := range fr.Rows {
-		if fr.Rows[i].UserID == 1002 {
-			pureIPRow = &fr.Rows[i]
-			break
+	row := fr.Rows[0]
+	if row.DomainTargetSessions != 1 {
+		t.Fatalf("domain_target_sessions=%d, want 1 at attribution instant", row.DomainTargetSessions)
+	}
+	if row.DestIPEstV4 == nil || *row.DestIPEstV4 != 1 {
+		t.Fatalf("later resolved IP did not join normal IP observation: %+v", row)
+	}
+}
+
+func TestF3T1ExistingSketchWholeWindowSealSuppression(t *testing.T) {
+	c, ch := testCollector(t)
+	full, counts := c.ensureForensicUser(77)
+	if full == nil || counts != nil {
+		t.Fatal("failed to allocate existing full sketch")
+	}
+	full.ip4Observed = true
+	full.portObserved = true
+	full.histogram.Web = 3
+
+	for i := 1; i <= MaxForensicOverflowUsers; i++ {
+		c.markForensicDegraded(1000 + i)
+	}
+	_, used := agentForensicBudget.snapshot()
+	leave := forensicCountsBudget - used[forensicCountsClass] - 64
+	if leave > 0 {
+		if !agentForensicBudget.reserve(forensicCountsClass, leave) {
+			t.Fatal("failed to exhaust counts budget")
+		}
+		defer agentForensicBudget.release(forensicCountsClass, leave)
+	}
+	c.markForensicDegraded(77)
+	if c.forensicUsers[77] == nil {
+		t.Fatal("counterexample setup unexpectedly migrated the existing sketch")
+	}
+	c.sealForensic()
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok {
+		t.Fatal("sealed report missing")
+	}
+	if !fr.SketchOverflowSaturated {
+		t.Fatal("whole-window saturation header is false")
+	}
+	for _, row := range fr.Rows {
+		if row.UserID == 77 &&
+			(row.DestIPEstV4 != nil || row.DestIPEstV6 != nil ||
+				row.DestPrefixEstV4 != nil || row.DestPrefixEstV6 != nil ||
+				row.DestPortEst != nil || row.DestTop1Share != nil ||
+				row.DestTop5Share != nil) {
+			t.Fatalf("existing sketch leaked at seal: %+v", row)
 		}
 	}
-	if pureIPRow == nil || pureIPRow.DomainTargetSessions != 0 {
-		t.Fatalf("pure IP domain_target_sessions=%+v, want 0", pureIPRow)
+}
+
+func TestP02T3UnresolvedSessionAliveAtSealIsNotMissed(t *testing.T) {
+	c, ch := testCollector(t)
+	session := c.openDomain(testBase, 1001, netip.MustParseAddr("192.0.2.1"),
+		netip.Addr{}, false, 443, "alive.example")
+	if session == nil {
+		t.Fatal("failed to open unresolved session")
+	}
+	c.sealForensic()
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok || len(fr.Rows) != 1 {
+		t.Fatal("alive unresolved session report missing")
+	}
+	if fr.Rows[0].DomainTargetSessions != 1 {
+		t.Fatalf("alive unresolved session domain count=%d, want 1", fr.Rows[0].DomainTargetSessions)
+	}
+}
+
+func TestP02T4CarriedDomainClosingLaterDoesNotReaddDomainCount(t *testing.T) {
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.1")
+	dst := netip.Addr{}
+	session := c.openDomain(testBase, 1001, src, dst, false, 443, "carried.example")
+	if session == nil {
+		t.Fatal("failed to open domain session")
+	}
+	c.advance(testBase.Add(windowSize))
+	if _, ok := ch.forensicQueue.popForensic(); !ok {
+		t.Fatal("first window report missing")
+	}
+	session.closeWithFacts(testBase.Add(windowSize+time.Second), false, ReasonEstablished)
+	c.sealForensic()
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok || len(fr.Rows) != 1 {
+		t.Fatal("second window report missing")
+	}
+	if fr.Rows[0].DomainTargetSessions != 0 {
+		t.Fatalf("carried close re-added domain count: %+v", fr.Rows[0])
+	}
+	if fr.CarriedDomainUnattributedSessions != 1 {
+		t.Fatalf("carried fact=%d, want 1", fr.CarriedDomainUnattributedSessions)
+	}
+}
+
+func TestP02T5SpanningThreeWindowsCarriedFactPerWindow(t *testing.T) {
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.1")
+	session := c.openDomain(testBase, 1001, src, netip.Addr{}, false, 443, "three.example")
+	if session == nil {
+		t.Fatal("failed to open session")
+	}
+	for i := 1; i <= 3; i++ {
+		if i > 1 {
+			c.advance(testBase.Add(time.Duration(i-1) * windowSize))
+			if _, ok := ch.forensicQueue.popForensic(); !ok {
+				t.Fatalf("window %d transition report missing", i)
+			}
+		}
+		c.sealForensic()
+		fr, ok := ch.forensicQueue.popForensic()
+		if !ok {
+			t.Fatalf("window %d report missing", i)
+		}
+		want := uint64(0)
+		if i > 1 {
+			want = 1
+		}
+		if fr.CarriedDomainUnattributedSessions != want {
+			t.Fatalf("window %d carried=%d, want %d", i, fr.CarriedDomainUnattributedSessions, want)
+		}
+	}
+}
+
+func TestP02T6ResolvedCarriedDomainCoexistsWithCarriedFact(t *testing.T) {
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.1")
+	dst := netip.MustParseAddr("198.51.100.9")
+	session := c.openDomain(testBase, 1001, src, dst, false, 443, "resolved.example")
+	if session == nil {
+		t.Fatal("failed to open resolved domain")
+	}
+	c.advance(testBase.Add(windowSize))
+	if _, ok := ch.forensicQueue.popForensic(); !ok {
+		t.Fatal("first window report missing")
+	}
+	c.sealForensic()
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok || len(fr.Rows) != 1 {
+		t.Fatal("second window report missing")
+	}
+	if fr.CarriedDomainUnattributedSessions != 1 {
+		t.Fatalf("resolved carried fact=%d, want 1", fr.CarriedDomainUnattributedSessions)
+	}
+	if fr.Rows[0].DomainTargetSessions != 0 {
+		t.Fatalf("resolved carried domain_target_sessions=%d, want 0", fr.Rows[0].DomainTargetSessions)
+	}
+}
+
+func TestP02T7BudgetFailureDoesNotImpersonateIPUnavailability(t *testing.T) {
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.1")
+	dst := netip.MustParseAddr("198.51.100.9")
+	_, used := agentForensicBudget.snapshot()
+	leave := forensicSketchBudget - used[forensicSketchClass] - 64
+	if leave > 0 {
+		if !agentForensicBudget.reserve(forensicSketchClass, leave) {
+			t.Fatal("failed to exhaust sketch budget")
+		}
+		defer agentForensicBudget.release(forensicSketchClass, leave)
+	}
+	session := c.openDomain(testBase, 1001, src, dst, false, 443, "budget.example")
+	if session == nil {
+		t.Fatal("failed to open resolved domain session")
+	}
+	c.sealForensic()
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok {
+		t.Fatal("budget-exhausted window report missing")
+	}
+	for _, row := range fr.Rows {
+		if row.DomainTargetSessions != 0 {
+			t.Fatalf("budget failure impersonated IP unavailability: %+v", row)
+		}
 	}
 }

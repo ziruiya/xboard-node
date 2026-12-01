@@ -381,6 +381,16 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 	c.bucket(c.users[user]).Opened++
 	s.contribution.Connections++
 	if c.forensicEnabled && forensic != nil {
+		if forensic.domainSession && !target.IsValid() {
+			fu, counts := c.ensureForensicUser(user)
+			if fu != nil {
+				fu.domainTargetSessions++
+				c.domainTargetSessions++
+			} else if counts != nil {
+				counts.domainTargetSessions++
+				c.domainTargetSessions++
+			}
+		}
 		if forensic.domainSession {
 			c.observeDomainForensic(s)
 		} else {
@@ -498,16 +508,8 @@ func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseRe
 		fu, counts := c.ensureForensicUser(s.user)
 		if fu != nil {
 			incrementTaxonomy(&fu.dialFail, &fu.policyClose, &fu.establishedClose, reason)
-			if c.forensicSessions[s] != nil && c.forensicSessions[s].domainSession {
-				fu.domainTargetSessions++
-				c.domainTargetSessions++
-			}
 		} else if counts != nil {
 			incrementTaxonomy(&counts.dialFail, &counts.policyClose, &counts.establishedClose, reason)
-			if c.forensicSessions[s] != nil && c.forensicSessions[s].domainSession {
-				counts.domainTargetSessions++
-				c.domainTargetSessions++
-			}
 		}
 	}
 	duration := c.last.Sub(s.open)
@@ -623,10 +625,18 @@ func (c *Collector) sealForensic() {
 		if _, degraded := c.forensicOverflowUsers[id]; degraded {
 			continue
 		}
-		rows = append(rows, forensicRow(id, u))
+		row := forensicRow(id, u)
+		if c.forensicUntrackedDegraded {
+			suppressForensicSketchFields(&row)
+		}
+		rows = append(rows, row)
 	}
 	for id, u := range c.forensicCounts {
-		rows = append(rows, forensicCountsRow(id, u))
+		row := forensicCountsRow(id, u)
+		if c.forensicUntrackedDegraded {
+			suppressForensicSketchFields(&row)
+		}
+		rows = append(rows, row)
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].UserID < rows[j].UserID })
 	chunks := shardForensicRows(rows)
@@ -647,7 +657,7 @@ func (c *Collector) sealForensic() {
 			Dropped: droppedTotal, ObservedConnections: c.observed,
 			DroppedCounterBaseUnverified:      counterUnverifiedPtr,
 			SketchOverflowUsers:               c.sketchOverflowUsers,
-			SketchOverflowSaturated:           c.forensicOverflowSaturated,
+			SketchOverflowSaturated:           c.forensicUntrackedDegraded || c.forensicOverflowSaturated,
 			CarriedDomainUnattributedSessions: c.carriedDomainUnattributedSessions,
 			Rows:                              chunk}
 		if hasClock {

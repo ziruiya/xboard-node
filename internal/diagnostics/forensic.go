@@ -395,6 +395,9 @@ func (h *PortCategoryCounts) Add(port uint16, udp bool) {
 }
 
 func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCountsOnlyUser) {
+	if c.forensicUntrackedDegraded {
+		return nil, c.ensureCountsOnlyStorage(id)
+	}
 	if _, degraded := c.forensicOverflowUsers[id]; degraded {
 		return nil, c.ensureCountsOnlyUser(id)
 	}
@@ -745,6 +748,16 @@ func forensicCountsRow(user int, u *forensicCountsOnlyUser) ForensicRow {
 		PortHigh: u.histogram.High, PortUDPOther: u.histogram.UDPOther,
 		TaxonomyDialFail: u.dialFail, TaxonomyPolicyClose: u.policyClose,
 		TaxonomyEstablishedClose: u.establishedClose}
+}
+
+func suppressForensicSketchFields(row *ForensicRow) {
+	row.DestIPEstV4 = nil
+	row.DestIPEstV6 = nil
+	row.DestPrefixEstV4 = nil
+	row.DestPrefixEstV6 = nil
+	row.DestPortEst = nil
+	row.DestTop1Share = nil
+	row.DestTop5Share = nil
 }
 
 func forensicRowJSONSize(row ForensicRow) int {
