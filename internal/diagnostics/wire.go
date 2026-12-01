@@ -29,6 +29,8 @@ type ForensicReport struct {
 	Generation          uint64    `json:"agent_generation"`
 	Start               time.Time `json:"window_start_utc"`
 	End                 time.Time `json:"window_end_utc"`
+	ShardIndex          int       `json:"shard_index"`
+	ShardTotal          int       `json:"shard_total"`
 	Dropped             uint64    `json:"dropped_total"`
 	ObservedConnections uint64    `json:"observed_connections"`
 	ClockOffsetMS       *int64    `json:"clock_offset_ms,omitempty"`
@@ -41,18 +43,23 @@ type ForensicReport struct {
 }
 
 type ForensicRow struct {
-	UserID                   int                `json:"user_id"`
-	DestIPEstV4              *uint64            `json:"dest_ip_est_v4,omitempty"`
-	DestIPEstV6              *uint64            `json:"dest_ip_est_v6,omitempty"`
-	DestPrefixEstV4          *uint64            `json:"dest_prefix_est_v4,omitempty"`
-	DestPrefixEstV6          *uint64            `json:"dest_prefix_est_v6,omitempty"`
-	DestPortEst              *uint64            `json:"dest_port_est,omitempty"`
-	DestTop1Share            *float64           `json:"dest_top1_share,omitempty"`
-	DestTop5Share            *float64           `json:"dest_top5_share,omitempty"`
-	PortCategoryHistogram    PortCategoryCounts `json:"port_category_histogram"`
-	TaxonomyDialFail         uint64             `json:"taxonomy_dial_fail"`
-	TaxonomyPolicyClose      uint64             `json:"taxonomy_policy_close"`
-	TaxonomyEstablishedClose uint64             `json:"taxonomy_established_close_undifferentiated"`
+	UserID                   int      `json:"user_id"`
+	DestIPEstV4              *uint64  `json:"dest_ip_est_v4,omitempty"`
+	DestIPEstV6              *uint64  `json:"dest_ip_est_v6,omitempty"`
+	DestPrefixEstV4          *uint64  `json:"dest_prefix_est_v4,omitempty"`
+	DestPrefixEstV6          *uint64  `json:"dest_prefix_est_v6,omitempty"`
+	DestPortEst              *uint64  `json:"dest_port_est,omitempty"`
+	DestTop1Share            *float64 `json:"dest_top1_share,omitempty"`
+	DestTop5Share            *float64 `json:"dest_top5_share,omitempty"`
+	PortWeb                  uint64   `json:"port_web"`
+	PortDNS                  uint64   `json:"port_dns"`
+	PortMail                 uint64   `json:"port_mail"`
+	PortOtherLow             uint64   `json:"port_other_low"`
+	PortHigh                 uint64   `json:"port_high"`
+	PortUDPOther             uint64   `json:"port_udp_other"`
+	TaxonomyDialFail         uint64   `json:"taxonomy_dial_fail"`
+	TaxonomyPolicyClose      uint64   `json:"taxonomy_policy_close"`
+	TaxonomyEstablishedClose uint64   `json:"taxonomy_established_close_undifferentiated"`
 }
 
 type PortCategoryCounts struct {

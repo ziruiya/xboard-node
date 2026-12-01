@@ -745,7 +745,7 @@ func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, ac
 		return false, false
 	}
 	defer agentForensicBudget.release(forensicBufferClass, forensicMarshalBufferCharge)
-	r.MachineID, r.Token, r.Dropped = c.machine, c.token, c.forensicPersisted
+	r.MachineID, r.Token = c.machine, c.token
 	body, err := json.Marshal(r)
 	if err != nil || len(body) > maxBody {
 		return false, false

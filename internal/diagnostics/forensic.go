@@ -592,8 +592,10 @@ func estimatedShares(u *forensicUserWindow) (float64, float64, bool) {
 
 func forensicRow(user int, u *forensicUserWindow) ForensicRow {
 	row := ForensicRow{UserID: user,
-		PortCategoryHistogram: u.histogram,
-		TaxonomyDialFail:      u.dialFail, TaxonomyPolicyClose: u.policyClose,
+		PortWeb: u.histogram.Web, PortDNS: u.histogram.DNS,
+		PortMail: u.histogram.Mail, PortOtherLow: u.histogram.OtherLow,
+		PortHigh: u.histogram.High, PortUDPOther: u.histogram.UDPOther,
+		TaxonomyDialFail: u.dialFail, TaxonomyPolicyClose: u.policyClose,
 		TaxonomyEstablishedClose: u.establishedClose}
 	if top1, top5, ok := estimatedShares(u); ok {
 		row.DestTop1Share, row.DestTop5Share = &top1, &top5
@@ -614,7 +616,10 @@ func forensicRow(user int, u *forensicUserWindow) ForensicRow {
 }
 
 func forensicCountsRow(user int, u *forensicCountsOnlyUser) ForensicRow {
-	return ForensicRow{UserID: user, PortCategoryHistogram: u.histogram,
+	return ForensicRow{UserID: user,
+		PortWeb: u.histogram.Web, PortDNS: u.histogram.DNS,
+		PortMail: u.histogram.Mail, PortOtherLow: u.histogram.OtherLow,
+		PortHigh: u.histogram.High, PortUDPOther: u.histogram.UDPOther,
 		TaxonomyDialFail: u.dialFail, TaxonomyPolicyClose: u.policyClose,
 		TaxonomyEstablishedClose: u.establishedClose}
 }
@@ -626,7 +631,7 @@ func forensicRowJSONSize(row ForensicRow) int {
 
 func shardForensicRows(rows []ForensicRow) [][]ForensicRow {
 	if len(rows) == 0 {
-		return nil
+		return [][]ForensicRow{make([]ForensicRow, 0)}
 	}
 	const envelopeReserve = 1024
 	maxRowsBytes := ForensicShardMaxBytes - envelopeReserve

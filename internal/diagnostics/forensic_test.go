@@ -239,8 +239,8 @@ func TestForensicTaxonomyAndSaltRotation(t *testing.T) {
 	if row.TaxonomyDialFail != 1 || row.TaxonomyPolicyClose != 1 || row.TaxonomyEstablishedClose != 1 {
 		t.Fatalf("taxonomy mismatch: %+v", row)
 	}
-	if row.PortCategoryHistogram.Web != 2 || row.PortCategoryHistogram.DNS != 1 {
-		t.Fatalf("category histogram mismatch: %+v", row.PortCategoryHistogram)
+	if row.PortWeb != 2 || row.PortDNS != 1 {
+		t.Fatalf("category histogram mismatch: web=%d dns=%d", row.PortWeb, row.PortDNS)
 	}
 }
 
@@ -328,7 +328,7 @@ func TestOpenDomainForensicIdentity(t *testing.T) {
 	if row.DestPrefixEstV4 == nil || *row.DestPrefixEstV4 != 1 {
 		t.Fatalf("resolved domain IP must enter prefix sketches: %+v", row)
 	}
-	if row.DestPortEst == nil || *row.DestPortEst != 1 || row.PortCategoryHistogram.Web != 1 ||
+	if row.DestPortEst == nil || *row.DestPortEst != 1 || row.PortWeb != 1 ||
 		row.TaxonomyPolicyClose != 1 {
 		t.Fatalf("domain session port/taxonomy mismatch: %+v", row)
 	}
@@ -385,7 +385,7 @@ func TestForensicCarryoverRekeysIPPortAndOmitsDomainIdentity(t *testing.T) {
 		t.Fatalf("same IP across carry-over/new/domain sessions counted more than once: %+v", row)
 	}
 	if row.DestPortEst == nil || *row.DestPortEst != 1 ||
-		row.PortCategoryHistogram.Web != 4 {
+		row.PortWeb != 4 {
 		t.Fatalf("port carry-over histogram/estimate mismatch: %+v", row)
 	}
 	if row.DestTop1Share == nil || math.Abs(*row.DestTop1Share-0.5) > 1e-12 ||
@@ -421,7 +421,7 @@ func TestUnresolvedCarriedDomainIsAbsentFromDestinationSketches(t *testing.T) {
 		t.Fatalf("unresolved carried domain appeared in destination sketches: %+v", row)
 	}
 	if row.DestPortEst == nil || *row.DestPortEst != 1 ||
-		row.PortCategoryHistogram.DNS != 1 {
+		row.PortDNS != 1 {
 		t.Fatalf("carried domain port facts were lost: %+v", row)
 	}
 }
@@ -700,15 +700,36 @@ func TestSketchOverflowLimit(t *testing.T) {
 		}
 		s.closeReason(testBase.Add(time.Duration(user+1)*time.Millisecond), ReasonEstablished)
 	}
+	c.channel.forensicDrops.Store(37)
 	c.advance(testBase.Add(windowSize))
 	rows := 0
 	overflow := uint64(0)
 	var overflowRow *ForensicRow
+	shardIndex, shardTotal := 0, 0
+	var windowStats *ForensicReport
 	for {
 		fr, ok := ch.forensicQueue.popForensic()
 		if !ok {
 			break
 		}
+		if fr.ShardIndex != shardIndex+1 {
+			t.Fatalf("shard_index=%d, want %d", fr.ShardIndex, shardIndex+1)
+		}
+		if shardIndex == 0 {
+			shardTotal = fr.ShardTotal
+			windowStats = fr
+			if fr.Dropped != 37 {
+				t.Fatalf("dropped_total=%d, want window snapshot 37", fr.Dropped)
+			}
+		} else if fr.ShardTotal != shardTotal {
+			t.Fatalf("shard_total changed: got %d then %d", shardTotal, fr.ShardTotal)
+		} else if fr.ObservedConnections != windowStats.ObservedConnections ||
+			fr.Dropped != windowStats.Dropped ||
+			fr.SketchOverflowUsers != windowStats.SketchOverflowUsers ||
+			fr.CarriedDomainUnattributedSessions != windowStats.CarriedDomainUnattributedSessions {
+			t.Fatalf("window header statistics differ across shards: first=%+v next=%+v", windowStats, fr)
+		}
+		shardIndex++
 		rows += len(fr.Rows)
 		overflow = fr.SketchOverflowUsers
 		for i := range fr.Rows {
@@ -717,6 +738,9 @@ func TestSketchOverflowLimit(t *testing.T) {
 				overflowRow = &row
 			}
 		}
+	}
+	if shardTotal < 2 || shardIndex != shardTotal {
+		t.Fatalf("received %d shards with declared total %d, want matching multiple shards", shardIndex, shardTotal)
 	}
 	if overflow != 1 {
 		t.Fatalf("sketch overflow=%d want=1", overflow)
@@ -727,13 +751,56 @@ func TestSketchOverflowLimit(t *testing.T) {
 	if overflowRow == nil {
 		t.Fatal("overflow user row missing")
 	}
-	if overflowRow.TaxonomyEstablishedClose != 1 || overflowRow.PortCategoryHistogram.Web != 1 {
+	if overflowRow.TaxonomyEstablishedClose != 1 || overflowRow.PortWeb != 1 {
 		t.Fatalf("counts-only user lost exact counters: %+v", *overflowRow)
 	}
 	if overflowRow.DestIPEstV4 != nil || overflowRow.DestIPEstV6 != nil ||
 		overflowRow.DestPrefixEstV4 != nil || overflowRow.DestPrefixEstV6 != nil ||
 		overflowRow.DestPortEst != nil || overflowRow.DestTop1Share != nil || overflowRow.DestTop5Share != nil {
 		t.Fatalf("counts-only user has sketch output: %+v", *overflowRow)
+	}
+}
+
+func TestForensicRowWireUsesFlatPortFields(t *testing.T) {
+	row := ForensicRow{
+		UserID: 7, PortWeb: 1, PortDNS: 2, PortMail: 3,
+		PortOtherLow: 4, PortHigh: 5, PortUDPOther: 6,
+	}
+	body, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{
+		"port_web", "port_dns", "port_mail", "port_other_low", "port_high", "port_udp_other",
+	} {
+		if _, ok := fields[field]; !ok {
+			t.Errorf("wire JSON missing flat field %q: %s", field, body)
+		}
+	}
+	if _, ok := fields["port_category_histogram"]; ok {
+		t.Fatalf("wire JSON contains forbidden nested histogram: %s", body)
+	}
+}
+
+func TestEmptyForensicWindowHasSingleExistenceReport(t *testing.T) {
+	c, ch := testCollector(t)
+	c.advance(testBase.Add(windowSize))
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok {
+		t.Fatal("empty window did not enqueue a forensic existence report")
+	}
+	if fr.ShardIndex != 1 || fr.ShardTotal != 1 {
+		t.Fatalf("empty-window shard identity=%d/%d, want 1/1", fr.ShardIndex, fr.ShardTotal)
+	}
+	if fr.Rows == nil || len(fr.Rows) != 0 {
+		t.Fatalf("empty-window forensic_rows=%v, want an empty array", fr.Rows)
+	}
+	if _, ok := ch.forensicQueue.popForensic(); ok {
+		t.Fatal("empty window emitted more than one report")
 	}
 }
 
@@ -745,9 +812,9 @@ func TestForensicShardJSONSizeBound(t *testing.T) {
 		rows[i] = ForensicRow{UserID: i + 1,
 			DestIPEstV4: &max, DestIPEstV6: &max, DestPrefixEstV4: &max,
 			DestPrefixEstV6: &max, DestPortEst: &max, DestTop1Share: &share,
-			DestTop5Share: &share, PortCategoryHistogram: PortCategoryCounts{
-				Web: max, DNS: max, Mail: max, OtherLow: max, High: max, UDPOther: max,
-			}, TaxonomyDialFail: max, TaxonomyPolicyClose: max,
+			DestTop5Share: &share, PortWeb: max, PortDNS: max, PortMail: max,
+			PortOtherLow: max, PortHigh: max, PortUDPOther: max,
+			TaxonomyDialFail: max, TaxonomyPolicyClose: max,
 			TaxonomyEstablishedClose: max}
 	}
 	for _, chunk := range shardForensicRows(rows) {

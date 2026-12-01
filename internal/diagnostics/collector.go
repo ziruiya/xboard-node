@@ -559,10 +559,10 @@ func (c *Collector) seal(until time.Time) {
 	c.sealForensic()
 }
 
-// sealForensic emits only users with activity in this window. Concentration
-// uses exact opened plus carried-session observations as the denominator.
+// sealForensic emits a window receipt even when the window has no user rows.
+// Concentration uses exact opened plus carried-session observations as the denominator.
 func (c *Collector) sealForensic() {
-	if !c.forensicEnabled || (len(c.forensicUsers) == 0 && len(c.forensicCounts) == 0) {
+	if !c.forensicEnabled {
 		return
 	}
 	rowCount := len(c.forensicUsers) + len(c.forensicCounts)
@@ -580,10 +580,14 @@ func (c *Collector) sealForensic() {
 		rows = append(rows, forensicCountsRow(id, u))
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].UserID < rows[j].UserID })
-	for _, chunk := range shardForensicRows(rows) {
+	chunks := shardForensicRows(rows)
+	droppedTotal := c.channel.forensicDrops.Load()
+	for i, chunk := range chunks {
 		fr := ForensicReport{Type: "diag.forensic.v1", NodeID: c.node,
 			Generation: c.generation, Start: c.start, End: c.start.Add(windowSize),
-			ObservedConnections: c.observed, SketchOverflowUsers: c.sketchOverflowUsers,
+			ShardIndex: i + 1, ShardTotal: len(chunks),
+			Dropped: droppedTotal, ObservedConnections: c.observed,
+			SketchOverflowUsers:               c.sketchOverflowUsers,
 			CarriedDomainUnattributedSessions: c.carriedDomainUnattributedSessions,
 			Rows:                              chunk}
 		if offset, state, ok := c.channel.clockState(c.start, c.start.Add(windowSize)); ok {
