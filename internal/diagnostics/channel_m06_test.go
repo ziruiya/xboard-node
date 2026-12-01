@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -456,5 +457,62 @@ func TestM06ByteBoundEvictsAndCounts(t *testing.T) {
 	accounted := ch.queue.len() + int(ch.drops.Load())
 	if accounted != enqueued {
 		t.Fatalf("queued %d + dropped %d = %d, want %d", ch.queue.len(), ch.drops.Load(), accounted, enqueued)
+	}
+}
+
+func TestR3BlockedPersistCancelDoesNotSecondPersist(t *testing.T) {
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 17)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	ch.forensicPersistFn = func() error {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		entered <- struct{}{}
+		<-release
+		return os.WriteFile(ch.forensicState, []byte("1"), 0600)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		ch.Run(ctx)
+		close(done)
+	}()
+	ch.dropForensic()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("first persistence call did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Run did not return while persistence was blocked")
+	}
+	mu.Lock()
+	beforeRelease := calls
+	mu.Unlock()
+	if beforeRelease != 1 {
+		t.Fatalf("persist calls before release=%d, want 1", beforeRelease)
+	}
+	close(release)
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	afterRelease := calls
+	mu.Unlock()
+	if afterRelease != 1 {
+		t.Fatalf("persist calls after release=%d, want 1", afterRelease)
+	}
+	raw, err := os.ReadFile(ch.forensicState)
+	if err == nil && string(raw) != "1" {
+		t.Fatalf("persist state=%q, want 1", raw)
 	}
 }

@@ -45,6 +45,7 @@ type ForensicReport struct {
 
 type ForensicRow struct {
 	UserID                   int      `json:"user_id"`
+	DomainTargetSessions     uint64   `json:"domain_target_sessions"`
 	DestIPEstV4              *uint64  `json:"dest_ip_est_v4,omitempty"`
 	DestIPEstV6              *uint64  `json:"dest_ip_est_v6,omitempty"`
 	DestPrefixEstV4          *uint64  `json:"dest_prefix_est_v4,omitempty"`

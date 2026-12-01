@@ -141,6 +141,7 @@ type forensicUserWindow struct {
 	observed, initial                       uint64
 	ip4Observed, ip6Observed                bool
 	portObserved                            bool
+	domainTargetSessions                    uint64
 }
 
 func newForensicUserWindow() *forensicUserWindow {
@@ -151,6 +152,7 @@ type forensicCountsOnlyUser struct {
 	histogram                               PortCategoryCounts
 	dialFail, policyClose, establishedClose uint64
 	observed, initial                       uint64
+	domainTargetSessions                    uint64
 }
 
 type forensicSessionState struct {
@@ -196,6 +198,7 @@ func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 	}
 	state := new(forensicSessionState)
 	c.forensicSessions[s] = state
+	c.forensicSessionEntryCharge += forensicSessionCharge()
 	return state
 }
 
@@ -204,21 +207,49 @@ func (c *Collector) releaseForensicSession(s *Session) {
 		return
 	}
 	delete(c.forensicSessions, s)
-	agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
-	if len(c.forensicSessions) == 0 {
-		agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
-		c.forensicSessionMapCharge = 0
-		c.forensicSessions = nil
-	}
 }
 
 func (c *Collector) releaseForensicSessions() {
-	for range c.forensicSessions {
-		agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
+	if c.forensicSessionEntryCharge > 0 {
+		agentForensicBudget.release(forensicSessionClass, c.forensicSessionEntryCharge)
+		c.forensicSessionEntryCharge = 0
 	}
 	agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
 	c.forensicSessionMapCharge = 0
 	c.forensicSessions = nil
+}
+
+func (c *Collector) releaseForensicSessionLedger() {
+	if c.forensicSessionEntryCharge > 0 {
+		agentForensicBudget.release(forensicSessionClass, c.forensicSessionEntryCharge)
+		c.forensicSessionEntryCharge = 0
+	}
+	if c.forensicSessionMapCharge > 0 {
+		agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
+		c.forensicSessionMapCharge = 0
+	}
+}
+
+func (c *Collector) reserveForensicSessionLedger() {
+	if len(c.forensicSessions) == 0 {
+		return
+	}
+	if c.forensicSessionMapCharge == 0 {
+		if agentForensicBudget.reserve(forensicSessionClass, forensicSessionMapBaseCharge) {
+			c.forensicSessionMapCharge = forensicSessionMapBaseCharge
+		} else {
+			c.forensicSessions = nil
+			c.forensicSessionEntryCharge = 0
+			return
+		}
+	}
+	for s := range c.forensicSessions {
+		if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
+			delete(c.forensicSessions, s)
+			continue
+		}
+		c.forensicSessionEntryCharge += forensicSessionCharge()
+	}
 }
 
 func incrementTaxonomy(dialFail, policyClose, establishedClose *uint64, reason CloseReason) {
@@ -376,6 +407,11 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 			return nil, counts
 		}
 	}
+	// Once an identity cannot be tracked conservatively, no new full sketch
+	// may be created in this window, even if budget later becomes available.
+	if c.forensicUntrackedDegraded {
+		return nil, c.ensureCountsOnlyUser(id)
+	}
 	if len(c.forensicUsers) < MaxForensicUsers &&
 		agentForensicBudget.reserve(forensicSketchClass, forensicSketchCharge()) {
 		if c.forensicUsers == nil && !c.reserveForensicUserMapBase() {
@@ -407,24 +443,34 @@ func (c *Collector) ensureCountsOnlyUser(id int) *forensicCountsOnlyUser {
 func (c *Collector) markForensicDegraded(id int) {
 	if _, exists := c.forensicOverflowUsers[id]; exists {
 		if c.forensicCounts[id] == nil {
-			c.ensureCountsOnlyStorage(id)
+			if c.ensureCountsOnlyStorage(id) == nil {
+				c.forensicUntrackedDegraded = true
+				c.forensicOverflowSaturated = true
+			}
 		}
 		return
 	}
 	counts := c.ensureCountsOnlyStorage(id)
+	if counts == nil {
+		c.forensicUntrackedDegraded = true
+		c.forensicOverflowSaturated = true
+	}
 
 	if len(c.forensicOverflowUsers) >= MaxForensicOverflowUsers {
+		c.forensicUntrackedDegraded = true
 		c.forensicOverflowSaturated = true
 		return
 	}
 	if c.forensicOverflowUsers == nil {
-		if c.forensicMapBaseCharge == 0 && !c.reserveForensicMapBase() {
+		if c.forensicOverflowMapBaseCharge == 0 && !c.reserveForensicOverflowMapBase() {
+			c.forensicUntrackedDegraded = true
 			c.forensicOverflowSaturated = true
 			return
 		}
 		c.forensicOverflowUsers = make(map[int]struct{})
 	}
 	if !agentForensicBudget.reserve(forensicCountsClass, forensicMapEntryCharge) {
+		c.forensicUntrackedDegraded = true
 		c.forensicOverflowSaturated = true
 		return
 	}
@@ -441,16 +487,19 @@ func (c *Collector) ensureCountsOnlyStorage(id int) *forensicCountsOnlyUser {
 		if len(c.forensicCounts) >= MaxForensicCountsOnlyUsers ||
 			!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
 			c.forensicOverflowSaturated = true
+			c.forensicUntrackedDegraded = true
 			return nil
 		}
 		counts := &forensicCountsOnlyUser{
 			histogram: u.histogram, dialFail: u.dialFail, policyClose: u.policyClose,
 			establishedClose: u.establishedClose, observed: u.observed, initial: u.initial,
+			domainTargetSessions: u.domainTargetSessions,
 		}
 		if c.forensicCounts == nil {
-			if c.forensicMapBaseCharge == 0 && !c.reserveForensicMapBase() {
+			if c.forensicCountsMapBaseCharge == 0 && !c.reserveForensicCountsMapBase() {
 				agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
 				c.forensicOverflowSaturated = true
+				c.forensicUntrackedDegraded = true
 				return nil
 			}
 			c.forensicCounts = make(map[int]*forensicCountsOnlyUser)
@@ -463,12 +512,14 @@ func (c *Collector) ensureCountsOnlyStorage(id int) *forensicCountsOnlyUser {
 	if len(c.forensicCounts) >= MaxForensicCountsOnlyUsers ||
 		!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
 		c.forensicOverflowSaturated = true
+		c.forensicUntrackedDegraded = true
 		return nil
 	}
 	if c.forensicCounts == nil {
-		if c.forensicMapBaseCharge == 0 && !c.reserveForensicMapBase() {
+		if c.forensicCountsMapBaseCharge == 0 && !c.reserveForensicCountsMapBase() {
 			agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
 			c.forensicOverflowSaturated = true
+			c.forensicUntrackedDegraded = true
 			return nil
 		}
 		c.forensicCounts = make(map[int]*forensicCountsOnlyUser)
@@ -483,10 +534,23 @@ func (c *Collector) recordForensicOverflow(id int) {
 }
 
 func (c *Collector) reserveForensicMapBase() bool {
+	return c.reserveForensicCountsMapBase()
+}
+
+func (c *Collector) reserveForensicCountsMapBase() bool {
 	if !agentForensicBudget.reserve(forensicCountsClass, forensicMapBaseCharge) {
 		return false
 	}
-	c.forensicMapBaseCharge += forensicMapBaseCharge
+	c.forensicCountsMapBaseCharge += forensicMapBaseCharge
+	c.forensicMapBaseCharge = c.forensicCountsMapBaseCharge
+	return true
+}
+
+func (c *Collector) reserveForensicOverflowMapBase() bool {
+	if !agentForensicBudget.reserve(forensicCountsClass, forensicMapBaseCharge) {
+		return false
+	}
+	c.forensicOverflowMapBaseCharge += forensicMapBaseCharge
 	return true
 }
 
@@ -508,12 +572,19 @@ func (c *Collector) releaseForensicUsers() {
 	for range c.forensicOverflowUsers {
 		agentForensicBudget.release(forensicCountsClass, forensicMapEntryCharge)
 	}
-	agentForensicBudget.release(forensicCountsClass, c.forensicMapBaseCharge)
+	if c.forensicCountsMapBaseCharge > 0 {
+		agentForensicBudget.release(forensicCountsClass, c.forensicCountsMapBaseCharge)
+	}
+	if c.forensicOverflowMapBaseCharge > 0 {
+		agentForensicBudget.release(forensicCountsClass, c.forensicOverflowMapBaseCharge)
+	}
 	agentForensicBudget.release(forensicSketchClass, c.forensicUserMapBaseCharge)
 	c.forensicUsers = nil
 	c.forensicCounts = nil
 	c.forensicOverflowUsers = nil
 	c.forensicMapBaseCharge = 0
+	c.forensicCountsMapBaseCharge = 0
+	c.forensicOverflowMapBaseCharge = 0
 	c.forensicUserMapBaseCharge = 0
 	c.sketchOverflowUsers = 0
 	c.forensicOverflowSaturated = false
@@ -642,7 +713,8 @@ func estimatedShares(u *forensicUserWindow) (float64, float64, bool) {
 
 func forensicRow(user int, u *forensicUserWindow) ForensicRow {
 	row := ForensicRow{UserID: user,
-		PortWeb: u.histogram.Web, PortDNS: u.histogram.DNS,
+		DomainTargetSessions: u.domainTargetSessions,
+		PortWeb:              u.histogram.Web, PortDNS: u.histogram.DNS,
 		PortMail: u.histogram.Mail, PortOtherLow: u.histogram.OtherLow,
 		PortHigh: u.histogram.High, PortUDPOther: u.histogram.UDPOther,
 		TaxonomyDialFail: u.dialFail, TaxonomyPolicyClose: u.policyClose,
@@ -667,7 +739,8 @@ func forensicRow(user int, u *forensicUserWindow) ForensicRow {
 
 func forensicCountsRow(user int, u *forensicCountsOnlyUser) ForensicRow {
 	return ForensicRow{UserID: user,
-		PortWeb: u.histogram.Web, PortDNS: u.histogram.DNS,
+		DomainTargetSessions: u.domainTargetSessions,
+		PortWeb:              u.histogram.Web, PortDNS: u.histogram.DNS,
 		PortMail: u.histogram.Mail, PortOtherLow: u.histogram.OtherLow,
 		PortHigh: u.histogram.High, PortUDPOther: u.histogram.UDPOther,
 		TaxonomyDialFail: u.dialFail, TaxonomyPolicyClose: u.policyClose,

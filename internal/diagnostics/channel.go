@@ -59,7 +59,7 @@ func (c *Channel) dropForensic() {
 		if previous == maxCounter || c.forensicDrops.CompareAndSwap(previous, previous+1) {
 			if c.forensicPersistSignal != nil {
 				select {
-				case c.forensicPersistSignal <- struct{}{}:
+				case c.forensicPersistSignal <- forensicPersistRequest{}:
 				default:
 				}
 			}
@@ -76,13 +76,14 @@ func (c *Channel) dropForensic() {
 // instead of starving a fixed tail of nodes on every window
 // (LOG1-M-06 fairness requirement).
 type reportQueue struct {
-	mu                  sync.Mutex
-	items               []queuedReport
-	forensicItemsCharge int
-	bytes               int
-	nodes               map[int]time.Time
-	maxReports          int
-	maxBytes            int
+	mu                           sync.Mutex
+	items                        []queuedReport
+	forensicItemsCharge          int
+	forensicItemsTemporaryCharge int
+	bytes                        int
+	nodes                        map[int]time.Time
+	maxReports                   int
+	maxBytes                     int
 	// Fairness state for the singleton fallback in evictionIndex:
 	// order holds node IDs in first-appearance order (pos indexes
 	// it), and rot is the retention-priority rotation, advanced by
@@ -90,12 +91,13 @@ type reportQueue struct {
 	// start), so the set of nodes whose single queued report is
 	// sacrificed rotates by stable node identity across windows
 	// instead of following slice positions.
-	order              []int
-	pos                map[int]int
-	rot                int
-	lastStart          time.Time
-	hasStart           bool
-	forensicNodeCounts map[int]int
+	order                 []int
+	pos                   map[int]int
+	rot                   int
+	lastStart             time.Time
+	hasStart              bool
+	forensicNodeCounts    map[int]int
+	forensicNodeMapCharge int
 }
 
 func (c *Channel) persistForensic() error {
@@ -188,23 +190,19 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	size := estimateReportSize(r)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.pos == nil {
+		q.pos = make(map[int]int)
+	}
+	q.observeWindowLocked(r.Start)
+	if _, ok := q.pos[r.NodeID]; !ok {
+		q.pos[r.NodeID] = len(q.order)
+		q.order = append(q.order, r.NodeID)
+	}
 	if q.nodes == nil {
 		q.nodes = make(map[int]time.Time)
 		q.pos = make(map[int]int)
 	}
-	if q.hasStart && r.Start.After(q.lastStart) {
-		// Fixed step 1 (LOG1-M-06-R2-R1-R1): the rotation must not
-		// depend on any capacity figure — when the byte cap binds
-		// before the count limit, a capacity-derived step can be a
-		// multiple of the node count and the priority would never
-		// actually rotate. Step 1 cycles every node through the
-		// highest retention priority over successive windows.
-		q.rot++
-	}
-	if !q.hasStart || r.Start.After(q.lastStart) {
-		q.lastStart = r.Start
-		q.hasStart = true
-	}
+	q.observeWindowLocked(r.Start)
 	q.nodes[r.NodeID] = now
 	if _, ok := q.pos[r.NodeID]; !ok {
 		q.pos[r.NodeID] = len(q.order)
@@ -275,35 +273,74 @@ func (q *reportQueue) rank(node int) int {
 	return ((p-q.rot)%n + n) % n
 }
 
+func (q *reportQueue) observeWindowLocked(start time.Time) {
+	if q.hasStart && start.After(q.lastStart) {
+		q.rot++
+	}
+	if !q.hasStart || start.After(q.lastStart) {
+		q.lastStart = start
+		q.hasStart = true
+	}
+}
+
 // evictionIndex picks which queued report to sacrifice: the oldest
 // report of the incoming node when it holds at least two, otherwise
 // the oldest report of any node holding at least two, otherwise the
 // report whose node has the largest rotation rank (lowest retention
 // priority this window).
 func (q *reportQueue) evictionIndex(incoming int) int {
+	return q.fairEvictionIndexLocked()
+}
+
+// fairEvictionIndexLocked applies one selector to every queue eviction:
+// highest backlog first; ties are decided by cross-window retention rotation;
+// the victim node itself is then sacrificed from oldest to newest.
+func (q *reportQueue) fairEvictionIndexLocked() int {
 	counts := make(map[int]int)
+	nodes := make([]int, 0)
 	for _, item := range q.items {
-		counts[item.report.NodeID]++
+		var node int
+		if item.forensic != nil {
+			node = item.forensic.NodeID
+		} else {
+			node = item.report.NodeID
+		}
+		if counts[node] == 0 {
+			nodes = append(nodes, node)
+		}
+		counts[node]++
 	}
-	if counts[incoming] >= 2 {
-		for i, item := range q.items {
-			if item.report.NodeID == incoming {
-				return i
-			}
+	if len(nodes) == 0 {
+		return -1
+	}
+	maxCount := 0
+	for _, node := range nodes {
+		if counts[node] > maxCount {
+			maxCount = counts[node]
+		}
+	}
+	victimNode, victimRank := 0, -1
+	for _, node := range nodes {
+		if counts[node] != maxCount {
+			continue
+		}
+		rank := q.rank(node)
+		if victimRank < 0 || rank > victimRank {
+			victimNode, victimRank = node, rank
 		}
 	}
 	for i, item := range q.items {
-		if counts[item.report.NodeID] >= 2 {
+		var node int
+		if item.forensic != nil {
+			node = item.forensic.NodeID
+		} else {
+			node = item.report.NodeID
+		}
+		if node == victimNode {
 			return i
 		}
 	}
-	victim, largest := 0, -1
-	for i, item := range q.items {
-		if r := q.rank(item.report.NodeID); r > largest {
-			victim, largest = i, r
-		}
-	}
-	return victim
+	return -1
 }
 
 // removeAt deletes items[idx], clearing the vacated tail slot so the
@@ -314,6 +351,10 @@ func (q *reportQueue) removeAt(idx int) {
 		node := q.items[idx].forensic.NodeID
 		if q.forensicNodeCounts[node] <= 1 {
 			delete(q.forensicNodeCounts, node)
+			if q.forensicNodeMapCharge >= forensicMapEntryCharge {
+				agentForensicBudget.release(forensicQueueClass, forensicMapEntryCharge)
+				q.forensicNodeMapCharge -= forensicMapEntryCharge
+			}
 		} else {
 			q.forensicNodeCounts[node]--
 		}
@@ -360,13 +401,7 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.items) == cap(q.items) && cap(q.items) >= q.maxReports {
-		idx := -1
-		for i := range q.items {
-			if q.items[i].forensic != nil {
-				idx = i
-				break
-			}
-		}
+		idx := q.fairEvictionIndexLocked()
 		if idx < 0 {
 			onDrop()
 			return
@@ -376,32 +411,40 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		q.removeAt(idx)
 		onDrop()
 	}
-	requiredItemsCharge := cap(q.items) * int(unsafe.Sizeof(queuedReport{}))
+	growing := false
+	nextCap := cap(q.items)
+	oldCharge := 0
+	newCharge := 0
 	if len(q.items) == cap(q.items) {
-		nextCap := cap(q.items) * 2
+		growing = true
+		nextCap = cap(q.items) * 2
 		if nextCap == 0 {
 			nextCap = 8
 		}
 		if nextCap > q.maxReports {
 			nextCap = q.maxReports
 		}
-		oldCharge := cap(q.items) * int(unsafe.Sizeof(queuedReport{}))
-		newCharge := nextCap * int(unsafe.Sizeof(queuedReport{}))
-		requiredItemsCharge = oldCharge + newCharge
+		oldCharge = cap(q.items) * int(unsafe.Sizeof(queuedReport{}))
+		newCharge = nextCap * int(unsafe.Sizeof(queuedReport{}))
 	}
-	additionalItemsCharge := requiredItemsCharge - q.forensicItemsCharge
-	if additionalItemsCharge > 0 {
-		if !agentForensicBudget.reserve(forensicQueueClass, additionalItemsCharge) {
+	if growing {
+		if !agentForensicBudget.reserve(forensicQueueClass, newCharge) {
 			onDrop()
 			return
 		}
-		q.forensicItemsCharge = requiredItemsCharge
-		if len(q.items) == cap(q.items) {
-			nextCap := requiredItemsCharge / int(unsafe.Sizeof(queuedReport{}))
-			items := make([]queuedReport, len(q.items), nextCap)
-			copy(items, q.items)
-			q.items = items
+		q.forensicItemsTemporaryCharge = oldCharge + newCharge
+		items := make([]queuedReport, len(q.items), nextCap)
+		copy(items, q.items)
+		q.items = items
+		if !agentForensicBudget.replace(forensicQueueClass, oldCharge+newCharge, newCharge) {
+			onDrop()
+			q.forensicItemsTemporaryCharge = 0
+			q.forensicItemsCharge = 0
+			q.items = nil
+			return
 		}
+		q.forensicItemsTemporaryCharge = 0
+		q.forensicItemsCharge = newCharge
 	}
 	if !agentForensicBudget.reserve(forensicQueueClass, budgetBytes) {
 		onDrop()
@@ -411,6 +454,16 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	q.bytes += size
 	if q.forensicNodeCounts == nil {
 		q.forensicNodeCounts = make(map[int]int)
+	}
+	if q.forensicNodeCounts[r.NodeID] == 0 {
+		if !agentForensicBudget.reserve(forensicQueueClass, forensicMapEntryCharge) {
+			q.items = q.items[:len(q.items)-1]
+			q.bytes -= size
+			agentForensicBudget.release(forensicQueueClass, budgetBytes)
+			onDrop()
+			return
+		}
+		q.forensicNodeMapCharge += forensicMapEntryCharge
 	}
 	q.forensicNodeCounts[r.NodeID]++
 	limit := q.softLimit()
@@ -429,35 +482,7 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 // evictIndexForensicLocked chooses the largest node backlog, then the oldest
 // queued report within that node. q.mu must be held by the caller.
 func (q *reportQueue) evictIndexForensicLocked() int {
-	victimNode, maxCount, found := 0, 0, false
-	for node, count := range q.forensicNodeCounts {
-		if !found || count > maxCount {
-			victimNode, maxCount, found = node, count, true
-		} else if count == maxCount {
-			// Equal-sized backlogs are resolved by the oldest report overall.
-			current, candidate := len(q.items), len(q.items)
-			for i, item := range q.items {
-				if item.forensic != nil && item.forensic.NodeID == victimNode && i < current {
-					current = i
-				}
-				if item.forensic != nil && item.forensic.NodeID == node && i < candidate {
-					candidate = i
-				}
-			}
-			if candidate < current {
-				victimNode = node
-			}
-		}
-	}
-	if !found {
-		return -1
-	}
-	for i, item := range q.items {
-		if item.forensic != nil && item.forensic.NodeID == victimNode {
-			return i
-		}
-	}
-	return -1
+	return q.fairEvictionIndexLocked()
 }
 
 func (q *reportQueue) popForensic() (*ForensicReport, bool) {
@@ -516,6 +541,14 @@ func (q *reportQueue) drain() int {
 	q.items = nil
 	q.bytes = 0
 	q.forensicNodeCounts = make(map[int]int)
+	if q.forensicNodeMapCharge > 0 {
+		agentForensicBudget.release(forensicQueueClass, q.forensicNodeMapCharge)
+		q.forensicNodeMapCharge = 0
+	}
+	if q.forensicItemsTemporaryCharge > 0 {
+		agentForensicBudget.release(forensicQueueClass, q.forensicItemsTemporaryCharge)
+		q.forensicItemsTemporaryCharge = 0
+	}
 	agentForensicBudget.release(forensicQueueClass, q.forensicItemsCharge)
 	q.forensicItemsCharge = 0
 	return n
@@ -542,9 +575,14 @@ type Channel struct {
 	forensicRetryDelay          time.Duration
 	clockMu                     sync.Mutex
 	clockSamples                []clockSample
-	forensicPersistSignal       chan struct{}
+	forensicPersistSignal       chan forensicPersistRequest
 	forensicPersistFn           func() error
 	forensicPersistenceDegraded atomic.Bool
+}
+
+type forensicPersistRequest struct {
+	final bool
+	ack   chan struct{}
 }
 
 type forensicDeliveryResult struct {
@@ -565,7 +603,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		state:         filepath.Join(stateDir, "diag-m1-dropped-"+strconv.Itoa(machine)),
 		forensicState: filepath.Join(stateDir, "diag-forensic-dropped-"+strconv.Itoa(machine)),
 		queue:         newReportQueue(), forensicQueue: newReportQueue(),
-		forensicPersistSignal: make(chan struct{}, 1),
+		forensicPersistSignal: make(chan forensicPersistRequest, 1),
 		client: &http.Client{Transport: transport, Timeout: 5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
@@ -658,18 +696,32 @@ func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
 func (c *Channel) Run(ctx context.Context) {
 	defer c.client.CloseIdleConnections()
 	if c.forensicPersistSignal == nil {
-		c.forensicPersistSignal = make(chan struct{}, 1)
+		c.forensicPersistSignal = make(chan forensicPersistRequest, 1)
 	}
 	go func() {
+		persistStarted := false
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-c.forensicPersistSignal:
+			case request := <-c.forensicPersistSignal:
 				if c.forensicPersistenceDegraded.Load() {
+					if request.ack != nil {
+						close(request.ack)
+					}
+					continue
+				}
+				if request.final && persistStarted {
+					if request.ack != nil {
+						close(request.ack)
+					}
 					continue
 				}
 				_ = c.persistForensic()
+				persistStarted = true
+				if request.ack != nil {
+					close(request.ack)
+				}
 			}
 		}
 	}()
@@ -718,7 +770,17 @@ func (c *Channel) Run(ctx context.Context) {
 			}
 		}
 		_ = c.persist()
-		_ = c.persistForensic()
+		if c.forensicPersistSignal != nil {
+			ack := make(chan struct{})
+			select {
+			case c.forensicPersistSignal <- forensicPersistRequest{final: true, ack: ack}:
+				select {
+				case <-ack:
+				case <-time.After(100 * time.Millisecond):
+				}
+			default:
+			}
+		}
 	}()
 	for {
 		select {

@@ -94,6 +94,28 @@ func (b *forensicBudgetLedger) release(class forensicBudgetClass, size int) {
 	b.used[class] -= size
 }
 
+func (b *forensicBudgetLedger) replace(class forensicBudgetClass, oldAndTemporary, replacement int) bool {
+	if oldAndTemporary < 0 || replacement <= 0 || class >= forensicBudgetClassCount {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if oldAndTemporary > b.used[class] {
+		return false
+	}
+	b.used[class] -= oldAndTemporary
+	total := replacement
+	for _, used := range b.used {
+		total += used
+	}
+	if replacement > forensicBudgetCaps[class] || total > ForensicMemoryBudget {
+		b.used[class] += oldAndTemporary
+		return false
+	}
+	b.used[class] += replacement
+	return true
+}
+
 func (b *forensicBudgetLedger) snapshot() (int, [forensicBudgetClassCount]int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

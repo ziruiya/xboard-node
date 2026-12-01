@@ -434,6 +434,37 @@ func TestForensicNodeFairEviction(t *testing.T) {
 	}
 }
 
+func TestR3ForensicFairEvictionMoreNodesThanCapacity(t *testing.T) {
+	q := newReportQueue()
+	q.maxReports = 3
+	base := testBase
+	dropped := make(map[int]int)
+	for window := 0; window < 30; window++ {
+		start := base.Add(time.Duration(window) * windowSize)
+		for node := 1; node <= 10; node++ {
+			q.enqueueForensic(ForensicReport{
+				NodeID: node,
+				Start:  start,
+				Rows:   []ForensicRow{{UserID: node}},
+			}, time.Now(), func() {
+				dropped[node]++
+			})
+		}
+	}
+	sacrificed := 0
+	for node := 1; node <= 10; node++ {
+		if dropped[node] > 0 {
+			sacrificed++
+		}
+	}
+	if sacrificed == 0 {
+		t.Fatal("no forensic reports were sacrificed under overload")
+	}
+	if sacrificed < 2 {
+		t.Fatalf("eviction starvation: only node(s) %v were sacrificed", dropped)
+	}
+}
+
 func TestEmbeddedASNTableLoads(t *testing.T) {
 	table, err := LoadASNTable("")
 	if err != nil {

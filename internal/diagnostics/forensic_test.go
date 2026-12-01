@@ -913,6 +913,88 @@ func TestDegradedUserRegistrySaturation(t *testing.T) {
 	c.sealForensic()
 }
 
+func TestA02R2CombinedRegistryCountsRecovery(t *testing.T) {
+	c, ch := testCollector(t)
+
+	// Fill the overflow identity registry to its hard limit.
+	for i := 1; i <= MaxForensicOverflowUsers; i++ {
+		c.markForensicDegraded(i)
+	}
+	if len(c.forensicOverflowUsers) != MaxForensicOverflowUsers {
+		t.Fatalf("overflow registry=%d, want %d", len(c.forensicOverflowUsers), MaxForensicOverflowUsers)
+	}
+
+	// Exhaust remaining counts-only budget so U cannot obtain identity or
+	// counts storage even though the registry is already at its limit.
+	_, used := agentForensicBudget.snapshot()
+	leave := forensicCountsBudget - used[forensicCountsClass] - 64
+	if leave <= 0 {
+		t.Fatal("counts budget was already exhausted while preparing the combined gap")
+	}
+	if !agentForensicBudget.reserve(forensicCountsClass, leave) {
+		t.Fatal("failed to reserve counts budget gap")
+	}
+	heldBudget := true
+	defer func() {
+		if heldBudget {
+			agentForensicBudget.release(forensicCountsClass, leave)
+		}
+	}()
+
+	const U = 9001
+	c.markForensicDegraded(U)
+	u, counts := c.ensureForensicUser(U)
+	if u != nil || counts != nil {
+		t.Fatalf("U received storage while registry and counts were unavailable: full=%v counts=%v", u != nil, counts != nil)
+	}
+	if !c.forensicUntrackedDegraded || !c.forensicOverflowSaturated {
+		t.Fatalf("combined degradation flags untracked=%v saturated=%v", c.forensicUntrackedDegraded, c.forensicOverflowSaturated)
+	}
+
+	// Seal explicitly while counts storage is unavailable: saturation must be
+	// present in the window header as a partial-observation signal.
+	c.sealForensic()
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok {
+		t.Fatal("saturated window forensic report missing")
+	}
+	if !fr.SketchOverflowSaturated {
+		t.Fatalf("sealed header sketch_overflow_saturated=false: %+v", fr)
+	}
+
+	// Release the counts budget, then verify U and a newly arrived V cannot
+	// acquire a full sketch while the window's irreversible flag remains set.
+	agentForensicBudget.release(forensicCountsClass, leave)
+	heldBudget = false
+
+	for _, id := range []int{U, 9002} {
+		full, countsOnly := c.ensureForensicUser(id)
+		if full != nil {
+			t.Fatalf("user %d received full sketch after degradation recovery", id)
+		}
+		if c.forensicUsers[id] != nil {
+			t.Fatalf("user %d is present in forensicUsers after recovery", id)
+		}
+		if countsOnly == nil && c.forensicCounts[id] == nil {
+			t.Fatalf("user %d received neither counts-only nor explicit no-storage result", id)
+		}
+	}
+	if !c.forensicUntrackedDegraded || !c.forensicOverflowSaturated {
+		t.Fatalf("flags cleared before window reset: untracked=%v saturated=%v", c.forensicUntrackedDegraded, c.forensicOverflowSaturated)
+	}
+
+	// Real reset path for the next window: irreversible window state is cleared
+	// and a fresh W identity can obtain a full sketch.
+	c.advance(testBase.Add(windowSize))
+	if c.forensicUntrackedDegraded || c.forensicOverflowSaturated {
+		t.Fatalf("window reset did not clear degradation flags: untracked=%v saturated=%v", c.forensicUntrackedDegraded, c.forensicOverflowSaturated)
+	}
+	full, countsOnly := c.ensureForensicUser(9003)
+	if full == nil || countsOnly != nil {
+		t.Fatalf("post-reset W=%d counts=%v did not receive full sketch", 9003, countsOnly != nil)
+	}
+}
+
 func TestSketchOverflowLimit(t *testing.T) {
 	c, ch := testCollector(t)
 	dst := netip.MustParseAddr("203.0.113.9")
@@ -1121,5 +1203,56 @@ func TestForensicShardJSONSizeBound(t *testing.T) {
 		if len(body) > ForensicShardMaxBytes {
 			t.Fatalf("forensic shard JSON size=%d exceeds limit %d", len(body), ForensicShardMaxBytes)
 		}
+	}
+}
+
+func TestR3DomainTargetSessionField(t *testing.T) {
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.1")
+	dst := netip.MustParseAddr("198.51.100.9")
+
+	ip := c.open(testBase, 1001, src, dst, false, 443)
+	domain := c.openDomain(testBase, 1001, src, dst, false, 443, "one.example")
+	domain2 := c.openDomain(testBase, 1001, src, dst, false, 8443, "two.example")
+	if ip == nil || domain == nil || domain2 == nil {
+		t.Fatal("failed to open mixed sessions")
+	}
+	ip.closeWithFacts(testBase, false, ReasonEstablished)
+	domain.closeWithFacts(testBase, false, ReasonEstablished)
+	domain2.closeWithFacts(testBase, false, ReasonEstablished)
+	c.sealForensic()
+
+	fr, ok := ch.forensicQueue.popForensic()
+	if !ok || len(fr.Rows) != 1 {
+		t.Fatalf("forensic report missing: %+v", fr)
+	}
+	row := fr.Rows[0]
+	if row.DomainTargetSessions != 2 {
+		t.Fatalf("mixed-user domain_target_sessions=%d, want 2", row.DomainTargetSessions)
+	}
+
+	c.advance(testBase.Add(windowSize))
+	if _, ok := ch.forensicQueue.popForensic(); !ok {
+		t.Fatal("window transition forensic report missing")
+	}
+	pureIP := c.open(testBase.Add(windowSize), 1002, src, dst, false, 443)
+	if pureIP == nil {
+		t.Fatal("failed to open pure IP session")
+	}
+	pureIP.closeWithFacts(testBase.Add(windowSize), false, ReasonEstablished)
+	c.sealForensic()
+	fr, ok = ch.forensicQueue.popForensic()
+	if !ok {
+		t.Fatal("pure IP forensic report missing")
+	}
+	var pureIPRow *ForensicRow
+	for i := range fr.Rows {
+		if fr.Rows[i].UserID == 1002 {
+			pureIPRow = &fr.Rows[i]
+			break
+		}
+	}
+	if pureIPRow == nil || pureIPRow.DomainTargetSessions != 0 {
+		t.Fatalf("pure IP domain_target_sessions=%+v, want 0", pureIPRow)
 	}
 }

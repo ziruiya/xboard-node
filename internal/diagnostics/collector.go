@@ -62,11 +62,16 @@ type Collector struct {
 	sketchOverflowUsers               uint64
 	forensicOverflowUsers             map[int]struct{}
 	forensicOverflowSaturated         bool
+	forensicUntrackedDegraded         bool
 	forensicMapBaseCharge             int
+	forensicCountsMapBaseCharge       int
+	forensicOverflowMapBaseCharge     int
 	forensicUserMapBaseCharge         int
 	forensicSessions                  map[*Session]*forensicSessionState
 	forensicSessionMapCharge          int
+	forensicSessionEntryCharge        int
 	carriedDomainUnattributedSessions uint64
+	domainTargetSessions              uint64
 }
 
 type Session struct {
@@ -182,6 +187,7 @@ func (c *Collector) advance(now time.Time) {
 
 func (c *Collector) reset(start, since time.Time) {
 	c.releaseForensicUsers()
+	c.releaseForensicSessionLedger()
 	c.start, c.since, c.last = start, since, since
 	c.users = make(map[int]*userWindow)
 	c.auth = make(map[authKey]AuthRow)
@@ -192,16 +198,22 @@ func (c *Collector) reset(start, since time.Time) {
 		c.forensicOverflowUsers = nil
 		c.sketchOverflowUsers = 0
 		c.forensicOverflowSaturated = false
+		c.forensicUntrackedDegraded = false
 	}
 	c.carriedDomainUnattributedSessions = 0
+	c.domainTargetSessions = 0
 	c.categories = [categoryCount]categoryWindow{}
 	c.segments = [4]uint64{}
 	c.udp, c.routed, c.observed = 0, 0, 0
+	c.reserveForensicSessionLedger()
 	for s := range c.active {
 		s.contribution = CategoryRow{}
 		c.addActive(s)
 		c.observeShape(s)
 		forensic := c.forensicSessions[s]
+		if forensic == nil && c.forensicEnabled {
+			forensic = c.addForensicSession(s)
+		}
 		if forensic == nil {
 			if c.forensicEnabled {
 				c.recordForensicOverflow(s.user)
@@ -471,8 +483,16 @@ func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseRe
 		fu, counts := c.ensureForensicUser(s.user)
 		if fu != nil {
 			incrementTaxonomy(&fu.dialFail, &fu.policyClose, &fu.establishedClose, reason)
+			if c.forensicSessions[s] != nil && c.forensicSessions[s].domainSession {
+				fu.domainTargetSessions++
+				c.domainTargetSessions++
+			}
 		} else if counts != nil {
 			incrementTaxonomy(&counts.dialFail, &counts.policyClose, &counts.establishedClose, reason)
+			if c.forensicSessions[s] != nil && c.forensicSessions[s].domainSession {
+				counts.domainTargetSessions++
+				c.domainTargetSessions++
+			}
 		}
 	}
 	duration := c.last.Sub(s.open)
