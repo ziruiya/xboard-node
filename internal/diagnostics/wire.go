@@ -19,6 +19,48 @@ type Report struct {
 	Categories          []CategoryRow `json:"category_rows"`
 }
 
+// ForensicReport is the IF-06 forensic envelope. Estimates leave the
+// process; their source sketches and the per-window salt stay in memory.
+type ForensicReport struct {
+	Type                string        `json:"type"`
+	MachineID           int           `json:"machine_id"`
+	Token               string        `json:"token"`
+	NodeID              int           `json:"node_id"`
+	Generation          uint64        `json:"agent_generation"`
+	Start               time.Time     `json:"window_start_utc"`
+	End                 time.Time     `json:"window_end_utc"`
+	Dropped             uint64        `json:"dropped_total"`
+	ObservedConnections uint64        `json:"observed_connections"`
+	ClockOffsetMS       *int64        `json:"clock_offset_ms,omitempty"`
+	ClockSyncState      *string       `json:"clock_sync_state,omitempty"`
+	SketchOverflowUsers uint64        `json:"sketch_overflow_users"`
+	Rows                []ForensicRow `json:"forensic_rows"`
+}
+
+type ForensicRow struct {
+	UserID                   int                `json:"user_id"`
+	DestIPEstV4              *uint64            `json:"dest_ip_est_v4,omitempty"`
+	DestIPEstV6              *uint64            `json:"dest_ip_est_v6,omitempty"`
+	DestPrefixEstV4          *uint64            `json:"dest_prefix_est_v4,omitempty"`
+	DestPrefixEstV6          *uint64            `json:"dest_prefix_est_v6,omitempty"`
+	DestPortEst              *uint64            `json:"dest_port_est,omitempty"`
+	DestTop1Share            *float64           `json:"dest_top1_share,omitempty"`
+	DestTop5Share            *float64           `json:"dest_top5_share,omitempty"`
+	PortCategoryHistogram    PortCategoryCounts `json:"port_category_histogram"`
+	TaxonomyDialFail         uint64             `json:"taxonomy_dial_fail"`
+	TaxonomyPolicyClose      uint64             `json:"taxonomy_policy_close"`
+	TaxonomyEstablishedClose uint64             `json:"taxonomy_established_close_undifferentiated"`
+}
+
+type PortCategoryCounts struct {
+	Web      uint64 `json:"web"`
+	DNS      uint64 `json:"dns"`
+	Mail     uint64 `json:"mail"`
+	OtherLow uint64 `json:"other_low"`
+	High     uint64 `json:"high"`
+	UDPOther uint64 `json:"udp_other"`
+}
+
 type UserRow struct {
 	UserID            int     `json:"user_id"`
 	Opened            uint64  `json:"connections_opened"`

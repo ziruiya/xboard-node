@@ -238,6 +238,7 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 	}
 	t.usersMu.Unlock()
 	for _, conn := range revoked {
+		setTrackedPolicyClose(conn)
 		conn.Close()
 	}
 }
@@ -288,7 +289,12 @@ func (t *ConnTracker) RoutedConnection(
 	if !target.IsValid() && len(metadata.DestinationAddresses) > 0 {
 		target = metadata.DestinationAddresses[0]
 	}
-	diagnostic := t.diagnostics.Open(uid, metadata.Source.Addr, target, false)
+	var diagnostic *diagnostics.Session
+	if metadata.Destination.IsFqdn() {
+		diagnostic = t.diagnostics.OpenDomain(uid, metadata.Source.Addr, target, false, metadata.Destination.Port, metadata.Destination.Fqdn)
+	} else {
+		diagnostic = t.diagnostics.Open(uid, metadata.Source.Addr, target, false, metadata.Destination.Port)
+	}
 
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
@@ -298,7 +304,7 @@ func (t *ConnTracker) RoutedConnection(
 					"user_id", uid, "ip", sourceIP, "limit", limit)
 				// Local policy rejection before any outbound setup was
 				// attempted: not a connect error.
-				diagnostic.Close(false)
+				diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
 				conn.Close()
 				return conn
 			}
@@ -347,7 +353,12 @@ func (t *ConnTracker) RoutedPacketConnection(
 	if !target.IsValid() && len(metadata.DestinationAddresses) > 0 {
 		target = metadata.DestinationAddresses[0]
 	}
-	diagnostic := t.diagnostics.Open(uid, metadata.Source.Addr, target, true)
+	var diagnostic *diagnostics.Session
+	if metadata.Destination.IsFqdn() {
+		diagnostic = t.diagnostics.OpenDomain(uid, metadata.Source.Addr, target, true, metadata.Destination.Port, metadata.Destination.Fqdn)
+	} else {
+		diagnostic = t.diagnostics.Open(uid, metadata.Source.Addr, target, true, metadata.Destination.Port)
+	}
 
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
@@ -357,7 +368,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 					"user_id", uid, "ip", sourceIP, "limit", limit)
 				// Local policy rejection before any outbound setup was
 				// attempted: not a connect error.
-				diagnostic.Close(false)
+				diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
 				conn.Close()
 				return conn
 			}
@@ -546,9 +557,23 @@ func (t *ConnTracker) CloseByUUID(uuid string) int {
 	}
 	t.usersMu.RUnlock()
 	for _, conn := range targets {
+		setTrackedPolicyClose(conn)
 		conn.Close()
 	}
 	return len(targets)
+}
+
+// setTrackedPolicyClose marks a tracked connection as policy-converged
+// before Close is invoked. Set-before-close is intentionally atomic:
+// Close observes the flag, but a close that wins the race before the set
+// is already in progress and remains outside the policy-close classification.
+func setTrackedPolicyClose(conn io.Closer) {
+	switch tracked := conn.(type) {
+	case *trackedConn:
+		tracked.policyClose.Store(true)
+	case *trackedPacketConn:
+		tracked.policyClose.Store(true)
+	}
 }
 
 // ActiveCount returns the total number of active connections.
@@ -725,6 +750,10 @@ type trackedConn struct {
 	ctx       context.Context
 	closeOnce sync.Once
 	closeErr  error
+	// policyClose is set before a policy-driven Close (pacing convergence
+	// or revocation). Atomic set-before-close semantics ensure Close reads
+	// the policy reason; a close that completed before the set is unaffected.
+	policyClose atomic.Bool
 	// setupFailed is set by HandshakeFailure (kernel-signaled outbound
 	// setup failure) and cleared by HandshakeSuccess. Close passes it to
 	// the diagnostic session as the connect-error signal.
@@ -839,7 +868,13 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 
 func (c *trackedConn) Close() error {
 	c.closeOnce.Do(func() {
-		c.diagnostic.Close(c.setupFailed.Load())
+		if c.diagnostic != nil {
+			if c.policyClose.Load() {
+				c.diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
+			} else {
+				c.diagnostic.Close(c.setupFailed.Load())
+			}
+		}
 		c.closeErr = c.Conn.Close()
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
@@ -866,7 +901,10 @@ func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountF
 			c.diagnostic.Bytes(n, upload)
 		}
 		if lim := c.currentLimiter(); lim != nil {
-			paceCounted(c.ctx, lim, n, c.userID, func(error) { _ = c.Close() })
+			paceCounted(c.ctx, lim, n, c.userID, func(error) {
+				c.policyClose.Store(true)
+				_ = c.Close()
+			})
 		}
 	}
 }
@@ -903,6 +941,9 @@ type trackedPacketConn struct {
 	ctx       context.Context
 	closeOnce sync.Once
 	closeErr  error
+	// policyClose uses the same set-before-close atomic race semantics as
+	// trackedConn: policy revocation/pacing wins only for closes after Store.
+	policyClose atomic.Bool
 	// setupFailed mirrors trackedConn: set by HandshakeFailure, cleared
 	// by HandshakeSuccess, consumed by Close as the connect-error signal.
 	setupFailed atomic.Bool
@@ -980,7 +1021,13 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 
 func (c *trackedPacketConn) Close() error {
 	c.closeOnce.Do(func() {
-		c.diagnostic.Close(c.setupFailed.Load())
+		if c.diagnostic != nil {
+			if c.policyClose.Load() {
+				c.diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
+			} else {
+				c.diagnostic.Close(c.setupFailed.Load())
+			}
+		}
 		c.closeErr = c.PacketConn.Close()
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
@@ -1001,7 +1048,10 @@ func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64, upload bool) N.
 			c.diagnostic.Bytes(n, upload)
 		}
 		if lim := c.currentLimiter(); lim != nil {
-			paceCounted(c.ctx, lim, n, c.userID, func(error) { _ = c.Close() })
+			paceCounted(c.ctx, lim, n, c.userID, func(error) {
+				c.policyClose.Store(true)
+				_ = c.Close()
+			})
 		}
 	}
 }

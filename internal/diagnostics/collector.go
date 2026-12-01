@@ -7,6 +7,7 @@ import (
 	"math"
 	"math/bits"
 	"net/netip"
+	"sort"
 	"sync"
 	"time"
 )
@@ -37,35 +38,45 @@ type categoryWindow struct {
 }
 
 type Collector struct {
-	mu                 sync.Mutex
-	table              *ASNTable
-	channel            *Channel
-	node               int
-	seed               maphash.Seed
-	generation         uint64
-	enabled            bool
-	start, since, last time.Time
-	users              map[int]*userWindow
-	previous           map[int]map[uint64]struct{}
-	auth               map[authKey]AuthRow
-	active             map[*Session]struct{}
-	categories         [categoryCount]categoryWindow
-	segments           [4]uint64
-	udp, routed        int
-	observed           uint64
+	mu                    sync.Mutex
+	table                 *ASNTable
+	channel               *Channel
+	node                  int
+	seed                  maphash.Seed
+	generation            uint64
+	enabled               bool
+	start, since, last    time.Time
+	users                 map[int]*userWindow
+	previous              map[int]map[uint64]struct{}
+	auth                  map[authKey]AuthRow
+	active                map[*Session]struct{}
+	categories            [categoryCount]categoryWindow
+	segments              [4]uint64
+	udp, routed           int
+	observed              uint64
+	forensicSalt          [16]byte
+	forensicUsers         map[int]*forensicUserWindow
+	sketchOverflowUsers   uint64
+	forensicOverflowUsers map[int]struct{}
 }
 
 type Session struct {
-	collector    *Collector
-	user         int
-	source       uint64
-	sourceKnown  bool
-	target       netip.Addr
-	segment      uint64
-	hasSegment   bool
-	open         time.Time
-	shape        shape
-	contribution CategoryRow
+	collector      *Collector
+	user           int
+	source         uint64
+	sourceKnown    bool
+	target         netip.Addr
+	segment        uint64
+	hasSegment     bool
+	open           time.Time
+	shape          shape
+	contribution   CategoryRow
+	targetValid    bool
+	targetKey      uint64
+	domainIdentity []byte
+	domainFamily   uint8
+	port           uint16
+	portSeed       uint64
 }
 
 func NewCollector(channel *Channel, table *ASNTable, node int) *Collector {
@@ -145,6 +156,10 @@ func (c *Collector) reset(start, since time.Time) {
 	c.start, c.since, c.last = start, since, since
 	c.users = make(map[int]*userWindow)
 	c.auth = make(map[authKey]AuthRow)
+	c.forensicSalt = randomSalt()
+	c.forensicUsers = make(map[int]*forensicUserWindow)
+	c.forensicOverflowUsers = make(map[int]struct{})
+	c.sketchOverflowUsers = 0
 	c.categories = [categoryCount]categoryWindow{}
 	c.segments = [4]uint64{}
 	c.udp, c.routed, c.observed = 0, 0, 0
@@ -152,6 +167,15 @@ func (c *Collector) reset(start, since time.Time) {
 		s.contribution = CategoryRow{}
 		c.addActive(s)
 		c.observeShape(s)
+		if len(s.domainIdentity) != 0 {
+			c.observeDomainForensic(s)
+		} else {
+			c.observeForensic(s)
+		}
+		u := c.ensureForensicUser(s.user)
+		if u != nil {
+			u.initial++
+		}
 		// A carried session contributes activity, but only its start
 		// contributes to observed_connections.
 	}
@@ -189,11 +213,35 @@ func (c *Collector) observeShape(s *Session) {
 	}
 }
 
-func (c *Collector) Open(user int, source, target netip.Addr, udp bool) *Session {
-	return c.open(time.Now().UTC(), user, source, target, udp)
+func (c *Collector) Open(user int, source, target netip.Addr, udp bool, ports ...uint16) *Session {
+	var port uint16
+	if len(ports) != 0 {
+		port = ports[0]
+	}
+	return c.openSession(time.Now().UTC(), user, source, target, udp, port, len(ports) != 0, "", false)
 }
 
-func (c *Collector) open(now time.Time, user int, source, target netip.Addr, udp bool) *Session {
+// OpenDomain records a domain-identity session without retaining its plaintext name.
+func (c *Collector) OpenDomain(user int, source, target netip.Addr, udp bool, port uint16, fqdn string) *Session {
+	return c.openDomain(time.Now().UTC(), user, source, target, udp, port, fqdn)
+}
+
+func (c *Collector) open(now time.Time, user int, source, target netip.Addr, udp bool, ports ...uint16) *Session {
+	var port uint16
+	if len(ports) != 0 {
+		port = ports[0]
+	}
+	return c.openSession(now, user, source, target, udp, port, len(ports) != 0, "", false)
+}
+
+func (c *Collector) openDomain(now time.Time, user int, source, target netip.Addr, udp bool, port uint16, fqdn string) *Session {
+	if c == nil || user <= 0 || uint64(user) > (1<<53)-1 {
+		return nil
+	}
+	return c.openSession(now, user, source, target, udp, port, true, fqdn, true)
+}
+
+func (c *Collector) openSession(now time.Time, user int, source, target netip.Addr, udp bool, port uint16, hasPort bool, fqdn string, domainSession bool) *Session {
 	if c == nil || user <= 0 || uint64(user) > (1<<53)-1 {
 		return nil
 	}
@@ -203,7 +251,34 @@ func (c *Collector) open(now time.Time, user int, source, target netip.Addr, udp
 		return nil
 	}
 	c.advance(now)
-	s := &Session{collector: c, user: user, target: target, open: c.last, shape: shape{udp: udp}}
+	var domainIdentity []byte
+	var domainFamily uint8
+	if domainSession {
+		domainIdentity = make([]byte, 8)
+		binary.LittleEndian.PutUint64(domainIdentity, c.DomainKey(fqdn))
+		if target.IsValid() {
+			if target.Unmap().Is4() {
+				domainFamily = 4
+			} else {
+				domainFamily = 6
+			}
+		}
+	}
+	s := &Session{collector: c, user: user, target: target, open: c.last, shape: shape{udp: udp},
+		domainIdentity: domainIdentity, domainFamily: domainFamily}
+	if len(domainIdentity) != 0 {
+		s.targetKey = binary.LittleEndian.Uint64(domainIdentity)
+	}
+	if hasPort {
+		s.port = port
+		s.portSeed = c.saltKey(binary.LittleEndian.AppendUint16(nil, port))
+	}
+	if target.IsValid() {
+		s.targetValid = true
+		if len(domainIdentity) == 0 {
+			s.targetKey = c.DestKey(target)
+		}
+	}
 	if source.IsValid() {
 		addr := source.Unmap().As16()
 		s.source, s.sourceKnown = maphash.Bytes(c.seed, addr[:]), true
@@ -222,6 +297,11 @@ func (c *Collector) open(now time.Time, user int, source, target netip.Addr, udp
 	c.observed++
 	c.bucket(c.users[user]).Opened++
 	s.contribution.Connections++
+	if domainSession {
+		c.observeDomainForensic(s)
+	} else {
+		c.observeForensic(s)
+	}
 	return s
 }
 
@@ -260,11 +340,36 @@ func (s *Session) Close(setupFailed bool) {
 	}
 }
 
+// CloseWithReason is the forensic close API. setupFailed compatibility
+// is handled as DialFail; all other internal closes default Established.
+func (s *Session) CloseWithReason(reason CloseReason) {
+	if s == nil {
+		return
+	}
+	s.closeReason(time.Now().UTC(), reason)
+}
+
 func (s *Session) close(now time.Time, setupFailed bool) {
+	reason := ReasonEstablished
+	if setupFailed {
+		reason = ReasonDialFail
+	}
+	s.closeReason(now, reason)
+}
+
+func (s *Session) closeReason(now time.Time, reason CloseReason) {
 	c := s.collector
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	defer func() { s.target = netip.Addr{} }()
+	defer func() {
+		s.target = netip.Addr{}
+		s.targetValid = false
+		s.targetKey = 0
+		s.domainIdentity = nil
+		s.domainFamily = 0
+		s.port = 0
+		s.portSeed = 0
+	}()
 	if _, ok := c.active[s]; !ok {
 		return
 	}
@@ -287,11 +392,22 @@ func (s *Session) close(now time.Time, setupFailed bool) {
 	}
 	bucket := c.bucket(u)
 	bucket.Closed++
+	fu := c.ensureForensicUser(s.user)
+	if fu != nil {
+		switch reason {
+		case ReasonDialFail:
+			fu.dialFail++
+		case ReasonPolicy:
+			fu.policyClose++
+		default:
+			fu.establishedClose++
+		}
+	}
 	duration := c.last.Sub(s.open)
 	if duration < 3*time.Second {
 		bucket.Short++
 	}
-	if setupFailed && s.contribution.Connections != 0 {
+	if reason == ReasonDialFail && s.contribution.Connections != 0 {
 		u.minutes[int(s.open.Sub(c.start)/time.Minute)].Errors++
 	}
 	segments := 0
@@ -376,6 +492,28 @@ func (c *Collector) seal(until time.Time) {
 		r.Categories = append(r.Categories, cat.row)
 	}
 	c.channel.enqueue(r)
+	c.sealForensic()
+}
+
+// sealForensic emits only users with activity in this window. Concentration
+// uses exact opened plus carried-session observations as the denominator.
+func (c *Collector) sealForensic() {
+	rows := make([]ForensicRow, 0, len(c.forensicUsers))
+	for id, u := range c.forensicUsers {
+		rows = append(rows, forensicRow(id, u))
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].UserID < rows[j].UserID })
+	for _, chunk := range shardForensicRows(rows) {
+		fr := ForensicReport{Type: "diag.forensic.v1", NodeID: c.node,
+			Generation: c.generation, Start: c.start, End: c.start.Add(windowSize),
+			ObservedConnections: c.observed, SketchOverflowUsers: c.sketchOverflowUsers,
+			Rows: chunk}
+		if offset, state, ok := c.channel.clockState(c.start); ok {
+			fr.ClockOffsetMS = &offset
+			fr.ClockSyncState = &state
+		}
+		c.channel.enqueueForensic(fr)
+	}
 }
 
 func (c *Collector) Unauthenticated(protocol, result string, rejected bool) {

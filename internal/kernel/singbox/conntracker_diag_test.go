@@ -4,13 +4,82 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/sagernet/sing/common/bufio"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"golang.org/x/time/rate"
 )
+
+func TestDeviceGateRejectionUsesPolicyCloseFlagPath(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetDeviceLimitFunc(func(string) (int, bool) {
+		return 1, true
+	})
+
+	first := &testConn{}
+	tracker.RoutedConnection(context.Background(), first, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
+
+	rejected := &testConn{}
+	got := tracker.RoutedConnection(context.Background(), rejected, testInboundContext("uuid-1", "1.1.1.2"), nil, nil)
+	if !rejected.closed {
+		t.Fatal("device-gate rejected TCP connection was not closed")
+	}
+	if got != rejected {
+		t.Fatal("device-gate rejection must return the original unwrapped connection")
+	}
+}
+
+func TestPacingConvergenceMarksPolicyAndNormalCloseKeepsEstablished(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"u": 7})
+	lim := rate.NewLimiter(rate.Limit(1), 0)
+	tracker.SetSpeedLimitFunc(func(string) *rate.Limiter { return lim })
+
+	pacing := &trackedConn{
+		Conn: &testConn{}, tracker: tracker, uuid: "u", userID: 7,
+		ctx: func() context.Context {
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			t.Cleanup(cancel)
+			return ctx
+		}(),
+	}
+	pacing.makeCountFunc(new(atomic.Int64), true)(4096)
+	if !pacing.policyClose.Load() {
+		t.Fatal("pacing-failure convergence did not set the policy-close flag")
+	}
+
+	normal := &trackedConn{Conn: &testConn{}, tracker: tracker, uuid: "u", connID: "normal"}
+	if err := normal.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if normal.policyClose.Load() || normal.setupFailed.Load() {
+		t.Fatal("ordinary close was classified as policy or dial failure")
+	}
+}
+
+func TestCloseByUUIDMarksAllTrackedConnectionsPolicy(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tcp := tracker.RoutedConnection(context.Background(), &testConn{}, testInboundContext("uuid-1", "1.1.1.1"), nil, nil).(*trackedConn)
+	packetBase, packetPeer := net.Pipe()
+	defer packetPeer.Close()
+	packet := tracker.RoutedPacketConnection(context.Background(),
+		bufio.NewUnbindPacketConnWithAddr(packetBase, singM.ParseSocksaddr("9.9.9.9:53")),
+		testInboundContext("uuid-1", "1.1.1.2"), nil, nil).(*trackedPacketConn)
+
+	tracker.CloseByUUID("uuid-1")
+	if !tcp.policyClose.Load() {
+		t.Fatal("CloseByUUID did not mark TCP connection policy-close")
+	}
+	if !packet.policyClose.Load() {
+		t.Fatal("CloseByUUID did not mark UDP connection policy-close")
+	}
+}
 
 // The kernel (sing-box route/conn.go ConnectionManager) signals outbound
 // setup failure by calling N.CloseOnHandshakeFailure on the routed

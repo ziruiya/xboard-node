@@ -46,8 +46,9 @@ const (
 // queuedReport is one undelivered window report plus its estimated
 // encoded size, used for the queue byte bound.
 type queuedReport struct {
-	report Report
-	size   int
+	report   Report
+	forensic *ForensicReport
+	size     int
 }
 
 // reportQueue is the bounded FIFO buffer between the per-node
@@ -249,14 +250,64 @@ func (q *reportQueue) removeAt(idx int) {
 func (q *reportQueue) pop() (Report, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.items) == 0 {
-		return Report{}, false
+	for i, item := range q.items {
+		if item.forensic == nil {
+			r := item.report
+			q.bytes -= item.size
+			q.removeAt(i)
+			return r, true
+		}
 	}
-	item := q.items[0]
-	q.items[0] = queuedReport{} // release the reference before reslicing
-	q.items = q.items[1:]
-	q.bytes -= item.size
-	return item.report, true
+	return Report{}, false
+}
+
+// enqueueForensic uses the same queue and dropped counter. Under overload
+// a forensic shard is evicted before every M1 report (forensic-first).
+func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop func()) {
+	body, err := json.Marshal(r)
+	if err != nil {
+		onDrop()
+		return
+	}
+	size := len(body)
+	if size > ForensicShardMaxBytes {
+		onDrop()
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.items = append(q.items, queuedReport{forensic: &r, size: size})
+	q.bytes += size
+	limit := q.softLimit()
+	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
+		idx := -1
+		for i := range q.items {
+			if q.items[i].forensic != nil {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			idx = q.evictionIndex(r.NodeID)
+		}
+		q.bytes -= q.items[idx].size
+		q.removeAt(idx)
+		onDrop()
+	}
+}
+
+func (q *reportQueue) popForensic() (*ForensicReport, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, item := range q.items {
+		if item.forensic != nil {
+			r := item.forensic
+			q.bytes -= item.size
+			q.removeAt(i)
+			return r, true
+		}
+	}
+	return nil, false
 }
 
 func (q *reportQueue) len() int {
@@ -283,6 +334,8 @@ type Channel struct {
 	queue                  *reportQueue
 	drops                  atomic.Uint64
 	persisted              uint64
+	clockMu                sync.Mutex
+	clockSamples           []clockSample
 }
 
 func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) {
@@ -332,6 +385,10 @@ func (c *Channel) enqueue(r Report) {
 	c.queue.push(r, time.Now(), c.drop)
 }
 
+func (c *Channel) enqueueForensic(r ForensicReport) {
+	c.queue.enqueueForensic(r, time.Now(), c.drop)
+}
+
 // Run owns delivery and persistence. Producers only interact with the
 // bounded report queue and the atomic counter. While a backlog exists
 // the sender drains it tick by tick (5 sends/second plus round-trip),
@@ -343,9 +400,10 @@ func (c *Channel) Run(ctx context.Context) {
 	ticker := time.NewTicker(tickPeriod)
 	defer ticker.Stop()
 	var pending *Report
+	var pendingForensic *ForensicReport
 	var next time.Time
 	defer func() {
-		if pending != nil {
+		if pending != nil || pendingForensic != nil {
 			c.drop()
 		}
 		for n := c.queue.drain(); n > 0; n-- {
@@ -362,27 +420,50 @@ func (c *Channel) Run(ctx context.Context) {
 				continue
 			}
 			if pending == nil {
-				report, ok := c.queue.pop()
-				if !ok {
+				if fp, ok := c.queue.popForensic(); ok {
+					pendingForensic = fp
+				} else if report, ok := c.queue.pop(); ok {
+					pending = &report
+				}
+				if pending == nil && pendingForensic == nil {
 					continue
 				}
-				pending = &report
 			}
-			if now.Sub(pending.End) >= reportTTL {
-				c.drop()
+			if pendingForensic != nil {
+				if now.Sub(pendingForensic.End) >= reportTTL {
+					c.drop()
+					pendingForensic = nil
+					continue
+				}
+				retry, accepted := c.sendForensic(ctx, *pendingForensic)
+				if retry {
+					next = time.Now().Add(retryDelay)
+					continue
+				}
+				if !accepted {
+					c.drop()
+				}
+				pendingForensic = nil
+				next = time.Now()
+				continue
+			}
+			if pending != nil {
+				if now.Sub(pending.End) >= reportTTL {
+					c.drop()
+					pending = nil
+					continue
+				}
+				retry, accepted := c.send(ctx, *pending)
+				if retry {
+					next = time.Now().Add(retryDelay)
+					continue
+				}
+				if !accepted {
+					c.drop()
+				}
 				pending = nil
-				continue
+				next = time.Now()
 			}
-			retry, accepted := c.send(ctx, *pending)
-			if retry {
-				next = time.Now().Add(retryDelay)
-				continue
-			}
-			if !accepted {
-				c.drop()
-			}
-			pending = nil
-			next = time.Now()
 		}
 	}
 }
@@ -398,11 +479,13 @@ func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
 		return false, false
 	}
 	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return true, false
 	}
 	defer resp.Body.Close()
+	c.sampleResponse(resp, time.Since(start), time.Now())
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return true, false
 	}
@@ -413,6 +496,51 @@ func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
 	if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ack) != nil {
 		return false, false
 	}
+	return false, ack.Ack && ((resp.StatusCode == http.StatusAccepted && ack.Code == "QUEUED") ||
+		(resp.StatusCode == http.StatusOK && ack.Code == "ALREADY_RECEIVED"))
+}
+
+func (c *Channel) sampleResponse(resp *http.Response, rtt time.Duration, received time.Time) {
+	raw := resp.Header.Get("Date")
+	if raw == "" {
+		return
+	}
+	date, err := http.ParseTime(raw)
+	if err != nil {
+		return
+	}
+	c.sampleClock(date, rtt, received)
+}
+
+func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, accepted bool) {
+	r.MachineID, r.Token, r.Dropped = c.machine, c.token, c.persisted
+	body, err := json.Marshal(r)
+	if err != nil || len(body) > maxBody {
+		return false, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return false, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return true, false
+	}
+	defer resp.Body.Close()
+	c.sampleResponse(resp, time.Since(start), time.Now())
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		return true, false
+	}
+	var ack struct {
+		Ack  bool
+		Code string
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ack) != nil {
+		return false, false
+	}
+	_ = start
 	return false, ack.Ack && ((resp.StatusCode == http.StatusAccepted && ack.Code == "QUEUED") ||
 		(resp.StatusCode == http.StatusOK && ack.Code == "ALREADY_RECEIVED"))
 }
