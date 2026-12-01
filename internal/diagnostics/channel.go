@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -46,9 +47,19 @@ const (
 // queuedReport is one undelivered window report plus its estimated
 // encoded size, used for the queue byte bound.
 type queuedReport struct {
-	report   Report
-	forensic *ForensicReport
-	size     int
+	report      Report
+	forensic    *ForensicReport
+	size        int
+	budgetBytes int
+}
+
+func (c *Channel) dropForensic() {
+	for {
+		previous := c.forensicDrops.Load()
+		if previous == maxCounter || c.forensicDrops.CompareAndSwap(previous, previous+1) {
+			return
+		}
+	}
 }
 
 // reportQueue is the bounded FIFO buffer between the per-node
@@ -77,6 +88,45 @@ type reportQueue struct {
 	rot       int
 	lastStart time.Time
 	hasStart  bool
+}
+
+func (c *Channel) persistForensic() error {
+	total := c.forensicDrops.Load()
+	if total == c.forensicPersisted {
+		return nil
+	}
+	dir := filepath.Dir(c.forensicState)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".diag-forensic-drops-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = file.WriteString(strconv.FormatUint(total, 10))
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(file.Name(), c.forensicState); err != nil {
+		return err
+	}
+	directory, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	if err = directory.Sync(); err != nil {
+		return err
+	}
+	c.forensicPersisted = total
+	return nil
 }
 
 func newReportQueue() *reportQueue {
@@ -261,10 +311,15 @@ func (q *reportQueue) pop() (Report, bool) {
 	return Report{}, false
 }
 
-// enqueueForensic uses the same queue and dropped counter. Under overload
-// a forensic shard is evicted before every M1 report (forensic-first).
+// enqueueForensic admits to the independent forensic queue and accounts
+// rejected or evicted shards only on the forensic loss counter.
 func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop func()) {
+	if !agentForensicBudget.reserve(forensicBufferClass, ForensicShardMaxBytes) {
+		onDrop()
+		return
+	}
 	body, err := json.Marshal(r)
+	agentForensicBudget.release(forensicBufferClass, ForensicShardMaxBytes)
 	if err != nil {
 		onDrop()
 		return
@@ -274,9 +329,15 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		onDrop()
 		return
 	}
+	budgetBytes := len(body) + len(r.Rows)*int(unsafe.Sizeof(ForensicRow{})) +
+		int(unsafe.Sizeof(ForensicReport{})) + 128
+	if !agentForensicBudget.reserve(forensicQueueClass, budgetBytes) {
+		onDrop()
+		return
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.items = append(q.items, queuedReport{forensic: &r, size: size})
+	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes})
 	q.bytes += size
 	limit := q.softLimit()
 	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
@@ -291,23 +352,49 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 			idx = q.evictionIndex(r.NodeID)
 		}
 		q.bytes -= q.items[idx].size
+		agentForensicBudget.release(forensicQueueClass, q.items[idx].budgetBytes)
 		q.removeAt(idx)
 		onDrop()
 	}
 }
 
 func (q *reportQueue) popForensic() (*ForensicReport, bool) {
+	r, size, ok := q.popForensicWithCharge()
+	if ok {
+		agentForensicBudget.release(forensicQueueClass, size)
+	}
+	return r, ok
+}
+
+func (q *reportQueue) popForensicWithCharge() (*ForensicReport, int, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for i, item := range q.items {
 		if item.forensic != nil {
 			r := item.forensic
 			q.bytes -= item.size
+			size := item.budgetBytes
 			q.removeAt(i)
-			return r, true
+			return r, size, true
 		}
 	}
-	return nil, false
+	return nil, 0, false
+}
+
+func (q *reportQueue) evictOldestForensic(onDrop func()) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, item := range q.items {
+		if item.forensic == nil {
+			continue
+		}
+		q.bytes -= item.size
+		agentForensicBudget.release(forensicQueueClass, item.budgetBytes)
+		q.removeAt(i)
+		onDrop()
+		return true
+	}
+	return false
 }
 
 func (q *reportQueue) len() int {
@@ -322,20 +409,40 @@ func (q *reportQueue) drain() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	n := len(q.items)
+	for _, item := range q.items {
+		agentForensicBudget.release(forensicQueueClass, item.budgetBytes)
+	}
 	q.items = nil
 	q.bytes = 0
 	return n
 }
 
+func (q *reportQueue) stats() (int, int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items), q.bytes
+}
+
 type Channel struct {
 	endpoint, token, state string
+	forensicState          string
 	machine                int
 	client                 *http.Client
 	queue                  *reportQueue
+	forensicQueue          *reportQueue
+	queueMu                sync.Mutex
 	drops                  atomic.Uint64
+	forensicDrops          atomic.Uint64
 	persisted              uint64
+	forensicPersisted      uint64
+	forensicRetryDelay     time.Duration
 	clockMu                sync.Mutex
 	clockSamples           []clockSample
+}
+
+type forensicDeliveryResult struct {
+	retry    bool
+	accepted bool
 }
 
 func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) {
@@ -348,8 +455,9 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	url.Path, url.RawPath = ingestPath, ""
 	transport := &http.Transport{MaxIdleConns: 1, IdleConnTimeout: time.Minute}
 	c := &Channel{endpoint: url.String(), token: token, machine: machine,
-		state: filepath.Join(stateDir, "diag-m1-dropped-"+strconv.Itoa(machine)),
-		queue: newReportQueue(),
+		state:         filepath.Join(stateDir, "diag-m1-dropped-"+strconv.Itoa(machine)),
+		forensicState: filepath.Join(stateDir, "diag-forensic-dropped-"+strconv.Itoa(machine)),
+		queue:         newReportQueue(), forensicQueue: newReportQueue(),
 		client: &http.Client{Transport: transport, Timeout: 5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
@@ -364,6 +472,18 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		c.persisted = value
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, errors.New("cannot read diagnostic drop state")
+	}
+	raw, err = os.ReadFile(c.forensicState)
+	switch {
+	case err == nil:
+		value, parseErr := strconv.ParseUint(string(raw), 10, 64)
+		if parseErr != nil || value > maxCounter {
+			return nil, errors.New("invalid forensic diagnostic drop state")
+		}
+		c.forensicDrops.Store(value)
+		c.forensicPersisted = value
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, errors.New("cannot read forensic diagnostic drop state")
 	}
 	return c, nil
 }
@@ -382,11 +502,38 @@ func (c *Channel) enqueue(r Report) {
 		c.drop()
 		return
 	}
+	c.queueMu.Lock()
+	c.evictForensicForM1(1, estimateReportSize(r))
 	c.queue.push(r, time.Now(), c.drop)
+	c.queueMu.Unlock()
 }
 
 func (c *Channel) enqueueForensic(r ForensicReport) {
-	c.queue.enqueueForensic(r, time.Now(), c.drop)
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
+	if c.forensicQueue == nil {
+		c.forensicQueue = newReportQueue()
+	}
+	c.forensicQueue.enqueueForensic(r, time.Now(), c.dropForensic)
+	c.evictForensicForM1(0, 0)
+}
+
+func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
+	if c.forensicQueue == nil {
+		return
+	}
+	for {
+		m1Count, m1Bytes := c.queue.stats()
+		forensicCount, forensicBytes := c.forensicQueue.stats()
+		if m1Count+forensicCount+incomingReports <= c.queue.softLimit() &&
+			m1Count+forensicCount+incomingReports <= c.queue.maxReports &&
+			m1Bytes+forensicBytes+incomingBytes <= c.queue.maxBytes {
+			return
+		}
+		if !c.forensicQueue.evictOldestForensic(c.dropForensic) {
+			return
+		}
+	}
 }
 
 // Run owns delivery and persistence. Producers only interact with the
@@ -401,53 +548,65 @@ func (c *Channel) Run(ctx context.Context) {
 	defer ticker.Stop()
 	var pending *Report
 	var pendingForensic *ForensicReport
-	var next time.Time
+	pendingForensicCharge := 0
+	var nextM1, nextForensic time.Time
+	forensicResult := make(chan forensicDeliveryResult, 1)
+	forensicInFlight := false
+	finishForensic := func(result forensicDeliveryResult, shuttingDown bool) {
+		if result.retry && !shuttingDown {
+			delay := c.forensicRetryDelay
+			if delay <= 0 {
+				delay = retryDelay
+			}
+			nextForensic = time.Now().Add(delay)
+			return
+		}
+		if !result.accepted {
+			c.dropForensic()
+		}
+		agentForensicBudget.release(forensicQueueClass, pendingForensicCharge)
+		pendingForensic, pendingForensicCharge = nil, 0
+		nextForensic = time.Now()
+	}
 	defer func() {
-		if pending != nil || pendingForensic != nil {
+		if forensicInFlight {
+			finishForensic(<-forensicResult, true)
+			forensicInFlight = false
+		}
+		if pending != nil {
 			c.drop()
 		}
 		for n := c.queue.drain(); n > 0; n-- {
 			c.drop()
 		}
+		if pendingForensic != nil {
+			agentForensicBudget.release(forensicQueueClass, pendingForensicCharge)
+			c.dropForensic()
+		}
+		if c.forensicQueue != nil {
+			for n := c.forensicQueue.drain(); n > 0; n-- {
+				c.dropForensic()
+			}
+		}
 		_ = c.persist()
+		_ = c.persistForensic()
 	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case result := <-forensicResult:
+			forensicInFlight = false
+			finishForensic(result, false)
 		case now := <-ticker.C:
-			if c.persist() != nil || now.Before(next) {
-				continue
-			}
+			m1Persisted := c.persist() == nil
+			forensicPersisted := c.persistForensic() == nil
 			if pending == nil {
-				if fp, ok := c.queue.popForensic(); ok {
-					pendingForensic = fp
-				} else if report, ok := c.queue.pop(); ok {
+				if report, ok := c.queue.pop(); ok {
 					pending = &report
 				}
-				if pending == nil && pendingForensic == nil {
-					continue
-				}
 			}
-			if pendingForensic != nil {
-				if now.Sub(pendingForensic.End) >= reportTTL {
-					c.drop()
-					pendingForensic = nil
-					continue
-				}
-				retry, accepted := c.sendForensic(ctx, *pendingForensic)
-				if retry {
-					next = time.Now().Add(retryDelay)
-					continue
-				}
-				if !accepted {
-					c.drop()
-				}
-				pendingForensic = nil
-				next = time.Now()
-				continue
-			}
-			if pending != nil {
+			if pending != nil && m1Persisted && !now.Before(nextM1) {
 				if now.Sub(pending.End) >= reportTTL {
 					c.drop()
 					pending = nil
@@ -455,14 +614,33 @@ func (c *Channel) Run(ctx context.Context) {
 				}
 				retry, accepted := c.send(ctx, *pending)
 				if retry {
-					next = time.Now().Add(retryDelay)
+					nextM1 = time.Now().Add(retryDelay)
 					continue
 				}
 				if !accepted {
 					c.drop()
 				}
 				pending = nil
-				next = time.Now()
+				nextM1 = time.Now()
+				continue
+			}
+			if pendingForensic == nil && c.forensicQueue != nil {
+				pendingForensic, pendingForensicCharge, _ = c.forensicQueue.popForensicWithCharge()
+			}
+			if pendingForensic != nil && forensicPersisted && !forensicInFlight &&
+				!now.Before(nextForensic) {
+				if now.Sub(pendingForensic.End) >= reportTTL {
+					agentForensicBudget.release(forensicQueueClass, pendingForensicCharge)
+					c.dropForensic()
+					pendingForensic, pendingForensicCharge = nil, 0
+					continue
+				}
+				forensicInFlight = true
+				report := *pendingForensic
+				go func() {
+					retry, accepted := c.sendForensic(ctx, report)
+					forensicResult <- forensicDeliveryResult{retry: retry, accepted: accepted}
+				}()
 			}
 		}
 	}
@@ -513,7 +691,11 @@ func (c *Channel) sampleResponse(resp *http.Response, rtt time.Duration, receive
 }
 
 func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, accepted bool) {
-	r.MachineID, r.Token, r.Dropped = c.machine, c.token, c.persisted
+	if !agentForensicBudget.reserve(forensicBufferClass, ForensicShardMaxBytes) {
+		return false, false
+	}
+	defer agentForensicBudget.release(forensicBufferClass, ForensicShardMaxBytes)
+	r.MachineID, r.Token, r.Dropped = c.machine, c.token, c.forensicPersisted
 	body, err := json.Marshal(r)
 	if err != nil || len(body) > maxBody {
 		return false, false

@@ -1,0 +1,215 @@
+package diagnostics
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+)
+
+func testForensicReport(node int, start time.Time) ForensicReport {
+	return ForensicReport{
+		Type:   "diag.forensic.v1",
+		NodeID: node,
+		Start:  start,
+		End:    start.Add(windowSize),
+		Rows:   []ForensicRow{{UserID: node}},
+	}
+}
+
+// Forensic submissions must never change M1's established report encoding.
+func TestR1DualChannelForensicFloodDoesNotBlockM1(t *testing.T) {
+	ingest := &fakeIngest{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(ingest.handler))
+	defer srv.Close()
+	ch := newTestChannel(t, srv)
+	ch.forensicQueue.maxReports = 16
+	runChannel(t, ch)
+	start := time.Now().Add(-windowSize).Truncate(windowSize)
+	for i := 1; i <= 40; i++ {
+		ch.enqueueForensic(testForensicReport(i, start))
+	}
+	const m1Reports = 12
+	for i := 1; i <= m1Reports; i++ {
+		ch.enqueue(windowReport(i, start))
+	}
+	waitFor(t, "all M1 reports under forensic load", 20*time.Second, func() bool {
+		return ingest.landedM1Total() == m1Reports
+	})
+	if got := ch.drops.Load(); got != 0 {
+		t.Fatalf("M1 drops=%d under forensic flood; want 0", got)
+	}
+	if got := ch.forensicDrops.Load(); got == 0 {
+		t.Fatal("forensic queue did not account for its bounded overload")
+	}
+}
+
+func TestR1ForensicFailureDoesNotBlockM1AndShutdownAccountsPending(t *testing.T) {
+	ingest := &fakeIngest{failForensic: true}
+	srv := httptest.NewTLSServer(http.HandlerFunc(ingest.handler))
+	defer srv.Close()
+	ch := newTestChannel(t, srv)
+	cancel, done := runChannel(t, ch)
+	start := time.Now().Add(-windowSize).Truncate(windowSize)
+	ch.enqueueForensic(testForensicReport(1, start))
+	waitFor(t, "forensic failure attempt", 5*time.Second, func() bool {
+		return ingest.forensicAttemptCount() > 0
+	})
+	ch.enqueue(windowReport(1, start))
+	waitFor(t, "healthy M1 delivery during forensic backoff", 5*time.Second, func() bool {
+		return ingest.landedM1Total() == 1
+	})
+	if got := ch.drops.Load(); got != 0 {
+		t.Fatalf("M1 drops=%d, want 0", got)
+	}
+	if got := ch.forensicDrops.Load(); got != 0 {
+		t.Fatalf("forensic drops before shutdown=%d, want pending retry retained", got)
+	}
+	cancel()
+	<-done
+	if got := ch.forensicDrops.Load(); got != 1 {
+		t.Fatalf("forensic drops after shutdown=%d, want one pending report", got)
+	}
+}
+
+func TestR1ForensicRetryPendingIsNotOverwritten(t *testing.T) {
+	ingest := &fakeIngest{failForensic: true}
+	srv := httptest.NewTLSServer(http.HandlerFunc(ingest.handler))
+	defer srv.Close()
+	ch := newTestChannel(t, srv)
+	ch.forensicRetryDelay = 50 * time.Millisecond
+	runChannel(t, ch)
+	start := time.Now().Add(-windowSize).Truncate(windowSize)
+	for i := 1; i <= 3; i++ {
+		ch.enqueueForensic(testForensicReport(i, start))
+	}
+	waitFor(t, "first forensic retry", 5*time.Second, func() bool {
+		return ingest.forensicAttemptCount() > 0
+	})
+	if got := ch.forensicQueue.len(); got != 2 {
+		t.Fatalf("queued forensic reports=%d while first is pending, want 2", got)
+	}
+	if got := ch.forensicDrops.Load(); got != 0 {
+		t.Fatalf("forensic drops while retry pending=%d, want 0", got)
+	}
+	ingest.setForensicFail(false)
+	waitFor(t, "all forensic reports after recovery", 10*time.Second, func() bool {
+		return ingest.landedForensicTotal() == 3 && ch.forensicQueue.len() == 0
+	})
+	if got := ch.forensicDrops.Load(); got != 0 {
+		t.Fatalf("forensic drops after recovery=%d, want 0", got)
+	}
+}
+
+func TestR1ForensicEnableSwitchLeavesM1Enabled(t *testing.T) {
+	c, ch := testCollector(t)
+	c.SetForensicEnabled(false)
+	session := c.open(testBase.Add(time.Second), 1001, netipAddr("192.0.2.1"),
+		netipAddr("198.51.100.1"), false, 443)
+	if session == nil {
+		t.Fatal("M1 session was disabled with forensic collection")
+	}
+	session.close(testBase.Add(2*time.Second), false)
+	c.advance(testBase.Add(windowSize))
+	if _, ok := ch.queue.pop(); !ok {
+		t.Fatal("M1 report missing while forensic collection is disabled")
+	}
+	if got := ch.forensicQueue.len(); got != 0 {
+		t.Fatalf("forensic queue length=%d while disabled, want 0", got)
+	}
+}
+
+func netipAddr(value string) netip.Addr {
+	return netip.MustParseAddr(value)
+}
+
+func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
+	if int(unsafe.Sizeof(HyperLogLog{})) != HLLRegisters {
+		t.Fatalf("HLL register size=%d, want %d", unsafe.Sizeof(HyperLogLog{}), HLLRegisters)
+	}
+	if int(unsafe.Sizeof(forensicUserWindow{})) < 5*HLLRegisters {
+		t.Fatalf("sketch user size=%d omits embedded HLL registers", unsafe.Sizeof(forensicUserWindow{}))
+	}
+	if unsafe.Sizeof(forensicCountsOnlyUser{})*4 >= unsafe.Sizeof(forensicUserWindow{}) {
+		t.Fatalf("counts-only size=%d is not lightweight compared with sketch user size=%d",
+			unsafe.Sizeof(forensicCountsOnlyUser{}), unsafe.Sizeof(forensicUserWindow{}))
+	}
+	for _, collectorsCount := range []int{17, 19} {
+		t.Run(fmt.Sprintf("collectors=%d", collectorsCount), func(t *testing.T) {
+			if total, _ := agentForensicBudget.snapshot(); total != 0 {
+				t.Fatalf("budget not clean before load: %d bytes", total)
+			}
+			runtime.GC()
+			var before runtime.MemStats
+			runtime.ReadMemStats(&before)
+			rssBefore, rssAvailable := processRSSBytes()
+
+			collectors := make([]*Collector, 0, collectorsCount)
+			t.Cleanup(func() {
+				for _, c := range collectors {
+					c.releaseForensicUsers()
+				}
+			})
+			for i := 0; i < collectorsCount; i++ {
+				c := NewCollector(nil, nil, i+1)
+				collectors = append(collectors, c)
+				for user := 1; user <= 1024; user++ {
+					c.ensureForensicUser(user)
+				}
+			}
+			runtime.GC()
+			var after runtime.MemStats
+			runtime.ReadMemStats(&after)
+			rssAfter, rssAvailableAfter := processRSSBytes()
+			total, classes := agentForensicBudget.snapshot()
+			if total > ForensicMemoryBudget {
+				t.Fatalf("ledger used=%d, exceeds %d-byte process budget", total, ForensicMemoryBudget)
+			}
+			if classes[forensicSketchClass] == 0 || classes[forensicCountsClass] == 0 {
+				t.Fatalf("load did not exercise both sketch and counts-only states: %v", classes)
+			}
+			if heapDelta := after.HeapAlloc - before.HeapAlloc; heapDelta > ForensicMemoryBudget {
+				t.Fatalf("heap increase=%d exceeds %d-byte forensic budget", heapDelta, ForensicMemoryBudget)
+			}
+			rssAllowance := uint64(0)
+			if raceInstrumentationEnabled() {
+				rssAllowance = 16 << 20
+			}
+			if rssAvailable && rssAvailableAfter && rssAfter > rssBefore &&
+				rssAfter-rssBefore > ForensicMemoryBudget+rssAllowance {
+				t.Fatalf("RSS increase=%d exceeds %d-byte forensic budget",
+					rssAfter-rssBefore, ForensicMemoryBudget+rssAllowance)
+			}
+
+			for _, c := range collectors {
+				c.releaseForensicUsers()
+			}
+			if total, _ := agentForensicBudget.snapshot(); total != 0 {
+				t.Fatalf("budget not fully released after collectors: %d bytes", total)
+			}
+		})
+	}
+}
+
+func processRSSBytes() (uint64, bool) {
+	raw, err := os.ReadFile("/proc/self/statm")
+	if err != nil {
+		return 0, false
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) < 2 {
+		return 0, false
+	}
+	pages, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return pages * uint64(os.Getpagesize()), true
+}

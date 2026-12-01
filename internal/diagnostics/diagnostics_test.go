@@ -33,7 +33,7 @@ func testTable(t *testing.T) *ASNTable {
 
 func testCollector(t *testing.T) (*Collector, *Channel) {
 	t.Helper()
-	channel := &Channel{queue: newReportQueue()}
+	channel := &Channel{queue: newReportQueue(), forensicQueue: newReportQueue()}
 	c := NewCollector(channel, testTable(t), 42)
 	generation := uint64(7)
 	c.SetGeneration(&generation)
@@ -44,6 +44,20 @@ func testCollector(t *testing.T) (*Collector, *Channel) {
 	c.mu.Lock()
 	c.start, c.since, c.last = testBase, testBase, testBase
 	c.mu.Unlock()
+	t.Cleanup(func() {
+		c.mu.Lock()
+		c.releaseForensicUsers()
+		for session := range c.active {
+			if session.forensicBudgeted {
+				agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
+				session.forensicBudgeted = false
+			}
+		}
+		clear(c.active)
+		c.mu.Unlock()
+		channel.queue.drain()
+		channel.forensicQueue.drain()
+	})
 	return c, channel
 }
 

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 type counters struct {
@@ -45,6 +46,7 @@ type Collector struct {
 	seed                  maphash.Seed
 	generation            uint64
 	enabled               bool
+	forensicEnabled       bool
 	start, since, last    time.Time
 	users                 map[int]*userWindow
 	previous              map[int]map[uint64]struct{}
@@ -56,32 +58,60 @@ type Collector struct {
 	observed              uint64
 	forensicSalt          [16]byte
 	forensicUsers         map[int]*forensicUserWindow
+	forensicCounts        map[int]*forensicCountsOnlyUser
 	sketchOverflowUsers   uint64
 	forensicOverflowUsers map[int]struct{}
+	forensicMapBaseCharge int
 }
 
 type Session struct {
-	collector      *Collector
-	user           int
-	source         uint64
-	sourceKnown    bool
-	target         netip.Addr
-	segment        uint64
-	hasSegment     bool
-	open           time.Time
-	shape          shape
-	contribution   CategoryRow
-	targetValid    bool
-	targetKey      uint64
-	domainIdentity []byte
-	domainFamily   uint8
-	port           uint16
-	portSeed       uint64
+	collector        *Collector
+	user             int
+	source           uint64
+	sourceKnown      bool
+	target           netip.Addr
+	segment          uint64
+	hasSegment       bool
+	open             time.Time
+	shape            shape
+	contribution     CategoryRow
+	targetValid      bool
+	targetKey        uint64
+	domainIdentity   [8]byte
+	domainFamily     uint8
+	domainSession    bool
+	port             uint16
+	portSeed         uint64
+	forensicBudgeted bool
 }
 
 func NewCollector(channel *Channel, table *ASNTable, node int) *Collector {
 	return &Collector{channel: channel, table: table, node: node, seed: maphash.MakeSeed(),
-		active: make(map[*Session]struct{})}
+		active: make(map[*Session]struct{}), forensicEnabled: true}
+}
+
+// SetForensicEnabled toggles forensic collection without changing M1 collection.
+// Disabling releases the current forensic window; enabling starts collecting
+// subsequent activity through the Collector's existing generation lifecycle.
+func (c *Collector) SetForensicEnabled(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.forensicEnabled == enabled {
+		return
+	}
+	c.forensicEnabled = enabled
+	if !enabled {
+		c.releaseForensicUsers()
+		return
+	}
+	for s := range c.active {
+		if !s.forensicBudgeted && agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
+			s.forensicBudgeted = true
+		}
+	}
 }
 
 func (c *Collector) SetGeneration(revision *uint64) {
@@ -94,6 +124,13 @@ func (c *Collector) SetGeneration(revision *uint64) {
 	defer c.mu.Unlock()
 	if generation > math.MaxInt32 {
 		c.enabled = false
+		c.releaseForensicUsers()
+		for s := range c.active {
+			if s.forensicBudgeted {
+				agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
+				s.forensicBudgeted = false
+			}
+		}
 		c.channel.drop()
 		return
 	}
@@ -127,6 +164,13 @@ func (c *Collector) Run(ctx context.Context) {
 				}
 			}
 			c.enabled = false
+			c.releaseForensicUsers()
+			for s := range c.active {
+				if s.forensicBudgeted {
+					agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
+					s.forensicBudgeted = false
+				}
+			}
 			clear(c.active)
 			c.users, c.previous, c.auth = nil, nil, nil
 			c.mu.Unlock()
@@ -153,13 +197,15 @@ func (c *Collector) advance(now time.Time) {
 }
 
 func (c *Collector) reset(start, since time.Time) {
+	c.releaseForensicUsers()
 	c.start, c.since, c.last = start, since, since
 	c.users = make(map[int]*userWindow)
 	c.auth = make(map[authKey]AuthRow)
 	c.forensicSalt = randomSalt()
-	c.forensicUsers = make(map[int]*forensicUserWindow)
-	c.forensicOverflowUsers = make(map[int]struct{})
-	c.sketchOverflowUsers = 0
+	if c.forensicEnabled {
+		c.forensicUsers = nil
+		c.forensicCounts = nil
+	}
 	c.categories = [categoryCount]categoryWindow{}
 	c.segments = [4]uint64{}
 	c.udp, c.routed, c.observed = 0, 0, 0
@@ -167,14 +213,18 @@ func (c *Collector) reset(start, since time.Time) {
 		s.contribution = CategoryRow{}
 		c.addActive(s)
 		c.observeShape(s)
-		if len(s.domainIdentity) != 0 {
-			c.observeDomainForensic(s)
-		} else {
-			c.observeForensic(s)
-		}
-		u := c.ensureForensicUser(s.user)
-		if u != nil {
-			u.initial++
+		if s.forensicBudgeted && c.forensicEnabled {
+			if s.domainSession {
+				c.observeDomainForensic(s)
+			} else {
+				c.observeForensic(s)
+			}
+			u, counts := c.ensureForensicUser(s.user)
+			if u != nil {
+				u.initial++
+			} else if counts != nil {
+				counts.initial++
+			}
 		}
 		// A carried session contributes activity, but only its start
 		// contributes to observed_connections.
@@ -251,11 +301,10 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 		return nil
 	}
 	c.advance(now)
-	var domainIdentity []byte
+	var domainIdentity [8]byte
 	var domainFamily uint8
 	if domainSession {
-		domainIdentity = make([]byte, 8)
-		binary.LittleEndian.PutUint64(domainIdentity, c.DomainKey(fqdn))
+		binary.LittleEndian.PutUint64(domainIdentity[:], c.DomainKey(fqdn))
 		if target.IsValid() {
 			if target.Unmap().Is4() {
 				domainFamily = 4
@@ -265,9 +314,12 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 		}
 	}
 	s := &Session{collector: c, user: user, target: target, open: c.last, shape: shape{udp: udp},
-		domainIdentity: domainIdentity, domainFamily: domainFamily}
-	if len(domainIdentity) != 0 {
-		s.targetKey = binary.LittleEndian.Uint64(domainIdentity)
+		domainIdentity: domainIdentity, domainFamily: domainFamily, domainSession: domainSession}
+	if agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
+		s.forensicBudgeted = true
+	}
+	if domainSession {
+		s.targetKey = binary.LittleEndian.Uint64(domainIdentity[:])
 	}
 	if hasPort {
 		s.port = port
@@ -275,7 +327,7 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 	}
 	if target.IsValid() {
 		s.targetValid = true
-		if len(domainIdentity) == 0 {
+		if !domainSession {
 			s.targetKey = c.DestKey(target)
 		}
 	}
@@ -297,10 +349,14 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 	c.observed++
 	c.bucket(c.users[user]).Opened++
 	s.contribution.Connections++
-	if domainSession {
-		c.observeDomainForensic(s)
-	} else {
-		c.observeForensic(s)
+	if c.forensicEnabled && s.forensicBudgeted {
+		if domainSession {
+			c.observeDomainForensic(s)
+		} else {
+			c.observeForensic(s)
+		}
+	} else if c.forensicEnabled {
+		c.recordForensicOverflow(s.user)
 	}
 	return s
 }
@@ -365,10 +421,15 @@ func (s *Session) closeReason(now time.Time, reason CloseReason) {
 		s.target = netip.Addr{}
 		s.targetValid = false
 		s.targetKey = 0
-		s.domainIdentity = nil
+		s.domainIdentity = [8]byte{}
 		s.domainFamily = 0
+		s.domainSession = false
 		s.port = 0
 		s.portSeed = 0
+		if s.forensicBudgeted {
+			agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
+			s.forensicBudgeted = false
+		}
 	}()
 	if _, ok := c.active[s]; !ok {
 		return
@@ -392,15 +453,12 @@ func (s *Session) closeReason(now time.Time, reason CloseReason) {
 	}
 	bucket := c.bucket(u)
 	bucket.Closed++
-	fu := c.ensureForensicUser(s.user)
-	if fu != nil {
-		switch reason {
-		case ReasonDialFail:
-			fu.dialFail++
-		case ReasonPolicy:
-			fu.policyClose++
-		default:
-			fu.establishedClose++
+	if s.forensicBudgeted && c.forensicEnabled {
+		fu, counts := c.ensureForensicUser(s.user)
+		if fu != nil {
+			incrementTaxonomy(&fu.dialFail, &fu.policyClose, &fu.establishedClose, reason)
+		} else if counts != nil {
+			incrementTaxonomy(&counts.dialFail, &counts.policyClose, &counts.establishedClose, reason)
 		}
 	}
 	duration := c.last.Sub(s.open)
@@ -498,9 +556,22 @@ func (c *Collector) seal(until time.Time) {
 // sealForensic emits only users with activity in this window. Concentration
 // uses exact opened plus carried-session observations as the denominator.
 func (c *Collector) sealForensic() {
-	rows := make([]ForensicRow, 0, len(c.forensicUsers))
+	if !c.forensicEnabled || (len(c.forensicUsers) == 0 && len(c.forensicCounts) == 0) {
+		return
+	}
+	rowCount := len(c.forensicUsers) + len(c.forensicCounts)
+	bufferCharge := rowCount*(2*int(unsafe.Sizeof(ForensicRow{}))+64) + 512
+	if !agentForensicBudget.reserve(forensicBufferClass, bufferCharge) {
+		c.channel.dropForensic()
+		return
+	}
+	defer agentForensicBudget.release(forensicBufferClass, bufferCharge)
+	rows := make([]ForensicRow, 0, rowCount)
 	for id, u := range c.forensicUsers {
 		rows = append(rows, forensicRow(id, u))
+	}
+	for id, u := range c.forensicCounts {
+		rows = append(rows, forensicCountsRow(id, u))
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].UserID < rows[j].UserID })
 	for _, chunk := range shardForensicRows(rows) {

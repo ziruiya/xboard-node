@@ -101,7 +101,7 @@ func TestForensicTaxonomyAndSaltRotation(t *testing.T) {
 	if got := c.forensicSalt; got == firstSalt {
 		t.Fatal("window salt was not rotated")
 	}
-	fr, ok := ch.queue.popForensic()
+	fr, ok := ch.forensicQueue.popForensic()
 	if !ok {
 		t.Fatal("no forensic report")
 	}
@@ -183,11 +183,11 @@ func TestOpenDomainForensicIdentity(t *testing.T) {
 	}
 	session.CloseWithReason(ReasonPolicy)
 	if session.target.IsValid() || session.targetValid || session.targetKey != 0 ||
-		session.domainIdentity != nil || session.domainFamily != 0 || session.port != 0 || session.portSeed != 0 {
+		session.domainIdentity != [8]byte{} || session.domainFamily != 0 || session.port != 0 || session.portSeed != 0 {
 		t.Fatalf("sensitive session fields survived Close: %+v", session)
 	}
 	c.sealForensic()
-	fr, ok := ch.queue.popForensic()
+	fr, ok := ch.forensicQueue.popForensic()
 	if !ok || len(fr.Rows) != 1 {
 		t.Fatalf("domain forensic report missing or malformed: %+v", fr)
 	}
@@ -205,14 +205,17 @@ func TestOpenDomainForensicIdentity(t *testing.T) {
 }
 
 func TestForensicEvictionPriority(t *testing.T) {
-	ch := &Channel{queue: newReportQueue()}
+	ch := &Channel{queue: newReportQueue(), forensicQueue: newReportQueue()}
 	ch.queue.maxReports = 1
-	ch.enqueue(Report{NodeID: 1})
 	ch.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}})
-	if got := ch.drops.Load(); got != 1 {
-		t.Fatalf("drops=%d want=1", got)
+	ch.enqueue(Report{NodeID: 1})
+	if got := ch.forensicDrops.Load(); got != 1 {
+		t.Fatalf("forensic drops=%d want=1", got)
 	}
-	if _, ok := ch.queue.popForensic(); ok {
+	if got := ch.drops.Load(); got != 0 {
+		t.Fatalf("M1 drops=%d want=0", got)
+	}
+	if _, ok := ch.forensicQueue.popForensic(); ok {
 		t.Fatal("forensic report should be evicted first")
 	}
 	if _, ok := ch.queue.pop(); !ok {
@@ -276,7 +279,7 @@ func TestForensicClockSamplesAreWindowFresh(t *testing.T) {
 			}
 			c.ensureForensicUser(1001)
 			c.sealForensic()
-			fr, ok := ch.queue.popForensic()
+			fr, ok := ch.forensicQueue.popForensic()
 			if !ok {
 				t.Fatal("forensic report missing")
 			}
@@ -322,7 +325,7 @@ func TestSketchOverflowLimit(t *testing.T) {
 	overflow := uint64(0)
 	var overflowRow *ForensicRow
 	for {
-		fr, ok := ch.queue.popForensic()
+		fr, ok := ch.forensicQueue.popForensic()
 		if !ok {
 			break
 		}

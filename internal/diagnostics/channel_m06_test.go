@@ -16,23 +16,32 @@ import (
 // It records every accepted report by (node, window) so tests can
 // compare the landed set against the expected set exactly.
 type fakeIngest struct {
-	mu       sync.Mutex
-	landed   map[string]int
-	total    int
-	delay    time.Duration
-	fail503  bool
-	attempts int
+	mu               sync.Mutex
+	landed           map[string]int
+	total            int
+	m1Total          int
+	forensicTotal    int
+	delay            time.Duration
+	fail503          bool
+	failForensic     bool
+	attempts         int
+	forensicAttempts int
 }
 
 func (f *fakeIngest) handler(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Type   string    `json:"type"`
 		NodeID int       `json:"node_id"`
 		Start  time.Time `json:"window_start_utc"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
 	f.attempts++
+	if body.Type == "diag.forensic.v1" {
+		f.forensicAttempts++
+	}
 	delay, fail := f.delay, f.fail503
+	fail = fail || (body.Type == "diag.forensic.v1" && f.failForensic)
 	f.mu.Unlock()
 	if delay > 0 {
 		time.Sleep(delay)
@@ -47,6 +56,11 @@ func (f *fakeIngest) handler(w http.ResponseWriter, r *http.Request) {
 	}
 	f.landed[fmt.Sprintf("%d/%d", body.NodeID, body.Start.Unix())]++
 	f.total++
+	if body.Type == "diag.forensic.v1" {
+		f.forensicTotal++
+	} else {
+		f.m1Total++
+	}
 	f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
@@ -71,10 +85,34 @@ func (f *fakeIngest) landedTotal() int {
 	return f.total
 }
 
+func (f *fakeIngest) landedM1Total() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.m1Total
+}
+
+func (f *fakeIngest) landedForensicTotal() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forensicTotal
+}
+
+func (f *fakeIngest) forensicAttemptCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forensicAttempts
+}
+
 func (f *fakeIngest) setFail(v bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.fail503 = v
+}
+
+func (f *fakeIngest) setForensicFail(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failForensic = v
 }
 
 // newTestChannel builds a Channel wired to the fake ingest server,
@@ -84,12 +122,13 @@ func newTestChannel(t *testing.T, srv *httptest.Server) *Channel {
 	client := srv.Client()
 	client.Timeout = 5 * time.Second
 	return &Channel{
-		endpoint: srv.URL + ingestPath,
-		token:    "token",
-		machine:  9,
-		state:    filepath.Join(t.TempDir(), "diag-m1-dropped-9"),
-		queue:    newReportQueue(),
-		client:   client,
+		endpoint:      srv.URL + ingestPath,
+		token:         "token",
+		machine:       9,
+		state:         filepath.Join(t.TempDir(), "diag-m1-dropped-9"),
+		forensicState: filepath.Join(t.TempDir(), "diag-forensic-dropped-9"),
+		queue:         newReportQueue(), forensicQueue: newReportQueue(),
+		client: client,
 	}
 }
 
@@ -292,7 +331,7 @@ func TestM06SustainedOverloadNoStarvation(t *testing.T) {
 	}
 	ingest.setFail(false)
 	waitFor(t, "overload backlog drain", 180*time.Second, func() bool {
-		return ch.queue.len() == 0 && ingest.landedTotal() > 0
+		return ch.queue.len() == 0 && ingest.landedTotal()+int(ch.drops.Load()) == produced
 	})
 	landed := ingest.landedTotal()
 	dropped := int(ch.drops.Load())
