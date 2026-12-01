@@ -131,11 +131,35 @@ func netipAddr(value string) netip.Addr {
 }
 
 func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
+	totalCaps := 0
+	for _, cap := range forensicBudgetCaps {
+		totalCaps += cap
+	}
+	if totalCaps > ForensicMemoryBudget {
+		t.Fatalf("forensic budget class caps=%d exceed global cap=%d", totalCaps, ForensicMemoryBudget)
+	}
 	if int(unsafe.Sizeof(HyperLogLog{})) != HLLRegisters {
 		t.Fatalf("HLL register size=%d, want %d", unsafe.Sizeof(HyperLogLog{}), HLLRegisters)
 	}
-	if int(unsafe.Sizeof(forensicUserWindow{})) < 5*HLLRegisters {
+	const embeddedRegisters = 5 * HLLRegisters
+	if int(unsafe.Sizeof(forensicUserWindow{})) < embeddedRegisters {
 		t.Fatalf("sketch user size=%d omits embedded HLL registers", unsafe.Sizeof(forensicUserWindow{}))
+	}
+	actualSketchCharge := int(unsafe.Sizeof(forensicUserWindow{})) +
+		int(unsafe.Sizeof(SpaceSaving{})) +
+		SpaceSavingCapacity*int(unsafe.Sizeof(ssCounter{})) +
+		forensicMapEntryCharge
+	if got := forensicSketchCharge(); got != actualSketchCharge {
+		t.Fatalf("full-user charge=%d, want p=10 structure/backing allocations %d (including %d register bytes)",
+			got, actualSketchCharge, embeddedRegisters)
+	}
+	if got, want := forensicCountsCharge(),
+		int(unsafe.Sizeof(forensicCountsOnlyUser{}))+forensicMapEntryCharge; got != want {
+		t.Fatalf("counts-only charge=%d, want lightweight structure/map charge %d", got, want)
+	}
+	if got, want := forensicSessionCharge(),
+		int(unsafe.Sizeof(forensicSessionState{}))+forensicMapEntryCharge; got != want {
+		t.Fatalf("session metadata charge=%d, want sidecar and map-entry allocation size %d", got, want)
 	}
 	if unsafe.Sizeof(forensicCountsOnlyUser{})*4 >= unsafe.Sizeof(forensicUserWindow{}) {
 		t.Fatalf("counts-only size=%d is not lightweight compared with sketch user size=%d",
@@ -175,6 +199,15 @@ func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
 			if classes[forensicSketchClass] == 0 || classes[forensicCountsClass] == 0 {
 				t.Fatalf("load did not exercise both sketch and counts-only states: %v", classes)
 			}
+			fullUsers, countsUsers := 0, 0
+			for _, c := range collectors {
+				fullUsers += len(c.forensicUsers)
+				countsUsers += len(c.forensicCounts)
+			}
+			if fullUsers+countsUsers != collectorsCount*1024 {
+				t.Fatalf("represented users=%d (full=%d counts-only=%d), want all %d users accounted",
+					fullUsers+countsUsers, fullUsers, countsUsers, collectorsCount*1024)
+			}
 			if heapDelta := after.HeapAlloc - before.HeapAlloc; heapDelta > ForensicMemoryBudget {
 				t.Fatalf("heap increase=%d exceeds %d-byte forensic budget", heapDelta, ForensicMemoryBudget)
 			}
@@ -195,6 +228,30 @@ func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
 				t.Fatalf("budget not fully released after collectors: %d bytes", total)
 			}
 		})
+	}
+}
+
+func TestForensicQueueBudgetTracksReportAndBackingArray(t *testing.T) {
+	if total, _ := agentForensicBudget.snapshot(); total != 0 {
+		t.Fatalf("budget not clean before queue test: %d bytes", total)
+	}
+	q := newReportQueue()
+	q.enqueueForensic(ForensicReport{Type: "diag.forensic.v1", Rows: []ForensicRow{{UserID: 1}}}, time.Now(), func() {
+		t.Fatal("queue unexpectedly dropped the report")
+	})
+	total, classes := agentForensicBudget.snapshot()
+	want := cap(q.items)*int(unsafe.Sizeof(queuedReport{})) +
+		int(unsafe.Sizeof(ForensicReport{})) + int(unsafe.Sizeof(ForensicRow{}))
+	if classes[forensicQueueClass] != want || total != want {
+		t.Fatalf("queue charge=%d total=%d, want report+row+backing allocation %d",
+			classes[forensicQueueClass], total, want)
+	}
+	if _, ok := q.popForensic(); !ok {
+		t.Fatal("queued report missing")
+	}
+	q.drain()
+	if total, _ := agentForensicBudget.snapshot(); total != 0 {
+		t.Fatalf("queue allocations remained charged after drain: %d", total)
 	}
 }
 

@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	HLLPrecision               = 9
+	HLLPrecision               = 10
 	HLLRegisters               = 1 << HLLPrecision
 	SpaceSavingCapacity        = 64
 	MaxForensicUsers           = 1024
@@ -23,7 +23,9 @@ const (
 	// ForensicShardMaxBytes is a fixed in-process shard ceiling (roughly
 	// 256 KiB). It is the queue's and shard's single forensic row budget.
 	ForensicShardMaxBytes = 256 << 10
-	forensicMapBaseCharge = 256
+	// Charge a map's header plus initial bucket when that specific map is made.
+	forensicMapBaseCharge        = 128
+	forensicSessionMapBaseCharge = 128
 )
 
 type HyperLogLog struct {
@@ -56,8 +58,8 @@ func bitsLeadingZero64(v uint64) int {
 	return n
 }
 
-// Estimate applies sparse Linear Counting below a 20% register
-// occupancy threshold, and the standard HLL correction above it.
+// Estimate uses the classic small-range correction when its estimate is at
+// most 2.5 times the register count, and the standard HLL estimate otherwise.
 func (h *HyperLogLog) Estimate() uint64 {
 	zero := 0
 	sum := 0.0
@@ -68,11 +70,12 @@ func (h *HyperLogLog) Estimate() uint64 {
 		sum += math.Pow(2, -float64(r))
 	}
 	alpha := 0.7213 / (1 + 1.079/float64(HLLRegisters))
-	var estimate float64
-	if float64(zero)/float64(HLLRegisters) >= 0.20 {
-		estimate = float64(HLLRegisters) * math.Log(float64(HLLRegisters)/float64(zero))
-	} else {
-		estimate = alpha * float64(HLLRegisters) * float64(HLLRegisters) / sum
+	estimate := alpha * float64(HLLRegisters) * float64(HLLRegisters) / sum
+	if zero > 0 {
+		linearCounting := float64(HLLRegisters) * math.Log(float64(HLLRegisters)/float64(zero))
+		if linearCounting <= 2.5*float64(HLLRegisters) {
+			estimate = linearCounting
+		}
 	}
 	if estimate < 0 {
 		estimate = 0
@@ -136,6 +139,8 @@ type forensicUserWindow struct {
 	histogram                               PortCategoryCounts
 	dialFail, policyClose, establishedClose uint64
 	observed, initial                       uint64
+	ip4Observed, ip6Observed                bool
+	portObserved                            bool
 }
 
 func newForensicUserWindow() *forensicUserWindow {
@@ -146,6 +151,16 @@ type forensicCountsOnlyUser struct {
 	histogram                               PortCategoryCounts
 	dialFail, policyClose, establishedClose uint64
 	observed, initial                       uint64
+}
+
+type forensicSessionState struct {
+	targetKey      uint64
+	domainIdentity [8]byte
+	domainSession  bool
+	targetKeyValid bool
+	hasPort        bool
+	port           uint16
+	portSeed       uint64
 }
 
 func forensicSketchCharge() int {
@@ -160,7 +175,50 @@ func forensicCountsCharge() int {
 }
 
 func forensicSessionCharge() int {
-	return 128
+	return int(unsafe.Sizeof(forensicSessionState{})) + forensicMapEntryCharge
+}
+
+func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
+	if c.forensicSessions == nil {
+		if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionMapBaseCharge) {
+			return nil
+		}
+		c.forensicSessionMapCharge = forensicSessionMapBaseCharge
+		c.forensicSessions = make(map[*Session]*forensicSessionState)
+	}
+	if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
+		if len(c.forensicSessions) == 0 {
+			agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
+			c.forensicSessionMapCharge = 0
+			c.forensicSessions = nil
+		}
+		return nil
+	}
+	state := new(forensicSessionState)
+	c.forensicSessions[s] = state
+	return state
+}
+
+func (c *Collector) releaseForensicSession(s *Session) {
+	if _, ok := c.forensicSessions[s]; !ok {
+		return
+	}
+	delete(c.forensicSessions, s)
+	agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
+	if len(c.forensicSessions) == 0 {
+		agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
+		c.forensicSessionMapCharge = 0
+		c.forensicSessions = nil
+	}
+}
+
+func (c *Collector) releaseForensicSessions() {
+	for range c.forensicSessions {
+		agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
+	}
+	agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
+	c.forensicSessionMapCharge = 0
+	c.forensicSessions = nil
 }
 
 func incrementTaxonomy(dialFail, policyClose, establishedClose *uint64, reason CloseReason) {
@@ -193,9 +251,16 @@ type clockSample struct {
 	at     time.Time
 }
 
-// sampleClock is called by Channel after each successful HTTP response.
-// offset = Date + RTT/2 - local receive time.
+const maxClockSampleRTT = 2 * time.Second
+
+// sampleClock is called only after an accepted HTTP status and verified ACK.
+// HTTP Date has one-second granularity, so even a zero-RTT sample has roughly
+// +/-500ms of timestamp quantization error; RTT is capped at two seconds.
 func (c *Channel) sampleClock(date time.Time, rtt time.Duration, received time.Time) {
+	if rtt < 0 || rtt > maxClockSampleRTT {
+		return
+	}
+	// offset = Date + RTT/2 - local receive time.
 	offset := date.Add(rtt / 2).Sub(received).Milliseconds()
 	c.clockMu.Lock()
 	defer c.clockMu.Unlock()
@@ -206,12 +271,12 @@ func (c *Channel) sampleClock(date time.Time, rtt time.Duration, received time.T
 	}
 }
 
-func (c *Channel) clockState(windowStart time.Time) (int64, string, bool) {
+func (c *Channel) clockState(windowStart, windowEnd time.Time) (int64, string, bool) {
 	c.clockMu.Lock()
 	defer c.clockMu.Unlock()
 	values := make([]int64, 0, len(c.clockSamples))
 	for _, sample := range c.clockSamples {
-		if !sample.at.Before(windowStart) {
+		if !sample.at.Before(windowStart) && sample.at.Before(windowEnd) {
 			values = append(values, sample.offset)
 		}
 	}
@@ -299,12 +364,6 @@ func (h *PortCategoryCounts) Add(port uint16, udp bool) {
 }
 
 func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCountsOnlyUser) {
-	if !c.ensureForensicMapBase() {
-		return nil, nil
-	}
-	if c.forensicUsers == nil {
-		c.forensicUsers = make(map[int]*forensicUserWindow)
-	}
 	u := c.forensicUsers[id]
 	if u != nil {
 		return u, nil
@@ -316,23 +375,27 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 	}
 	if len(c.forensicUsers) < MaxForensicUsers &&
 		agentForensicBudget.reserve(forensicSketchClass, forensicSketchCharge()) {
+		if c.forensicUsers == nil && !c.reserveForensicMapBase() {
+			agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
+			return nil, c.ensureCountsOnlyUser(id)
+		}
+		if c.forensicUsers == nil {
+			c.forensicUsers = make(map[int]*forensicUserWindow)
+		}
 		u = newForensicUserWindow()
 		c.forensicUsers[id] = u
 		return u, nil
 	}
-	if len(c.forensicCounts) < MaxForensicCountsOnlyUsers &&
-		agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
-		if c.forensicCounts == nil {
-			c.forensicCounts = make(map[int]*forensicCountsOnlyUser)
-		}
-		counts := &forensicCountsOnlyUser{}
-		c.forensicCounts[id] = counts
-		c.sketchOverflowUsers++
+	if counts := c.ensureCountsOnlyUser(id); counts != nil {
 		return nil, counts
 	}
 	_, exists := c.forensicOverflowUsers[id]
 	if !exists && len(c.forensicOverflowUsers) < MaxForensicOverflowUsers &&
 		agentForensicBudget.reserve(forensicCountsClass, forensicMapEntryCharge) {
+		if c.forensicOverflowUsers == nil && !c.reserveForensicMapBase() {
+			agentForensicBudget.release(forensicCountsClass, forensicMapEntryCharge)
+			return nil, nil
+		}
 		if c.forensicOverflowUsers == nil {
 			c.forensicOverflowUsers = make(map[int]struct{})
 		}
@@ -342,13 +405,35 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 	return nil, nil
 }
 
-func (c *Collector) recordForensicOverflow(id int) {
-	if !c.ensureForensicMapBase() {
-		return
+func (c *Collector) ensureCountsOnlyUser(id int) *forensicCountsOnlyUser {
+	if counts := c.forensicCounts[id]; counts != nil {
+		return counts
 	}
+	if len(c.forensicCounts) >= MaxForensicCountsOnlyUsers ||
+		!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
+		return nil
+	}
+	if c.forensicCounts == nil && !c.reserveForensicMapBase() {
+		agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
+		return nil
+	}
+	if c.forensicCounts == nil {
+		c.forensicCounts = make(map[int]*forensicCountsOnlyUser)
+	}
+	counts := &forensicCountsOnlyUser{}
+	c.forensicCounts[id] = counts
+	c.sketchOverflowUsers++
+	return counts
+}
+
+func (c *Collector) recordForensicOverflow(id int) {
 	if _, exists := c.forensicOverflowUsers[id]; exists ||
 		len(c.forensicOverflowUsers) >= MaxForensicOverflowUsers ||
 		!agentForensicBudget.reserve(forensicCountsClass, forensicMapEntryCharge) {
+		return
+	}
+	if c.forensicOverflowUsers == nil && !c.reserveForensicMapBase() {
+		agentForensicBudget.release(forensicCountsClass, forensicMapEntryCharge)
 		return
 	}
 	if c.forensicOverflowUsers == nil {
@@ -358,14 +443,11 @@ func (c *Collector) recordForensicOverflow(id int) {
 	c.sketchOverflowUsers++
 }
 
-func (c *Collector) ensureForensicMapBase() bool {
-	if c.forensicMapBaseCharge != 0 {
-		return true
-	}
+func (c *Collector) reserveForensicMapBase() bool {
 	if !agentForensicBudget.reserve(forensicCountsClass, forensicMapBaseCharge) {
 		return false
 	}
-	c.forensicMapBaseCharge = forensicMapBaseCharge
+	c.forensicMapBaseCharge += forensicMapBaseCharge
 	return true
 }
 
@@ -394,16 +476,20 @@ func (c *Collector) addSaltedSketchKey(h *HyperLogLog, raw []byte) {
 }
 
 func (c *Collector) observeForensic(s *Session) {
+	forensic := c.forensicSessions[s]
+	if forensic == nil {
+		return
+	}
 	u, counts := c.ensureForensicUser(s.user)
 	if u == nil && counts == nil {
 		return
 	}
 	if u != nil {
 		u.observed++
-		u.histogram.Add(s.port, s.shape.udp)
+		u.histogram.Add(forensic.port, s.shape.udp)
 	} else {
 		counts.observed++
-		counts.histogram.Add(s.port, s.shape.udp)
+		counts.histogram.Add(forensic.port, s.shape.udp)
 	}
 	if u == nil {
 		return
@@ -413,51 +499,78 @@ func (c *Collector) observeForensic(s *Session) {
 		if addr.Is4() {
 			a := addr.As4()
 			c.addSaltedSketchKey(&u.ip4, a[:])
+			u.ip4Observed = true
 			// /24 prefix
 			a24 := netip.PrefixFrom(addr, 24).Masked().Addr().As4()
 			c.addSaltedSketchKey(&u.prefix4, a24[:])
 		} else if addr.Is6() {
 			a := addr.As16()
 			c.addSaltedSketchKey(&u.ip6, a[:])
+			u.ip6Observed = true
 			a64 := netip.PrefixFrom(addr, 64).Masked().Addr().As16()
 			c.addSaltedSketchKey(&u.prefix6, a64[:])
 		}
-		u.top.Add(s.targetKey)
+		if forensic.targetKeyValid {
+			u.top.Add(forensic.targetKey)
+		}
 	}
-	var portKey [8]byte
-	binary.LittleEndian.PutUint64(portKey[:], s.portSeed)
-	u.ports.Add(portKey[:])
+	if forensic.hasPort {
+		var portKey [8]byte
+		binary.LittleEndian.PutUint64(portKey[:], forensic.portSeed)
+		u.ports.Add(portKey[:])
+		u.portObserved = true
+	}
 }
 
 func (c *Collector) observeDomainForensic(s *Session) {
+	forensic := c.forensicSessions[s]
+	if forensic == nil {
+		return
+	}
 	u, counts := c.ensureForensicUser(s.user)
 	if u == nil && counts == nil {
 		return
 	}
 	if u != nil {
 		u.observed++
-		u.histogram.Add(s.port, s.shape.udp)
+		u.histogram.Add(forensic.port, s.shape.udp)
 	} else {
 		counts.observed++
-		counts.histogram.Add(s.port, s.shape.udp)
+		counts.histogram.Add(forensic.port, s.shape.udp)
 	}
 	if u == nil {
 		return
 	}
-	var portKey [8]byte
-	binary.LittleEndian.PutUint64(portKey[:], s.portSeed)
-	u.ports.Add(portKey[:])
-	if s.domainFamily == 4 {
-		u.ip4.Add(s.domainIdentity[:])
-	} else if s.domainFamily == 6 {
-		u.ip6.Add(s.domainIdentity[:])
+	if forensic.hasPort {
+		var portKey [8]byte
+		binary.LittleEndian.PutUint64(portKey[:], forensic.portSeed)
+		u.ports.Add(portKey[:])
+		u.portObserved = true
 	}
-	u.top.Add(s.targetKey)
+	if s.targetValid {
+		addr := s.target.Unmap()
+		if addr.Is4() {
+			a := addr.As4()
+			c.addSaltedSketchKey(&u.ip4, a[:])
+			u.ip4Observed = true
+			a24 := netip.PrefixFrom(addr, 24).Masked().Addr().As4()
+			c.addSaltedSketchKey(&u.prefix4, a24[:])
+		} else if addr.Is6() {
+			a := addr.As16()
+			c.addSaltedSketchKey(&u.ip6, a[:])
+			u.ip6Observed = true
+			a64 := netip.PrefixFrom(addr, 64).Masked().Addr().As16()
+			c.addSaltedSketchKey(&u.prefix6, a64[:])
+		}
+	}
+	if forensic.targetKeyValid {
+		u.top.Add(forensic.targetKey)
+	}
 }
 
-func estimatedShares(u *forensicUserWindow) (float64, float64) {
-	if u.observed == 0 {
-		return 0, 0
+func estimatedShares(u *forensicUserWindow) (float64, float64, bool) {
+	if u.observed == 0 || len(u.top.counters) == 0 {
+		return 0, 0, false
 	}
 	top := u.top.Top(5)
 	var top1, top5 uint64
@@ -474,7 +587,7 @@ func estimatedShares(u *forensicUserWindow) (float64, float64) {
 	if top5 > u.observed {
 		top5 = u.observed
 	}
-	return float64(top1) / float64(u.observed), float64(top5) / float64(u.observed)
+	return float64(top1) / float64(u.observed), float64(top5) / float64(u.observed), true
 }
 
 func forensicRow(user int, u *forensicUserWindow) ForensicRow {
@@ -482,11 +595,21 @@ func forensicRow(user int, u *forensicUserWindow) ForensicRow {
 		PortCategoryHistogram: u.histogram,
 		TaxonomyDialFail:      u.dialFail, TaxonomyPolicyClose: u.policyClose,
 		TaxonomyEstablishedClose: u.establishedClose}
-	top1, top5 := estimatedShares(u)
-	ip4, ip6, p4, p6, ports := u.ip4.Estimate(), u.ip6.Estimate(), u.prefix4.Estimate(), u.prefix6.Estimate(), u.ports.Estimate()
-	row.DestTop1Share, row.DestTop5Share = &top1, &top5
-	row.DestIPEstV4, row.DestIPEstV6, row.DestPrefixEstV4, row.DestPrefixEstV6, row.DestPortEst =
-		&ip4, &ip6, &p4, &p6, &ports
+	if top1, top5, ok := estimatedShares(u); ok {
+		row.DestTop1Share, row.DestTop5Share = &top1, &top5
+	}
+	if u.ip4Observed {
+		ip4, p4 := u.ip4.Estimate(), u.prefix4.Estimate()
+		row.DestIPEstV4, row.DestPrefixEstV4 = &ip4, &p4
+	}
+	if u.ip6Observed {
+		ip6, p6 := u.ip6.Estimate(), u.prefix6.Estimate()
+		row.DestIPEstV6, row.DestPrefixEstV6 = &ip6, &p6
+	}
+	if u.portObserved {
+		ports := u.ports.Estimate()
+		row.DestPortEst = &ports
+	}
 	return row
 }
 

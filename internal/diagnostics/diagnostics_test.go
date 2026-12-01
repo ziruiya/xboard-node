@@ -47,12 +47,7 @@ func testCollector(t *testing.T) (*Collector, *Channel) {
 	t.Cleanup(func() {
 		c.mu.Lock()
 		c.releaseForensicUsers()
-		for session := range c.active {
-			if session.forensicBudgeted {
-				agentForensicBudget.release(forensicSessionClass, forensicSessionCharge())
-				session.forensicBudgeted = false
-			}
-		}
+		c.releaseForensicSessions()
 		clear(c.active)
 		c.mu.Unlock()
 		channel.queue.drain()

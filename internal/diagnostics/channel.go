@@ -70,12 +70,13 @@ func (c *Channel) dropForensic() {
 // instead of starving a fixed tail of nodes on every window
 // (LOG1-M-06 fairness requirement).
 type reportQueue struct {
-	mu         sync.Mutex
-	items      []queuedReport
-	bytes      int
-	nodes      map[int]time.Time
-	maxReports int
-	maxBytes   int
+	mu                  sync.Mutex
+	items               []queuedReport
+	forensicItemsCharge int
+	bytes               int
+	nodes               map[int]time.Time
+	maxReports          int
+	maxBytes            int
 	// Fairness state for the singleton fallback in evictionIndex:
 	// order holds node IDs in first-appearance order (pos indexes
 	// it), and rot is the retention-priority rotation, advanced by
@@ -131,8 +132,6 @@ func (c *Channel) persistForensic() error {
 
 func newReportQueue() *reportQueue {
 	return &reportQueue{
-		nodes:      make(map[int]time.Time),
-		pos:        make(map[int]int),
 		maxReports: maxQueueReports,
 		maxBytes:   maxQueueBytes,
 	}
@@ -174,6 +173,10 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	size := estimateReportSize(r)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.nodes == nil {
+		q.nodes = make(map[int]time.Time)
+		q.pos = make(map[int]int)
+	}
 	if q.hasStart && r.Start.After(q.lastStart) {
 		// Fixed step 1 (LOG1-M-06-R2-R1-R1): the rotation must not
 		// depend on any capacity figure — when the byte cap binds
@@ -314,12 +317,12 @@ func (q *reportQueue) pop() (Report, bool) {
 // enqueueForensic admits to the independent forensic queue and accounts
 // rejected or evicted shards only on the forensic loss counter.
 func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop func()) {
-	if !agentForensicBudget.reserve(forensicBufferClass, ForensicShardMaxBytes) {
+	if !agentForensicBudget.reserve(forensicBufferClass, forensicMarshalBufferCharge) {
 		onDrop()
 		return
 	}
+	defer agentForensicBudget.release(forensicBufferClass, forensicMarshalBufferCharge)
 	body, err := json.Marshal(r)
-	agentForensicBudget.release(forensicBufferClass, ForensicShardMaxBytes)
 	if err != nil {
 		onDrop()
 		return
@@ -329,14 +332,56 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		onDrop()
 		return
 	}
-	budgetBytes := len(body) + len(r.Rows)*int(unsafe.Sizeof(ForensicRow{})) +
-		int(unsafe.Sizeof(ForensicReport{})) + 128
+	budgetBytes := int(unsafe.Sizeof(ForensicReport{})) +
+		len(r.Rows)*int(unsafe.Sizeof(ForensicRow{}))
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == cap(q.items) && cap(q.items) >= q.maxReports {
+		idx := -1
+		for i := range q.items {
+			if q.items[i].forensic != nil {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			onDrop()
+			return
+		}
+		q.bytes -= q.items[idx].size
+		agentForensicBudget.release(forensicQueueClass, q.items[idx].budgetBytes)
+		q.removeAt(idx)
+		onDrop()
+	}
+	requiredItemsCharge := cap(q.items) * int(unsafe.Sizeof(queuedReport{}))
+	if len(q.items) == cap(q.items) {
+		nextCap := cap(q.items) * 2
+		if nextCap == 0 {
+			nextCap = 8
+		}
+		if nextCap > q.maxReports {
+			nextCap = q.maxReports
+		}
+		requiredItemsCharge = nextCap * int(unsafe.Sizeof(queuedReport{}))
+	}
+	additionalItemsCharge := requiredItemsCharge - q.forensicItemsCharge
+	if additionalItemsCharge > 0 {
+		if !agentForensicBudget.reserve(forensicQueueClass, additionalItemsCharge) {
+			onDrop()
+			return
+		}
+		q.forensicItemsCharge = requiredItemsCharge
+		if len(q.items) == cap(q.items) {
+			nextCap := requiredItemsCharge / int(unsafe.Sizeof(queuedReport{}))
+			items := make([]queuedReport, len(q.items), nextCap)
+			copy(items, q.items)
+			q.items = items
+		}
+	}
 	if !agentForensicBudget.reserve(forensicQueueClass, budgetBytes) {
 		onDrop()
 		return
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes})
 	q.bytes += size
 	limit := q.softLimit()
@@ -414,6 +459,8 @@ func (q *reportQueue) drain() int {
 	}
 	q.items = nil
 	q.bytes = 0
+	agentForensicBudget.release(forensicQueueClass, q.forensicItemsCharge)
+	q.forensicItemsCharge = 0
 	return n
 }
 
@@ -663,7 +710,6 @@ func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
 		return true, false
 	}
 	defer resp.Body.Close()
-	c.sampleResponse(resp, time.Since(start), time.Now())
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return true, false
 	}
@@ -674,8 +720,12 @@ func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
 	if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ack) != nil {
 		return false, false
 	}
-	return false, ack.Ack && ((resp.StatusCode == http.StatusAccepted && ack.Code == "QUEUED") ||
+	accepted = ack.Ack && ((resp.StatusCode == http.StatusAccepted && ack.Code == "QUEUED") ||
 		(resp.StatusCode == http.StatusOK && ack.Code == "ALREADY_RECEIVED"))
+	if accepted {
+		c.sampleResponse(resp, time.Since(start), time.Now())
+	}
+	return false, accepted
 }
 
 func (c *Channel) sampleResponse(resp *http.Response, rtt time.Duration, received time.Time) {
@@ -691,10 +741,10 @@ func (c *Channel) sampleResponse(resp *http.Response, rtt time.Duration, receive
 }
 
 func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, accepted bool) {
-	if !agentForensicBudget.reserve(forensicBufferClass, ForensicShardMaxBytes) {
+	if !agentForensicBudget.reserve(forensicBufferClass, forensicMarshalBufferCharge) {
 		return false, false
 	}
-	defer agentForensicBudget.release(forensicBufferClass, ForensicShardMaxBytes)
+	defer agentForensicBudget.release(forensicBufferClass, forensicMarshalBufferCharge)
 	r.MachineID, r.Token, r.Dropped = c.machine, c.token, c.forensicPersisted
 	body, err := json.Marshal(r)
 	if err != nil || len(body) > maxBody {
@@ -711,7 +761,6 @@ func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, ac
 		return true, false
 	}
 	defer resp.Body.Close()
-	c.sampleResponse(resp, time.Since(start), time.Now())
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return true, false
 	}
@@ -722,9 +771,12 @@ func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, ac
 	if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ack) != nil {
 		return false, false
 	}
-	_ = start
-	return false, ack.Ack && ((resp.StatusCode == http.StatusAccepted && ack.Code == "QUEUED") ||
+	accepted = ack.Ack && ((resp.StatusCode == http.StatusAccepted && ack.Code == "QUEUED") ||
 		(resp.StatusCode == http.StatusOK && ack.Code == "ALREADY_RECEIVED"))
+	if accepted {
+		c.sampleResponse(resp, time.Since(start), time.Now())
+	}
+	return false, accepted
 }
 
 func (c *Channel) persist() error {

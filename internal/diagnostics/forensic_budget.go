@@ -7,11 +7,14 @@ import (
 const (
 	ForensicMemoryBudget = 16 << 20
 
-	forensicSketchBudget   = 9 << 20
-	forensicCountsBudget   = 3 << 20
-	forensicSessionBudget  = 1 << 20
-	forensicQueueBudget    = 2 << 20
-	forensicBufferBudget   = 1 << 20
+	forensicSketchBudget        = 8 << 20
+	forensicCountsBudget        = 3 << 20
+	forensicSessionBudget       = 1 << 20
+	forensicQueueBudget         = 2 << 20
+	forensicBufferBudget        = 2 << 20
+	forensicMarshalBufferCharge = 2 * ForensicShardMaxBytes
+	// Each map entry charge covers its key/value slot plus amortized bucket
+	// storage. Full object and backing-array sizes are charged separately.
 	forensicMapEntryCharge = 64
 )
 

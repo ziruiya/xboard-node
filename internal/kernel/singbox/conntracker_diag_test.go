@@ -2,17 +2,150 @@ package singbox
 
 import (
 	"context"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/diagnostics"
 	"github.com/sagernet/sing/common/bufio"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"golang.org/x/time/rate"
 )
+
+func TestTrackedCloseKeepsM1SetupFailureAndForensicReasonIndependent(t *testing.T) {
+	tests := []struct {
+		name        string
+		setupFailed bool
+		policyClose bool
+		wantErrors  uint64
+		wantPolicy  uint64
+		wantDial    uint64
+	}{
+		{name: "setup failure with policy close", setupFailed: true, policyClose: true, wantErrors: 1, wantPolicy: 1},
+		{name: "policy close without setup failure", policyClose: true, wantPolicy: 1},
+		{name: "setup failure without policy close", setupFailed: true, wantErrors: 1, wantDial: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reports := make(chan json.RawMessage, 2)
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read report: %v", err)
+				} else {
+					reports <- append(json.RawMessage(nil), body...)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"ack":true,"code":"QUEUED"}`))
+			}))
+			defer server.Close()
+
+			caPath := filepath.Join(t.TempDir(), "test-ca.pem")
+			certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+			if err := os.WriteFile(caPath, certPEM, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("SSL_CERT_FILE", caPath)
+			channel, err := diagnostics.NewChannel(server.URL, "token", t.TempDir(), 99)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tablePath := filepath.Join(t.TempDir(), "asn.json")
+			if err := os.WriteFile(tablePath, []byte(`{"version":1,"groups":{},"ranges":{}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			table, err := diagnostics.LoadASNTable(tablePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collector := diagnostics.NewCollector(channel, table, 42)
+			generation := uint64(1)
+			collector.SetGeneration(&generation)
+			session := collector.Open(7, netip.MustParseAddr("192.0.2.1"),
+				netip.MustParseAddr("198.51.100.9"), false, 443)
+			if session == nil {
+				t.Fatal("collector did not create diagnostic session")
+			}
+			tracked := &trackedConn{diagnostic: session, Conn: &testConn{}, tracker: NewConnTracker(0)}
+			if tt.policyClose {
+				tracked.policyClose.Store(true)
+			}
+			if tt.setupFailed {
+				if err := tracked.HandshakeFailure(errors.New("simulated setup failure")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tracked.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			generation++
+			collector.SetGeneration(&generation)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() {
+				channel.Run(ctx)
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			seenM1, seenForensic := false, false
+			deadline := time.After(5 * time.Second)
+			for !seenM1 || !seenForensic {
+				select {
+				case raw := <-reports:
+					var envelope struct {
+						Type string `json:"type"`
+					}
+					if err := json.Unmarshal(raw, &envelope); err != nil {
+						t.Fatal(err)
+					}
+					switch envelope.Type {
+					case "diag.m1.v1":
+						var report diagnostics.Report
+						if err := json.Unmarshal(raw, &report); err != nil {
+							t.Fatal(err)
+						}
+						if len(report.Users) != 1 || report.Users[0].Errors != tt.wantErrors {
+							t.Errorf("M1 errors=%v, want %d", report.Users, tt.wantErrors)
+						}
+						seenM1 = true
+					case "diag.forensic.v1":
+						var report diagnostics.ForensicReport
+						if err := json.Unmarshal(raw, &report); err != nil {
+							t.Fatal(err)
+						}
+						if len(report.Rows) != 1 ||
+							report.Rows[0].TaxonomyPolicyClose != tt.wantPolicy ||
+							report.Rows[0].TaxonomyDialFail != tt.wantDial {
+							t.Errorf("forensic taxonomy=%+v, want policy=%d dial_fail=%d",
+								report.Rows, tt.wantPolicy, tt.wantDial)
+						}
+						seenForensic = true
+					}
+				case <-deadline:
+					t.Fatal(fmt.Sprintf("timed out waiting for final reports (M1=%v forensic=%v)", seenM1, seenForensic))
+				}
+			}
+		})
+	}
+}
 
 func TestDeviceGateRejectionUsesPolicyCloseFlagPath(t *testing.T) {
 	tracker := NewConnTracker(0)

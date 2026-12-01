@@ -869,11 +869,13 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 func (c *trackedConn) Close() error {
 	c.closeOnce.Do(func() {
 		if c.diagnostic != nil {
+			reason := diagnostics.ReasonEstablished
 			if c.policyClose.Load() {
-				c.diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
-			} else {
-				c.diagnostic.Close(c.setupFailed.Load())
+				reason = diagnostics.ReasonPolicy
+			} else if c.setupFailed.Load() {
+				reason = diagnostics.ReasonDialFail
 			}
+			c.diagnostic.CloseWithReasonAndSetupFailed(c.setupFailed.Load(), reason)
 		}
 		c.closeErr = c.Conn.Close()
 		if c.us != nil {
@@ -1022,11 +1024,13 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 func (c *trackedPacketConn) Close() error {
 	c.closeOnce.Do(func() {
 		if c.diagnostic != nil {
+			reason := diagnostics.ReasonEstablished
 			if c.policyClose.Load() {
-				c.diagnostic.CloseWithReason(diagnostics.ReasonPolicy)
-			} else {
-				c.diagnostic.Close(c.setupFailed.Load())
+				reason = diagnostics.ReasonPolicy
+			} else if c.setupFailed.Load() {
+				reason = diagnostics.ReasonDialFail
 			}
+			c.diagnostic.CloseWithReasonAndSetupFailed(c.setupFailed.Load(), reason)
 		}
 		c.closeErr = c.PacketConn.Close()
 		if c.us != nil {
