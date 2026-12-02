@@ -614,9 +614,3 @@ func CanonicalHash(rows []Row) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
-
-func ParseDestination(meta interface{}) (domain, ip string, port int) {
-	v := fmt.Sprintf("%v", meta)
-	_ = v
-	return "", "", 0
-}

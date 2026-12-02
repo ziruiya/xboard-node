@@ -14,8 +14,10 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing/common/buf"
+	singBufio "github.com/sagernet/sing/common/bufio"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/diagnostics"
@@ -447,6 +449,8 @@ func (t *ConnTracker) RoutedPacketConnection(
 	uid := t.uuidMap[uuid]
 	us := t.users[uid]
 	t.usersMu.RUnlock()
+
+	conn = t.recordSniffedDNSQuery(uid, metadata, conn)
 
 	target := metadata.Destination.Addr
 	if !target.IsValid() && len(metadata.DestinationAddresses) > 0 {
@@ -1100,6 +1104,49 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 		}
 	}
 	return dest, err
+}
+
+func (t *ConnTracker) recordSniffedDNSQuery(uid int, metadata adapter.InboundContext, conn N.PacketConn) N.PacketConn {
+	if t.destlog == nil || !strings.EqualFold(metadataProtocol(metadata), "dns") {
+		return conn
+	}
+	cached, ok := conn.(*singBufio.CachedPacketConn)
+	if !ok {
+		return conn
+	}
+	packet := cached.ReadCachedPacket()
+	if packet == nil {
+		return conn
+	}
+	if packet.Buffer != nil {
+		if domain := dnsQuestionName(packet.Buffer.Bytes()); domain != "" {
+			t.destlog.Record(log3.Observation{
+				Window:          time.Now(),
+				UserID:          uid,
+				DestDomain:      domain,
+				DestPort:        int(metadata.Destination.Port),
+				FactSource:      "dns_query",
+				Sessions:        1,
+				EvidenceQuality: 1,
+			})
+		}
+	}
+	conn = singBufio.NewCachedPacketConn(conn, packet.Buffer, packet.Destination)
+	N.PutPacketBuffer(packet)
+	return conn
+}
+
+func dnsQuestionName(packet []byte) string {
+	var parser dnsmessage.Parser
+	header, err := parser.Start(packet)
+	if err != nil || header.Response {
+		return ""
+	}
+	questions, err := parser.AllQuestions()
+	if err != nil || len(questions) == 0 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSuffix(questions[0].Name.String(), "."))
 }
 
 func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr) error {

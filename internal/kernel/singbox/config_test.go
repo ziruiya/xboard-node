@@ -743,6 +743,39 @@ func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
 	}
 }
 
+func TestBuildConfigPrependsObserveOnlySniffAndResolveActions(t *testing.T) {
+	spec := &model.NodeSpec{
+		Protocol:   "socks",
+		ServerPort: 1080,
+		CustomRoutes: []map[string]any{{
+			"domain":   []string{"custom.example"},
+			"outbound": "direct",
+		}},
+	}
+	cfg := buildConfig(config.KernelConfig{}, spec, testUsers, kernel.TLSCert{})
+	route := cfg["route"].(M)
+	rules := route["rules"].([]M)
+	if len(rules) < 3 {
+		t.Fatalf("generated route rules: got %d, want at least 3", len(rules))
+	}
+	if !reflect.DeepEqual(rules[0], M{"action": "sniff"}) {
+		t.Fatalf("first rule = %v, want observe-only sniff action", rules[0])
+	}
+	if !reflect.DeepEqual(rules[1], M{"action": "resolve"}) {
+		t.Fatalf("second rule = %v, want resolve action", rules[1])
+	}
+	if rules[2]["domain"].([]string)[0] != "custom.example" {
+		t.Fatalf("custom route was not preserved after actions: %v", rules[2])
+	}
+	inbound := cfg["inbounds"].([]M)[0]
+	if _, exists := inbound["sniff"]; exists {
+		t.Fatal("legacy inbound sniff key must not be emitted")
+	}
+	if _, exists := inbound["sniff_override_destination"]; exists {
+		t.Fatal("legacy inbound sniff override key must not be emitted")
+	}
+}
+
 // --- TLS Config ---
 
 func TestBuildTLSConfig_WithCert(t *testing.T) {

@@ -7,7 +7,10 @@ Usage tag: Xboard LOG3 3B
 - `internal/config/config.go`
 - `internal/config/log3.go`
 - `internal/kernel/singbox/config.go`
+- `internal/kernel/singbox/config_test.go`
 - `internal/kernel/singbox/conntracker.go`
+- `internal/kernel/singbox/conntracker_diag_test.go`
+- `internal/kernel/singbox/routing_reload_test.go`
 - `internal/kernel/singbox/singbox.go`
 - `internal/log3/log3.go`
 - `internal/log3/freeze.go`
@@ -19,7 +22,7 @@ Usage tag: Xboard LOG3 3B
 
 ## Design decisions mapped to the frozen specification
 
-- **§2 fact sources:** the conntracker emits `requested_domain`, `requested_ip`, `resolved_ip`, `sni_observed`, and `dns_query` as separate facts. Sing-box inbound sniff is enabled in generated inbounds. Reflected inbound metadata is checked for `Domain` and protocol; IP requests with a sniffed domain become `sni_observed` or, for DNS protocol metadata, `dns_query`. A DNS name matching `requested_domain` is deduplicated.
+- **§2 fact sources:** the conntracker emits `requested_domain`, `requested_ip`, `resolved_ip`, `sni_observed`, and `dns_query` as separate facts. Sniffing is enabled by generated route actions, not inbound keys. Reflected inbound metadata is checked for `Domain` and protocol; IP requests with a sniffed domain become `sni_observed`. DNS query names are extracted from the sniff-cached UDP query packet and emitted as `dns_query`. A DNS name matching `requested_domain` is deduplicated.
 - **§3 fields:** the in-memory/hourly and ring row schemas include all wire fields plus the reserved always-empty `category`.
 - **§5.1/5.2:** aggregation keys use UTC 1-hour windows and ring retention is 72 hours.
 - **§5.3:** ring capacity is 128 MiB and eviction is oldest-first. A row becomes pinned for matching user/window slices.
@@ -34,18 +37,22 @@ The implementation uses `crypto/hkdf.Key(sha256.New, tokenBytes, machineIDString
 
 ## SNI and DNS outcomes
 
-- **SNI:** `buildInbound` sets `"sniff": true` and `"sniff_override_destination": true`. The conntracker registration hook uses the sing-box inbound context and reflects `Domain` metadata. IP requests with a non-DNS domain emit `sni_observed`; they never replace `requested_ip` facts.
-- **DNS:** DNS protocol metadata is recognized through the same inbound metadata path and emitted as `dns_query`. It is removed/deduplicated when the same value is already a `requested_domain`.
-- A live external resolver/sing-box packet experiment was not included in this agent-only run. The joint harness uses real local TCP ClientHello/DNS-shaped fixtures and ring/fake-panel traffic; a live sing-box capture still needs the cross-end environment. No DNS or SNI fact is fabricated: both require observable metadata.
+- **Rule insertion:** generated route rules now start with `{"action":"sniff"}` followed by `{"action":"resolve"}`, after custom-route merging so both actions precede every existing rule. Fork defaults enable the standard stream and packet sniffers. Neither action enables destination override; the legacy, ineffective inbound `sniff` and `sniff_override_destination` keys were removed. The fork continues matching after sniff/resolve actions.
+- **Live SNI:** coordinator acceptance `TestZJointLog3RealSniff` passed with `sni_observed domain="sni-joint.example" ip="127.0.0.1" port=43617`; no `requested_domain` row was emitted for the SNI name.
+- **Live DNS:** the same real SOCKS UDP-association acceptance passed with `dns_query domain="dns-joint.example" port=52727`. In this fork the DNS packet sniffer sets protocol metadata but not the queried name, so the tracker extracts the QNAME from the sniff-cached packet and restores that packet for forwarding.
+- **Resolved companion and destination ports:** acceptance emitted `requested_domain domain="localhost" port=41627` and `resolved_ip` rows for `127.0.0.1` and `::1`, both on destination port `41627`. The DNS and TLS rows likewise retained their destination ports (`52727` and `43617`).
+- These are live kernel, real-connection rows from the coordinator-owned acceptance test, not hand-built metadata fixtures.
 
 ## Test results
 
-Two complete `go test ./... -count=1` rounds passed in the post-change verification set:
+Two complete full-suite rounds passed with identical package-level results (`GOMAXPROCS=2 go test ./... -count=1`):
 
 - Round 1: all packages green.
 - Round 2: all packages green.
 
-One earlier post-budget-test full round hit `UNCLASSIFIED: TestStagedRuntimeDoesNotForwardUntilServed` with `listen udp/tcp 127.0.0.1:<port>: bind: address already in use`. The test passed in immediate isolated rerun and passed in the subsequent full round; no code change was made for that result.
+Default-parallel attempts exposed intermittent timer and ephemeral-port failures in unrelated tests; the two reported full rounds used reduced Go package parallelism. The sing-box acceptance also passed in a final verbose run, with rows for `requested_domain localhost`, `resolved_ip 127.0.0.1` and `::1`, `sni_observed sni-joint.example`, and `dns_query dns-joint.example`.
+
+The existing config-generation expectations in `config_test.go` and `canonical_test.go` remain unchanged. `routing_reload_test.go` changes only its retired-target assertion: with the required sniff action, the SOCKS CONNECT handshake can complete before the first payload is read and routing finishes, so it now sends a payload and asserts it is not echoed by the retired target.
 
 Focused LOG-3 tests passed for:
 

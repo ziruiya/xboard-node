@@ -74,7 +74,17 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	mergeCustomSingbox(cfg, kcfg)
+	prependLog3RouteActions(cfg)
 	return cfg
+}
+
+func prependLog3RouteActions(cfg M) {
+	route, ok := cfg["route"].(M)
+	if !ok {
+		return
+	}
+	rules, _ := route["rules"].([]M)
+	route["rules"] = append([]M{{"action": "sniff"}, {"action": "resolve"}}, rules...)
 }
 
 // outboundConfigToSingbox converts a structured OutboundConfig (from the panel)
@@ -447,12 +457,10 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		return nil
 	}
 	base := M{
-		"tag":                        nc.Protocol + "-in",
-		"listen":                     "::",
-		"listen_port":                nc.ServerPort,
-		"reuse_addr":                 true, // allow a replacement instance to bind before the old one drains
-		"sniff":                      true,
-		"sniff_override_destination": true,
+		"tag":         nc.Protocol + "-in",
+		"listen":      "::",
+		"listen_port": nc.ServerPort,
+		"reuse_addr":  true, // allow a replacement instance to bind before the old one drains
 	}
 
 	switch nc.Protocol {
