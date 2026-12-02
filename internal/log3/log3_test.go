@@ -1482,9 +1482,9 @@ func TestFoldedLogTruncationIsReportedAndMarked(t *testing.T) {
 	a.memoryBytes = MemoryBudget
 	h := HourStart(time.Now())
 	for _, domain := range []string{"truncate-a.example", "truncate-b.example", "truncate-c.example"} {
-		a.Record(Observation{Window: h, UserID: 1, DestDomain: domain, FactSource: "requested_domain"})
+		a.Record(Observation{Window: h, UserID: 1, EntryMappingID: 17, EntryMappingVer: 4, DestDomain: domain, FactSource: "requested_domain"})
 	}
-	if _, err := r.appendFoldedHash(groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), AgentGeneration: 1}, canonicalHash16("beyond-bound")); !errors.Is(err, ErrFoldedLogTruncated) {
+	if _, err := r.appendFoldedHash(groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), EntryMappingID: 17, EntryMappingVer: 4, AgentGeneration: 1}, canonicalHash16("beyond-bound")); !errors.Is(err, ErrFoldedLogTruncated) {
 		t.Fatalf("append beyond folded-log bound error=%v, want ErrFoldedLogTruncated", err)
 	}
 	stats := a.Stats()
@@ -1498,8 +1498,53 @@ func TestFoldedLogTruncationIsReportedAndMarked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || !rows[0].Overflow || !rows[0].Truncated || rows[0].OmittedCount != 2 {
-		t.Fatalf("truncated overflow row=%+v, want truncated=true and lower-bound omitted_count=2", rows)
+	if len(rows) != 1 || !rows[0].Overflow || rows[0].OmittedCount != 2 {
+		t.Fatalf("truncated overflow row=%+v, want an overflow row and lower-bound omitted_count=2", rows)
+	}
+	canonical, err := CanonicalRows(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(canonical, []byte(`"truncated"`)) {
+		t.Fatalf("canonical overflow row includes non-schema truncation field: %s", canonical)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(canonical))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
+		t.Fatalf("canonical rows start token=%v err=%v, want array", token, err)
+	}
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		t.Fatalf("canonical row start token=%v err=%v, want object", token, err)
+	}
+	var keys []string
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, ok := token.(string)
+		if !ok {
+			t.Fatalf("canonical row key token=%T(%v), want string", token, token)
+		}
+		keys = append(keys, key)
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectedKeys := []string{
+		"window_start_utc", "node_id", "user_id", "agent_generation",
+		"entry_mapping_id", "entry_mapping_version", "dest_domain", "dest_ip",
+		"dest_port", "fact_source", "sessions", "established", "dial_fail",
+		"bytes_up", "bytes_down", "evidence_quality", "overflow",
+		"omitted_count", "category",
+	}
+	if len(keys) != len(expectedKeys) {
+		t.Fatalf("canonical row fields=%v, want frozen schema fields in order %v", keys, expectedKeys)
+	}
+	for i := range expectedKeys {
+		if keys[i] != expectedKeys[i] {
+			t.Fatalf("canonical row fields=%v, want frozen schema fields in order %v", keys, expectedKeys)
+		}
 	}
 }
 

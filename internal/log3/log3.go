@@ -68,7 +68,6 @@ type Row struct {
 	BytesDown       int64  `json:"bytes_down"`
 	EvidenceQuality int    `json:"evidence_quality"`
 	Overflow        bool   `json:"overflow"`
-	Truncated       bool   `json:"truncated,omitempty"`
 	OmittedCount    int64  `json:"omitted_count"`
 	Category        string `json:"category"`
 }
@@ -1618,6 +1617,7 @@ func (a *Aggregator) Flush() error {
 		retryFoldedKeys map[key]struct{}
 		foldedLogBytes  int64
 		foldedLogGroup  bool
+		truncated       bool
 	}
 	var appends []appendItem
 	for g := range groups {
@@ -1643,7 +1643,6 @@ func (a *Aggregator) Flush() error {
 			o.DestDomain, o.DestIP, o.DestPort = "", "", 0
 			o.FactSource = "requested_ip"
 			o.Overflow = true
-			o.Truncated = truncated
 			o.OmittedCount = omittedCounts[g]
 			o.Sessions, o.Established, o.DialFail, o.BytesUp, o.BytesDown = 0, 0, 0, 0, 0
 			o.Category = ""
@@ -1671,6 +1670,7 @@ func (a *Aggregator) Flush() error {
 				row: o, retryRows: omittedRows, retryOverflow: budgetOverflow,
 				retryFoldedKeys: foldedKeys[g], foldedLogBytes: groupsWithLogs[g],
 				foldedLogGroup: foldedLogGroups[g] || groupsWithLogs[g] > 0,
+				truncated:      truncated,
 			})
 		}
 	}
@@ -1715,7 +1715,7 @@ func (a *Aggregator) Flush() error {
 						EntryMappingID: pending.row.EntryMappingID, EntryMappingVer: pending.row.EntryMappingVer,
 						AgentGeneration: pending.row.AgentGeneration,
 					}
-					a.restoreFoldedLogGroupLocked(g, pending.row.Truncated)
+					a.restoreFoldedLogGroupLocked(g, pending.truncated)
 				}
 			}
 			a.mu.Unlock()
@@ -1730,7 +1730,7 @@ func (a *Aggregator) Flush() error {
 			charges++
 		}
 		a.memoryBytes -= charges * rowMemoryCost
-		if item.row.Truncated {
+		if item.truncated {
 			g := groupKey{
 				Node: item.row.NodeID, User: item.row.UserID, Hour: item.row.WindowStartUTC,
 				EntryMappingID: item.row.EntryMappingID, EntryMappingVer: item.row.EntryMappingVer,
@@ -1750,7 +1750,7 @@ func (a *Aggregator) Flush() error {
 			}
 			if err := a.ring.consumeFoldedLog(g, item.foldedLogBytes); err != nil {
 				a.mu.Lock()
-				a.restoreFoldedLogGroupLocked(g, item.row.Truncated)
+				a.restoreFoldedLogGroupLocked(g, item.truncated)
 				a.mu.Unlock()
 				return fmt.Errorf("consume flushed folded-key log: %w", err)
 			}
@@ -1760,7 +1760,7 @@ func (a *Aggregator) Flush() error {
 			}
 			if remaining > 0 {
 				a.mu.Lock()
-				a.trackFoldedLogGroupLocked(g, item.row.Truncated)
+				a.trackFoldedLogGroupLocked(g, item.truncated)
 				a.mu.Unlock()
 			}
 		}
