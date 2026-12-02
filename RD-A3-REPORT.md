@@ -34,9 +34,9 @@ Usage: Xboard＋LOG2-REDESIGN
 | B06 | Node identity/order/position and rotation state in `channel.go` | Fixed node-count entry charge and explicit scheduling containers |
 | B07 | Seal, sort, shard construction existing path unchanged | No new allocation site |
 | B08 | Pending/in-flight and ownership transfer in `channel.go` | Transfer keeps existing report charge; no double charge |
-| B09 | Persistence unchanged | No new allocation site |
-| B10 | Queue and session resize/compaction temporary migration in `channel.go` and `forensic.go` | Old+new reserved and charged before old ownership settlement |
-| B11 | Ledger reservation and audit control state in `forensic_budget.go` | Fixed ledger/control state; all temporary bytes remain reserved/charged |
+| B09 | Persistence request/wake/ACK channels and state snapshot + JSON write buffer in `channel.go` | FULL COVERAGE (RD-REWORK completion): channels charged cap x element size at the construction point, RESERVE before make; snapshot/JSON buffer RESERVEd at the write point and RELEASEd after the write; a failed RESERVE leaves no charge=0 live object |
+| B10 | Queue and session resize/compaction temporary migration in `channel.go` and `forensic.go`; state-file parse temporary map in `channel.go` | Old+new reserved and charged before old ownership settlement; parse map RESERVEd before allocation and RELEASEd after parsing |
+| B11 | Ledger reservation and audit control state in `forensic_budget.go`; stateLog lifecycle channel in `channel.go` | Fixed ledger/control state; stateLog channel charged cap x element size at construction in NewChannel, released only after the persistence owner exits |
 
 ## Acceptance tests
 
@@ -116,9 +116,9 @@ state and live owners.
 | B06 | Node identity/position/count tables in `channel.go` | Sum of each fixed `intOpenTable.Cost()`; no per-entry map charge |
 | B07 | Seal/filter row staging in `collector.go` | Exact reserved staging byte charge, released at seal boundary |
 | B08 | Pending/in-flight queue ownership in `channel.go` | Ownership transfer keeps report charge unchanged |
-| B09 | Persistence unchanged | No new allocation site |
-| B10 | Queue/table and session resize/compaction migration | RESERVE migration capacity before commit; old ownership released only after migration |
-| B11 | Ledger/audit control state in `forensic_budget.go` | Fixed bounded control structures; no runtime-map allocation |
+| B09 | Persistence request/wake/ACK channels, state snapshot and JSON write buffer in `channel.go` | FULL COVERAGE (RD-REWORK completion): construction-point RESERVE-before-make for all channels; use-point RESERVE/RELEASE for the snapshot/JSON buffer; no fixed-small-constant exemption |
+| B10 | Queue/table and session resize/compaction migration; state-file parse temporary map | RESERVE migration capacity before commit; old ownership released only after migration; parse map RESERVEd before allocation, RELEASEd after parsing |
+| B11 | Ledger/audit control state in `forensic_budget.go`; stateLog lifecycle channel in `channel.go` | Fixed bounded control structures; stateLog charged at construction (cap x element size), released only after the owner exits |
 
 ### R-2/R-3 result
 

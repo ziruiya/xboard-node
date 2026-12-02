@@ -93,8 +93,8 @@ func TestPERS_T4DirtyMarkFailureDegradesLog2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch.AuthorizeFirstInitialization()
 	ch.forensicPersistFn = func() error { return errors.New("dirty") }
+	ch.AuthorizeFirstInitialization()
 	go ch.Run(context.Background())
 	time.Sleep(30 * time.Millisecond)
 	if !ch.forensicPersistenceDegraded.Load() {
@@ -125,15 +125,81 @@ func TestPERS_T5ReportUsesDurableWatermark(t *testing.T) {
 }
 
 func TestPERS_T7SecondOwnerForbidden(t *testing.T) {
-	ch := &Channel{forensicPersistSignal: make(chan forensicPersistRequest, 1),
-		ownerExited: make(chan struct{})}
-	ch.startForensicOwner()
-	if ch.ownerStarted != true {
-		t.Fatal("owner did not start")
+	// Two independent Channel instances over the SAME forensic state
+	// file (real NewChannel construction, real file path): while the
+	// first instance's persistence owner is blocked inside a persist
+	// and has not joined, the second instance must be refused
+	// ownership of that file, and the first owner's ownership must
+	// remain intact and functional.
+	dir := t.TempDir()
+	seed, err := NewChannel("https://panel.example.invalid", "token", dir, 301)
+	if err != nil {
+		t.Fatal(err)
 	}
-	ch.startForensicOwner()
-	if ch.ownerStarted != true {
-		t.Fatal("second owner start changed ownership")
+	if err := seed.writeForensicState(forensicStateFile{Value: 0, Seq: 0, CleanShutdown: true}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := NewChannel("https://panel.example.invalid", "token", dir, 301)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.ownerStarted {
+		t.Fatal("first channel did not claim the persistence owner at construction")
+	}
+	if first.forensicState != seed.forensicState {
+		t.Fatal("test channels do not share the same forensic state file path")
+	}
+	entered := make(chan struct{}, 1)
+	gate := make(chan struct{})
+	first.forensicPersistFn = func() error {
+		entered <- struct{}{}
+		<-gate
+		return nil
+	}
+	first.dropForensic()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first owner did not enter the blocked persist")
+	}
+	// The first owner is now blocked and unjoined. A second,
+	// independent Channel instance for the same file must be refused.
+	second, err := NewChannel("https://panel.example.invalid", "token", dir, 301)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ownerStarted {
+		t.Fatal("second instance claimed ownership of a file with a live blocked owner")
+	}
+	if second.startForensicOwner() {
+		t.Fatal("second instance startForensicOwner was not refused while first owner is blocked")
+	}
+	if got := second.currentSubsystemState(); got != SubsystemDegradedDisabled {
+		t.Fatalf("second instance state=%s, want DEGRADED_DISABLED (ownership refused)", got)
+	}
+	if !first.ownerStarted {
+		t.Fatal("first owner lost ownership to the second instance")
+	}
+	select {
+	case <-first.ownerExited:
+		t.Fatal("first owner exited while blocked")
+	default:
+	}
+	// Release the blocked persist: the first owner must still be the
+	// one that completes persistence for this file.
+	close(gate)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if d, _ := first.forensicWatermarkSnapshot(); d == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if d, _ := first.forensicWatermarkSnapshot(); d != 1 {
+		t.Fatalf("first owner did not persist after release: durable=%d, want 1", d)
+	}
+	if second.ownerStarted {
+		t.Fatal("second instance took ownership after the first owner recovered")
 	}
 }
 

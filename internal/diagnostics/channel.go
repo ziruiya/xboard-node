@@ -166,6 +166,14 @@ func (c *Channel) persistForensic() error {
 }
 
 func (c *Channel) writeForensicState(state forensicStateFile) error {
+	// B09: the state snapshot and its JSON write buffer are RESERVEd
+	// before marshaling and RELEASEd when the write completes; a
+	// failed RESERVE fails the persist (the caller degrades) instead
+	// of leaving an uncharged buffer alive.
+	if !agentForensicBudget.reserve(forensicBufferClass, forensicStateWriteCharge) {
+		return errors.New("forensic state write buffer budget unavailable")
+	}
+	defer agentForensicBudget.release(forensicBufferClass, forensicStateWriteCharge)
 	dir := filepath.Dir(c.forensicState)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -887,7 +895,14 @@ type Channel struct {
 	ownerAck             chan forensicPersistAck
 	firstLineageAuth     bool
 	lineageStatePresent  bool
-	stateLog             chan string
+	forensicLineageValid bool
+	forensicDirtyDone    bool
+	// forensicControlCharge is the B09/B11 ledger charge (buffer class)
+	// for the construction-point channels: persist signal, wake, owner
+	// ACK and the stateLog lifecycle channel. It is released only after
+	// the persistence owner has actually exited (RF-02).
+	forensicControlCharge int
+	stateLog              chan string
 }
 
 type forensicPersistRequest struct {
@@ -939,6 +954,27 @@ type forensicStateFile struct {
 	CleanShutdown         bool   `json:"clean_shutdown"`
 	CounterBaseUnverified bool   `json:"counter_base_unverified"`
 }
+
+// B09/B10/B11 fixed charges (buffer class sub-accounts). Every LOG-2
+// allocation below is preceded by a ledger RESERVE of the same amount
+// and settled by COMMIT/RELEASE, so no charge=0 object stays alive.
+const (
+	forensicChanOverhead     = 112 // runtime hchan bookkeeping per channel
+	forensicStateWriteCharge = 512 // B09: snapshot JSON write buffer
+	forensicStateParseCharge = 512 // B10: state-file parse temporary map
+	forensicAckChannelCharge = int(unsafe.Sizeof(forensicPersistAck{})) + forensicChanOverhead
+)
+
+// forensicControlCharges returns the per-channel B09/B11 charges for a
+// channel built with the given capacities.
+func forensicControlCharges(persistCap, wakeCap, ackCap, logCap int) (persist, wake, ack, log int) {
+	persist = persistCap*int(unsafe.Sizeof(forensicPersistRequest{})) + forensicChanOverhead
+	wake = wakeCap*int(unsafe.Sizeof(struct{}{})) + forensicChanOverhead
+	ack = ackCap*int(unsafe.Sizeof(forensicPersistAck{})) + forensicChanOverhead
+	log = logCap*int(unsafe.Sizeof("")) + forensicChanOverhead
+	return
+}
+
 type forensicDeliveryResult struct {
 	retry    bool
 	accepted bool
@@ -957,14 +993,29 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		state:         filepath.Join(stateDir, "diag-m1-dropped-"+strconv.Itoa(machine)),
 		forensicState: filepath.Join(stateDir, "diag-forensic-dropped-"+strconv.Itoa(machine)),
 		queue:         newReportQueue(), forensicQueue: newReportQueue(),
-		forensicPersistSignal: make(chan forensicPersistRequest, 1),
-		forensicWake:          make(chan struct{}, 1),
-		subsystemState:        SubsystemInit,
-		ownerExited:           make(chan struct{}),
-		forensicExitBudget:    2 * time.Second,
-		stateLog:              make(chan string, 32),
+		subsystemState:     SubsystemInit,
+		ownerExited:        make(chan struct{}),
+		forensicExitBudget: 2 * time.Second,
 		client: &http.Client{Transport: transport, Timeout: 5 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}
+	// B09/B11 construction-point charging: RESERVE the persist-request
+	// channel, the wake channel, the owner ACK channel and the stateLog
+	// lifecycle channel (cap x element size + channel overhead) BEFORE
+	// making any of them. If the RESERVE fails, none of them is made:
+	// LOG-2 stays disabled for this channel and no charge=0 object
+	// survives; M1 construction is unaffected.
+	{
+		persistCh, wakeCh, ackCh, logCh := forensicControlCharges(1, 1, 1, 32)
+		total := persistCh + wakeCh + ackCh + logCh
+		if agentForensicBudget.reserve(forensicBufferClass, total) {
+			c.forensicPersistSignal = make(chan forensicPersistRequest, 1)
+			c.forensicWake = make(chan struct{}, 1)
+			c.ownerAck = make(chan forensicPersistAck, 1)
+			c.stateLog = make(chan string, 32)
+			agentForensicBudget.commit(forensicBufferClass, total)
+			c.forensicControlCharge = total
+		}
 	}
 	raw, err := os.ReadFile(c.state)
 	switch {
@@ -973,6 +1024,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		if parseErr != nil || value > maxCounter {
 			c.queue.drain()
 			c.forensicQueue.drain()
+			c.releaseForensicControlCharge()
 			return nil, errors.New("invalid diagnostic drop state")
 		}
 		c.drops.Store(value)
@@ -980,6 +1032,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	case !errors.Is(err, os.ErrNotExist):
 		c.queue.drain()
 		c.forensicQueue.drain()
+		c.releaseForensicControlCharge()
 		return nil, errors.New("cannot read diagnostic drop state")
 	}
 	raw, err = os.ReadFile(c.forensicState)
@@ -987,6 +1040,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	case err == nil:
 		c.lineageStatePresent = true
 		state, ok := parseForensicStateFile(raw)
+		c.forensicLineageValid = ok
 		if !ok {
 			// Strict validation (RF-01): {}, null, missing fields, unknown
 			// fields, wrong types or out-of-range values are corruption,
@@ -1005,6 +1059,9 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 			}
 		}
 	case !errors.Is(err, os.ErrNotExist):
+		// A state path exists but cannot be read: that is a present,
+		// unusable lineage, not a first initialization.
+		c.lineageStatePresent = true
 		c.forensicDrops.Store(0)
 		c.forensicPersisted = 0
 		c.forensicPersistenceDegraded.Store(true)
@@ -1014,13 +1071,76 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		c.forensicPersisted = 0
 		c.forensicPersistenceDegraded.Store(true)
 	}
+	// Deployment first-initialization signal (RF-01): the marker file in
+	// the state directory is the production authorization entry point;
+	// machine startup checks the same marker. It is honored only when
+	// no lineage state file exists.
+	if !c.lineageStatePresent {
+		if _, err := os.Stat(filepath.Join(stateDir, "diag-forensic-first-init.authorized")); err == nil {
+			c.firstLineageAuth = true
+		}
+	}
+	switch {
+	case c.forensicLineageValid:
+		c.completeStartupDirtyMark()
+	case c.lineageStatePresent:
+		// Corrupt or unreadable lineage: LOG-2 disabled from
+		// construction, never zeroed, never re-initialized.
+		c.setSubsystemState(SubsystemDegradedDisabled)
+		c.logSubsystemState()
+	case c.firstLineageAuth:
+		c.completeStartupDirtyMark()
+	default:
+		// ENOENT without authorization: stay INIT (admission refuses
+		// INIT) until Run resolves the channel to DEGRADED_DISABLED
+		// or an explicit AuthorizeFirstInitialization completes the
+		// dirty mark.
+	}
 	return c, nil
+}
+
+// completeStartupDirtyMark performs the section 2.2 startup dirty mark
+// synchronously: start the single persistence owner, persist
+// clean_shutdown=false, and only then open the ACTIVE gate. On any
+// failure the channel is DEGRADED_DISABLED before it is handed out.
+func (c *Channel) completeStartupDirtyMark() {
+	if !c.startForensicOwner() {
+		// Another live channel already owns this state file.
+		c.setSubsystemState(SubsystemDegradedDisabled)
+		c.logSubsystemState()
+		return
+	}
+	if err := c.dirtyMarkForensic(); err != nil {
+		c.forensicPersistenceDegraded.Store(true)
+		c.setSubsystemState(SubsystemDegradedDisabled)
+		c.logSubsystemState()
+		return
+	}
+	c.setSubsystemState(SubsystemActive)
+	c.logSubsystemState()
+}
+
+// releaseForensicControlCharge settles the B09/B11 construction charge.
+// Callers must guarantee the charged channels are no longer reachable
+// (construction failure, or the persistence owner has exited).
+func (c *Channel) releaseForensicControlCharge() {
+	if c.forensicControlCharge > 0 {
+		agentForensicBudget.release(forensicBufferClass, c.forensicControlCharge)
+		c.forensicControlCharge = 0
+	}
 }
 
 // parseForensicStateFile strictly validates a forensic state document:
 // it must be a JSON object carrying exactly the four lineage fields with
 // correct types and an in-range value.
 func parseForensicStateFile(raw []byte) (forensicStateFile, bool) {
+	// B10: the parse temporary map is RESERVEd before it is allocated
+	// and RELEASEd when parsing finishes; a failed RESERVE is a failed
+	// parse (the caller degrades), never an uncharged live map.
+	if !agentForensicBudget.reserve(forensicBufferClass, forensicStateParseCharge) {
+		return forensicStateFile{}, false
+	}
+	defer agentForensicBudget.release(forensicBufferClass, forensicStateParseCharge)
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil || len(fields) != 4 {
 		return forensicStateFile{}, false
@@ -1049,6 +1169,10 @@ func (c *Channel) AuthorizeFirstInitialization() {
 		return
 	}
 	c.firstLineageAuth = true
+	if c.currentSubsystemState() == SubsystemInit && !c.lineageStatePresent &&
+		c.forensicPersistSignal != nil {
+		c.completeStartupDirtyMark()
+	}
 }
 
 // InitializeBrandNewLineage is an explicit, deployment-time API for RF-01.
@@ -1088,11 +1212,14 @@ func (c *Channel) admitsForensic() bool {
 		return false
 	}
 	state := c.currentSubsystemState()
-	// INIT admits: it is the pre-Run state of a freshly constructed
-	// channel, and production tracked connections open and close before
-	// Run starts; the frozen manifest scopes allocation rejection to
-	// DRAINING (LIFE-L3) and STOPPED late calls (LIFE-L8), not INIT.
-	return state == SubsystemActive || state == SubsystemInit || state == ""
+	// ACTIVE is the sole admission state (frozen spec section 2.2):
+	// INIT, DEGRADED_DISABLED, DRAINING, PERSISTING and STOPPED all
+	// refuse collection and allocation. Construction completes the
+	// startup dirty mark synchronously, so a usable channel is ACTIVE
+	// before any producer can connect. A zero-value Channel (embedded
+	// construction in tests) has no lifecycle owner and no state, and
+	// is treated as admitted.
+	return state == SubsystemActive || state == ""
 }
 
 func (c *Channel) setSubsystemState(next SubsystemState) bool {
@@ -1151,11 +1278,59 @@ func (c *Channel) currentSubsystemState() SubsystemState {
 	return c.subsystemState
 }
 
-func (c *Channel) startForensicOwner() {
+// forensicOwnerRegistry tracks the single live persistence owner per
+// forensic state file across independent Channel instances in this
+// process (PERS-T7 / M-D05): a second owner for the same file is
+// refused while the first owner is alive, blocked or unjoined.
+var forensicOwnerRegistry = struct {
+	sync.Mutex
+	owners map[string]*Channel
+}{owners: make(map[string]*Channel)}
+
+func claimForensicOwner(c *Channel) bool {
+	if c.forensicState == "" {
+		return true // no file identity (embedded/test channels)
+	}
+	key, err := filepath.Abs(c.forensicState)
+	if err != nil {
+		key = c.forensicState
+	}
+	forensicOwnerRegistry.Lock()
+	defer forensicOwnerRegistry.Unlock()
+	if existing, ok := forensicOwnerRegistry.owners[key]; ok && existing != c {
+		return false
+	}
+	forensicOwnerRegistry.owners[key] = c
+	return true
+}
+
+func releaseForensicOwner(c *Channel) {
+	if c.forensicState == "" {
+		return
+	}
+	key, err := filepath.Abs(c.forensicState)
+	if err != nil {
+		key = c.forensicState
+	}
+	forensicOwnerRegistry.Lock()
+	defer forensicOwnerRegistry.Unlock()
+	if forensicOwnerRegistry.owners[key] == c {
+		delete(forensicOwnerRegistry.owners, key)
+	}
+}
+
+// startForensicOwner starts the single persistence owner. It returns
+// false when this channel already has an owner or when another live
+// Channel instance owns the same state file.
+func (c *Channel) startForensicOwner() bool {
 	c.ownerMu.Lock()
 	if c.ownerStarted {
 		c.ownerMu.Unlock()
-		return
+		return false
+	}
+	if !claimForensicOwner(c) {
+		c.ownerMu.Unlock()
+		return false
 	}
 	c.ownerStarted = true
 	if c.ownerExited == nil {
@@ -1164,6 +1339,7 @@ func (c *Channel) startForensicOwner() {
 	c.ownerMu.Unlock()
 
 	go func() {
+		defer releaseForensicOwner(c)
 		defer close(c.ownerExited)
 		for {
 			select {
@@ -1190,6 +1366,7 @@ func (c *Channel) startForensicOwner() {
 			}
 		}
 	}()
+	return true
 }
 
 // handleOwnerRequest executes one explicit (ACK-carrying) owner request.
@@ -1279,6 +1456,12 @@ func (c *Channel) dirtyMarkForensic() error {
 		c.forensicPersistenceDegraded.Store(false)
 	}
 	request := forensicPersistRequest{seq: seq, value: value, clean: false}
+	// B09: the ACK channel is RESERVEd before it is made and RELEASEd
+	// once the ACK wait resolves; a failed RESERVE fails the mark.
+	if !agentForensicBudget.reserve(forensicBufferClass, forensicAckChannelCharge) {
+		return errors.New("startup persistence ack budget unavailable")
+	}
+	defer agentForensicBudget.release(forensicBufferClass, forensicAckChannelCharge)
 	request.ack = make(chan forensicPersistAck, 1)
 	select {
 	case c.forensicPersistSignal <- request:
@@ -1294,6 +1477,7 @@ func (c *Channel) dirtyMarkForensic() error {
 		c.forensicPersisted = ack.Value
 		c.publishedTotal = ack.Value
 		c.persistenceMu.Unlock()
+		c.forensicDirtyDone = true
 		return nil
 	case <-time.After(c.forensicExitBudget):
 		return errors.New("startup persistence timeout")
@@ -1386,16 +1570,34 @@ func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
 // report TTL is unchanged (LOG1-M-06, semantics per M06-06 preserved).
 func (c *Channel) Run(ctx context.Context) {
 	defer c.client.CloseIdleConnections()
+	// B09: lazily created channels (embedded/test construction) are
+	// RESERVEd before they are made, exactly like the NewChannel
+	// construction point; a failed RESERVE leaves them nil and the
+	// startup dirty mark below fails into DEGRADED_DISABLED.
 	if c.forensicPersistSignal == nil {
-		c.persistenceMu.Lock()
-		c.forensicPersistSignal = make(chan forensicPersistRequest, 16)
-		c.persistenceMu.Unlock()
+		charge := 16*int(unsafe.Sizeof(forensicPersistRequest{})) + forensicChanOverhead
+		if agentForensicBudget.reserve(forensicBufferClass, charge) {
+			c.persistenceMu.Lock()
+			c.forensicPersistSignal = make(chan forensicPersistRequest, 16)
+			c.persistenceMu.Unlock()
+			agentForensicBudget.commit(forensicBufferClass, charge)
+			c.forensicControlCharge += charge
+		}
 	}
 	if c.forensicWake == nil {
-		c.forensicWake = make(chan struct{}, 1)
+		charge := forensicChanOverhead
+		if agentForensicBudget.reserve(forensicBufferClass, charge) {
+			c.forensicWake = make(chan struct{}, 1)
+			agentForensicBudget.commit(forensicBufferClass, charge)
+			c.forensicControlCharge += charge
+		}
 	}
 	c.startForensicOwner()
-	if c.forensicPersistenceDegraded.Load() && !c.firstLineageAuth {
+	if c.forensicDirtyDone {
+		// The startup dirty mark already completed synchronously in
+		// NewChannel / AuthorizeFirstInitialization: the channel is
+		// ACTIVE (or DEGRADED_DISABLED) and must not be re-dirtied.
+	} else if c.forensicPersistenceDegraded.Load() && !c.firstLineageAuth {
 		c.setSubsystemState(SubsystemDegradedDisabled)
 		c.logSubsystemState()
 	} else {
@@ -1470,7 +1672,13 @@ func (c *Channel) Run(ctx context.Context) {
 		finalSeq := c.forensicSeq
 		finalValue := c.forensicDrops.Load()
 		c.persistenceMu.Unlock()
-		finalAck := make(chan forensicPersistAck, 1)
+		// B09: the final ACK channel is RESERVEd before it is made and
+		// RELEASEd when this exit path finishes with it.
+		var finalAck chan forensicPersistAck
+		if agentForensicBudget.reserve(forensicBufferClass, forensicAckChannelCharge) {
+			finalAck = make(chan forensicPersistAck, 1)
+			defer agentForensicBudget.release(forensicBufferClass, forensicAckChannelCharge)
+		}
 		shardsTerminal := pendingForensic == nil && !forensicInFlight &&
 			(c.forensicQueue == nil || c.forensicQueue.len() == 0)
 		finalRequest := forensicPersistRequest{
@@ -1517,6 +1725,15 @@ func (c *Channel) Run(ctx context.Context) {
 			c.setSubsystemState(SubsystemStoppedUnclean)
 		} else if ownerResult == ExitUncleanStop {
 			c.setSubsystemState(SubsystemStoppedUnclean)
+		}
+		// B09/B11 control channels stay charged while an unjoined
+		// owner may still hold them; release only on confirmed exit.
+		if c.ownerExited != nil {
+			select {
+			case <-c.ownerExited:
+				c.releaseForensicControlCharge()
+			default:
+			}
 		}
 		c.logSubsystemState()
 	}()

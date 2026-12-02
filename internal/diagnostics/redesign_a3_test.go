@@ -307,24 +307,45 @@ func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
 		q := newReportQueue()
 		q.maxReports = 64
 		q.maxBytes = 1 << 20
-		compactor := NewCollector(nil, nil, 0)
+		// Collector whose rollover (Collector.reset, the production
+		// rollover entry invoked by advance/SetGeneration) drives the
+		// session compaction path with live sessions retained.
+		col := NewCollector(nil, nil, 0)
+		{
+			table := newSessionOpenTable[*forensicSessionState](64)
+			cost := table.Cost()
+			if !agentForensicBudget.reserve(forensicSessionClass, cost) {
+				t.Fatalf("seed=%d: cannot reserve initial session table", seed)
+			}
+			agentForensicBudget.commit(forensicSessionClass, cost)
+			col.forensicSessions = table
+			col.forensicSessionMapCharge = cost
+			col.forensicSessionCapacity = table.Capacity()
+		}
+		var live []*Session
+		var inFlight []int // queue->pending->in-flight held charges
 		var degrader *Collector
+		win := testBase
 		ops := make([]string, 0, 10000)
 		fail := func(step, op int, reason string) {
 			repro := ops
 			if len(repro) > 32 {
 				repro = repro[len(repro)-32:]
 			}
-			t.Fatalf("%s seed=%d step=%d op=%d op-name=%s seed-sequence=%v",
-				reason, seed, step, op, ops[len(ops)-1], repro)
+			t.Fatalf("%s seed=%d step=%d op=%d seed-sequence=%v",
+				reason, seed, step, op, repro)
 		}
 		auditAt := func(step, op, reservedQueue int) {
 			a := AuditMemory{}
 			a.Allocated[forensicQueueClass] = auditReportQueueMemory(q)
-			for _, c := range []*Collector{degrader, compactor} {
-				for class, cost := range auditCollectorMemoryByClass(c) {
-					a.Allocated[class] += cost
-				}
+			for _, charge := range inFlight {
+				a.Allocated[forensicQueueClass] += charge
+			}
+			for class, cost := range auditCollectorMemoryByClass(col) {
+				a.Allocated[class] += cost
+			}
+			for class, cost := range auditCollectorMemoryByClass(degrader) {
+				a.Allocated[class] += cost
 			}
 			a.Reserved[forensicQueueClass] = reservedQueue
 			if degrader != nil && !degrader.forensicUntrackedDegraded {
@@ -333,12 +354,101 @@ func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
 			if !AuditMemoryReconcile(a, &agentForensicBudget) {
 				ledger, used := agentForensicBudget.snapshot()
 				reserved, reservedUsed := agentForensicBudget.reservedSnapshot()
-				fail(step, op, fmt.Sprintf("audit=%d ledger=%d reserved=%d used=%v reserved-used=%v",
+				fail(step, op, fmt.Sprintf("audit L!=A+R: audit=%d ledger=%d reserved=%d used=%v reserved-used=%v",
 					a.TotalAllocated()+a.TotalReserved(), ledger, reserved, used, reservedUsed))
 			}
 		}
+		// exhaustQueue is the deterministic budget-exhaustion and
+		// recovery segment: fixed steps guarantee it runs for every
+		// seed; it is also reused by the growth-failure operation.
+		exhaustQueue := func(step, op int) {
+			_, classes := agentForensicBudget.snapshot()
+			leave := forensicQueueBudget - classes[forensicQueueClass]
+			if leave <= 0 || !agentForensicBudget.reserve(forensicQueueClass, leave) {
+				fail(step, op, "failed to reserve remaining queue budget")
+			}
+			probe := ForensicReport{NodeID: 1, Start: testBase, Rows: []ForensicRow{{UserID: step}}}
+			dropped := 0
+			q.enqueueForensic(probe, time.Now(), func() { dropped++ })
+			if dropped != 1 {
+				agentForensicBudget.release(forensicQueueClass, leave)
+				fail(step, op, fmt.Sprintf("exhausted enqueue was not rejected: dropped=%d", dropped))
+			}
+			auditAt(step, op, leave)
+			agentForensicBudget.release(forensicQueueClass, leave)
+			before := q.len()
+			q.enqueueForensic(probe, time.Now(), func() { dropped++ })
+			if dropped != 1 || q.len() != before+1 {
+				fail(step, op, fmt.Sprintf("identical enqueue did not recover: dropped=%d queued=%d->%d", dropped, before, q.len()))
+			}
+			auditAt(step, op, 0)
+		}
+		// compactionSegment retains live sessions across a real
+		// Collector rollover: sessions are added, most are deleted
+		// (deletion must not drop the charge), then rollover
+		// compaction settles the charge while the survivors stay
+		// queryable in the migrated table.
+		// inflate64 restores the oversized session table between
+		// segments (test scaffolding migration, B10: reserve new,
+		// migrate live sessions, release old). Rollover itself may
+		// legitimately compact the table at any window boundary.
+		inflate64 := func(step, op int) {
+			if col.forensicSessions.Capacity() >= 64 {
+				return
+			}
+			oldTable := col.forensicSessions
+			oldCost := oldTable.Cost()
+			nt := newSessionOpenTable[*forensicSessionState](64)
+			if !agentForensicBudget.reserve(forensicSessionClass, nt.Cost()) {
+				fail(step, op, "failed to reserve re-inflated session table")
+			}
+			for _, s := range live {
+				st, _ := oldTable.Get(s)
+				nt.Set(s, st)
+			}
+			col.forensicSessions = nt
+			col.forensicSessionMapCharge = nt.Cost()
+			col.forensicSessionCapacity = nt.Capacity()
+			agentForensicBudget.commit(forensicSessionClass, nt.Cost())
+			agentForensicBudget.release(forensicSessionClass, oldCost)
+		}
+		compactionSegment := func(step, op int) {
+			inflate64(step, op)
+			for len(live) < 5 {
+				s := &Session{}
+				if col.addForensicSession(s) == nil {
+					fail(step, op, "failed to register session before compaction")
+				}
+				live = append(live, s)
+			}
+			for len(live) > 2 {
+				col.releaseForensicSession(live[len(live)-1])
+				live = live[:len(live)-1]
+			}
+			win = win.Add(windowSize)
+			col.reset(win, win)
+			for _, s := range live {
+				if _, ok := col.forensicSessions.Get(s); !ok {
+					fail(step, op, "live session lost across rollover compaction")
+				}
+			}
+			if after := col.forensicSessions.Capacity(); after >= 64 {
+				fail(step, op, fmt.Sprintf("session table did not compact at rollover: capacity=%d", after))
+			}
+			inflate64(step, op)
+		}
 		for step := 0; step < 10000; step++ {
-			op := r.Intn(9)
+			op := step % 10
+			if step == 2500 {
+				ops = append(ops, "deterministic-compaction")
+				compactionSegment(step, op)
+				auditAt(step, op, 0)
+			}
+			if step == 5000 {
+				ops = append(ops, "deterministic-exhaustion")
+				exhaustQueue(step, op)
+				auditAt(step, op, 0)
+			}
 			switch op {
 			case 0:
 				ops = append(ops, "enqueue")
@@ -347,16 +457,33 @@ func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
 				ops = append(ops, "evict")
 				q.evictOldestForensic(func() {})
 			case 2:
-				ops = append(ops, "handover")
-				q.popForensic()
+				ops = append(ops, "handover-pop")
+				// queue -> pending: ownership transfers to the
+				// pending holder, the ledger total must not move.
+				if _, charge, ok := q.popForensicWithCharge(); ok {
+					inFlight = append(inFlight, charge)
+				}
 			case 3:
-				ops = append(ops, "close")
-				q.drain()
+				ops = append(ops, "handover-complete")
+				// pending -> in-flight -> delivered: the held
+				// charge is released only at delivery completion.
+				if len(inFlight) > 0 {
+					agentForensicBudget.transfer(forensicQueueClass, inFlight[0])
+					agentForensicBudget.release(forensicQueueClass, inFlight[0])
+					inFlight = inFlight[1:]
+				}
 			case 4:
 				ops = append(ops, "rollover")
-				q.mu.Lock()
-				q.observeWindowLocked(testBase.Add(time.Duration(step%20) * windowSize))
-				q.mu.Unlock()
+				// Real Collector rollover with live sessions
+				// carried: no session is added or deleted here,
+				// so coverage must continue uninterrupted.
+				win = win.Add(windowSize)
+				col.reset(win, win)
+				for _, s := range live {
+					if _, ok := col.forensicSessions.Get(s); !ok {
+						fail(step, op, "live session lost across Collector rollover")
+					}
+				}
 			case 5:
 				ops = append(ops, "degrade")
 				degrader = NewCollector(nil, nil, int(seed))
@@ -373,74 +500,32 @@ func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
 				agentForensicBudget.release(forensicCountsClass, leave)
 			case 6:
 				ops = append(ops, "compact")
-				compactor.releaseForensicSessions()
-				oldTable := newSessionOpenTable[*forensicSessionState](64)
-				oldCost := oldTable.Cost()
-				if !agentForensicBudget.reserve(forensicSessionClass, oldCost) {
-					fail(step, op, "failed to reserve oversized session table")
-				}
-				agentForensicBudget.commit(forensicSessionClass, oldCost)
-				compactor.forensicSessions = oldTable
-				compactor.forensicSessionMapCharge = oldCost
-				compactor.forensicSessionCapacity = oldTable.Capacity()
-				sessions := make([]*Session, 8)
-				for i := range sessions {
-					sessions[i] = &Session{}
-					if compactor.addForensicSession(sessions[i]) == nil {
-						fail(step, op, "failed to register session before compaction")
-					}
-				}
-				for i := len(sessions) - 1; i >= 0; i-- {
-					compactor.releaseForensicSession(sessions[i])
-				}
-				beforeCapacity := compactor.forensicSessions.Capacity()
-				beforeCost := compactor.forensicSessions.Cost()
-				if compactor.forensicSessions.Len() != 0 || beforeCapacity <= max(2*compactor.forensicSessions.Len(), 8) {
-					fail(step, op, fmt.Sprintf("session table did not exceed the compaction trigger after deletion: live=%d capacity=%d",
-						compactor.forensicSessions.Len(), beforeCapacity))
-				}
-				if !compactor.compactForensicSessions() {
-					fail(step, op, "production session compaction failed")
-				}
-				if after := compactor.forensicSessions.Capacity(); after >= beforeCapacity ||
-					compactor.forensicSessions.Cost() >= beforeCost {
-					fail(step, op, fmt.Sprintf("session table did not compact: capacity=%d->%d cost=%d->%d",
-						beforeCapacity, compactor.forensicSessions.Capacity(), beforeCost, compactor.forensicSessions.Cost()))
-				}
+				compactionSegment(step, op)
 			case 7:
 				ops = append(ops, "growth-failure")
-				q.drain()
-				q.mu.Lock()
-				q.ensureScheduleTablesLocked()
-				q.mu.Unlock()
-				_, classes := agentForensicBudget.snapshot()
-				leave := forensicQueueBudget - classes[forensicQueueClass]
-				if leave <= 0 || !agentForensicBudget.reserve(forensicQueueClass, leave) {
-					fail(step, op, "failed to reserve remaining queue budget")
-				}
-				probe := ForensicReport{NodeID: 1, Start: testBase, Rows: []ForensicRow{{UserID: step}}}
-				dropped := 0
-				q.enqueueForensic(probe, time.Now(), func() { dropped++ })
-				if dropped != 1 || q.len() != 0 {
-					agentForensicBudget.release(forensicQueueClass, leave)
-					fail(step, op, fmt.Sprintf("exhausted enqueue was not rejected: dropped=%d queued=%d", dropped, q.len()))
-				}
-				auditAt(step, op, leave)
-				agentForensicBudget.release(forensicQueueClass, leave)
-				auditAt(step, op, 0)
-				q.enqueueForensic(probe, time.Now(), func() { dropped++ })
-				if dropped != 1 || q.len() != 1 {
-					fail(step, op, fmt.Sprintf("identical enqueue did not recover: dropped=%d queued=%d", dropped, q.len()))
-				}
-			default:
+				exhaustQueue(step, op)
+			case 8:
 				ops = append(ops, "shutdown-cleanup")
 				q.drain()
+				for _, charge := range inFlight {
+					agentForensicBudget.release(forensicQueueClass, charge)
+				}
+				inFlight = inFlight[:0]
+			default:
+				ops = append(ops, "enqueue-wide")
+				q.enqueueForensic(ForensicReport{NodeID: r.Intn(8) + 1, Start: testBase.Add(time.Duration(step%20) * windowSize), Rows: []ForensicRow{{UserID: step % 16}, {UserID: (step + 1) % 16}}}, time.Now(), func() {})
 			}
-
 			auditAt(step, op, 0)
 		}
 		q.drain()
-		compactor.releaseForensicSessions()
+		for _, charge := range inFlight {
+			agentForensicBudget.release(forensicQueueClass, charge)
+		}
+		col.releaseForensicSessions()
+		if total, _ := agentForensicBudget.snapshot(); total != 0 {
+			t.Fatalf("seed=%d cleanup left ledger charge=%d", seed, total)
+		}
+		agentForensicBudget.resetForTest()
 	}
 }
 

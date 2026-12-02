@@ -101,7 +101,6 @@ func TestRDRework_PERS_T2_RealAccumulationCleanRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch.AuthorizeFirstInitialization()
 	if err := ch.writeForensicState(forensicStateFile{Value: 10, Seq: 3, CleanShutdown: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -333,9 +332,8 @@ func TestRDRework_PERS_T11_LateCompletionNeverRetroactive(t *testing.T) {
 	gate := make(chan struct{})
 	var calls atomic.Int32
 	ch.forensicPersistFn = func() error {
-		if calls.Add(1) > 1 {
-			<-gate // final persist blocks past the exit budget
-		}
+		calls.Add(1)
+		<-gate // final persist blocks past the exit budget
 		return nil
 	}
 	ch.forensicExitBudget = 200 * time.Millisecond
@@ -402,17 +400,17 @@ func TestRDRework_PERS_T12_HistoricalComponentSurvivesCleanCycle(t *testing.T) {
 	rdWaitFor(t, "B ACTIVE", func() bool { return b.currentSubsystemState() == SubsystemActive })
 	cancel()
 	<-done
+	raw, _ := os.ReadFile(b.forensicState)
+	state, ok := parseForensicStateFile(raw)
+	if !ok || !state.CleanShutdown || !state.CounterBaseUnverified {
+		t.Fatalf("lineage=%+v ok=%v, want clean=true with historical component preserved", state, ok)
+	}
 	c, err := NewChannel("https://panel.example.invalid", "token", dir, 208)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !c.historicalUnverified {
 		t.Fatal("C lost the historical component after B's clean exit")
-	}
-	raw, _ := os.ReadFile(c.forensicState)
-	state, ok := parseForensicStateFile(raw)
-	if !ok || !state.CleanShutdown || !state.CounterBaseUnverified {
-		t.Fatalf("lineage=%+v ok=%v, want clean=true with historical component preserved", state, ok)
 	}
 }
 
@@ -540,16 +538,28 @@ func TestRDRework_LIFE_L3_DrainingRefusesRealAllocation(t *testing.T) {
 	if sessions != 0 || users != 0 {
 		t.Fatalf("DRAINING allocated forensic state: sessions=%d sketches=%d", sessions, users)
 	}
-	// INIT admits: it is the pre-Run state of a freshly constructed
-	// channel, and production tracked connections open/close before Run
-	// starts; the frozen manifest scopes rejection to DRAINING (L3) and
-	// STOPPED (L8), not INIT.
-	ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 210)
+	// ACTIVE-only admission (frozen spec section 2.2, RD-REWORK
+	// completion item 4): construction completes the startup dirty
+	// mark synchronously, so a channel with a usable lineage is
+	// ACTIVE before any producer connects, and real allocation
+	// through Collector.Open is admitted.
+	dirA := t.TempDir()
+	seed, err := NewChannel("https://panel.example.invalid", "token", dirA, 210)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.writeForensicState(forensicStateFile{Value: 0, Seq: 0, CleanShutdown: true}); err != nil {
+		t.Fatal(err)
+	}
+	ch2, err := NewChannel("https://panel.example.invalid", "token", dirA, 210)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ch2.queue.drain()
 	defer ch2.forensicQueue.drain()
+	if got := ch2.currentSubsystemState(); got != SubsystemActive {
+		t.Fatalf("constructed channel state=%s, want ACTIVE after synchronous dirty mark", got)
+	}
 	c2 := NewCollector(ch2, testTable(t), 42)
 	c2.SetGeneration(&generation)
 	c2.open(testBase, 1001, src, dst, false, 443)
@@ -560,12 +570,47 @@ func TestRDRework_LIFE_L3_DrainingRefusesRealAllocation(t *testing.T) {
 	}
 	c2.mu.Unlock()
 	if users2 == 0 {
-		t.Fatal("INIT (pre-Run) channel refused forensic collection")
+		t.Fatal("ACTIVE constructed channel refused forensic collection")
 	}
 	c2.mu.Lock()
 	c2.releaseForensicUsers()
 	c2.releaseForensicSessions()
 	c2.mu.Unlock()
+	// Dirty-mark failure at construction: the lineage path is a
+	// directory, so the state can neither be loaded nor persisted.
+	// The channel must be DEGRADED_DISABLED from construction and
+	// refuse real forensic allocation while M1 still opens.
+	dirB := t.TempDir()
+	if err := os.Mkdir(dirB+"/diag-forensic-dropped-211", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ch3, err := NewChannel("https://panel.example.invalid", "token", dirB, 211)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch3.queue.drain()
+	defer ch3.forensicQueue.drain()
+	if got := ch3.currentSubsystemState(); got != SubsystemDegradedDisabled {
+		t.Fatalf("dirty-failed construction state=%s, want DEGRADED_DISABLED", got)
+	}
+	c3 := NewCollector(ch3, testTable(t), 42)
+	c3.SetGeneration(&generation)
+	s3 := c3.open(testBase, 1001, src, dst, false, 443)
+	if s3 == nil {
+		t.Fatal("M1 session must still open while LOG-2 is degraded")
+	}
+	c3.mu.Lock()
+	sessions3, users3 := 0, 0
+	if c3.forensicSessions != nil {
+		sessions3 = c3.forensicSessions.Len()
+	}
+	if c3.forensicUsers != nil {
+		users3 = c3.forensicUsers.Len()
+	}
+	c3.mu.Unlock()
+	if sessions3 != 0 || users3 != 0 {
+		t.Fatalf("DEGRADED construction allocated forensic state: sessions=%d sketches=%d", sessions3, users3)
+	}
 }
 
 // LIFE-L5: sealed-shard set reconciliation through real seal/pop/drain.
@@ -1159,3 +1204,120 @@ func TestRDRework_BUD_T2_ConcurrentOwnershipHardCap(t *testing.T) {
 	}
 }
 
+// BUD-T3 (RD-REWORK completion item 3): B09/B10/B11 are fully charged,
+// not exempted as fixed small constants. Construction-point channels
+// (persist request, wake, owner ACK, stateLog) are RESERVEd before
+// they are made; the state snapshot/JSON write buffer (B09/B10) and
+// the state-file parse temporary map (B10) are RESERVEd at their use
+// points and RELEASEd afterwards; a failed RESERVE fails the
+// operation instead of leaving a charge=0 object alive.
+func TestRDRework_BUD_T3_CategoryCoverageCharged(t *testing.T) {
+	resetA3TestLedger(t)
+	dir := t.TempDir()
+	seed, err := NewChannel("https://panel.example.invalid", "token", dir, 220)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seed.writeForensicState(forensicStateFile{Value: 0, Seq: 0, CleanShutdown: true}); err != nil {
+		t.Fatal(err)
+	}
+	seed.queue.drain()
+	seed.forensicQueue.drain()
+	seed.releaseForensicControlCharge()
+	agentForensicBudget.resetForTest()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 220)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch.queue.drain()
+	defer ch.forensicQueue.drain()
+	if ch.forensicControlCharge <= 0 {
+		t.Fatal("B09/B11 construction channels were not charged")
+	}
+	total, classes := agentForensicBudget.snapshot()
+	queueCharge := ch.queue.forensicNodeMapCharge + ch.queue.forensicAuxCharge +
+		ch.forensicQueue.forensicNodeMapCharge + ch.forensicQueue.forensicAuxCharge
+	if total != queueCharge+ch.forensicControlCharge {
+		t.Fatalf("ledger total=%d, want queue charges %d + control charge %d", total, queueCharge, ch.forensicControlCharge)
+	}
+	if classes[forensicBufferClass] != ch.forensicControlCharge {
+		t.Fatalf("buffer class=%d, want exactly the B09/B11 control charge %d (temporary charges must have settled)", classes[forensicBufferClass], ch.forensicControlCharge)
+	}
+	// Temporary B09/B10 charges settle back to zero after each use.
+	before, _ := agentForensicBudget.snapshot()
+	if err := ch.writeForensicState(forensicStateFile{Value: 1, Seq: 1, CleanShutdown: false}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(ch.forensicState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := parseForensicStateFile(raw); !ok {
+		t.Fatal("written state did not parse")
+	}
+	if after, _ := agentForensicBudget.snapshot(); after != before {
+		t.Fatalf("temporary write/parse charges did not settle: before=%d after=%d", before, after)
+	}
+	// With the buffer class exhausted, the write and the parse must
+	// fail rather than allocate uncharged.
+	_, classes = agentForensicBudget.snapshot()
+	leave := forensicBufferBudget - classes[forensicBufferClass]
+	if leave <= 0 || !agentForensicBudget.reserve(forensicBufferClass, leave) {
+		t.Fatal("failed to exhaust the buffer class")
+	}
+	if err := ch.writeForensicState(forensicStateFile{Value: 2, Seq: 2, CleanShutdown: false}); err == nil {
+		t.Fatal("state write succeeded with an exhausted B09/B10 buffer budget")
+	}
+	if _, ok := parseForensicStateFile(raw); ok {
+		t.Fatal("state parse succeeded with an exhausted B10 budget")
+	}
+	agentForensicBudget.release(forensicBufferClass, leave)
+	if err := ch.writeForensicState(forensicStateFile{Value: 2, Seq: 2, CleanShutdown: false}); err != nil {
+		t.Fatalf("state write did not recover after budget release: %v", err)
+	}
+}
+
+// F5-T3 (strengthened): when the compaction RESERVE fails at a real
+// Collector rollover, the old structure, the ledger and every live
+// session remain exactly as they were.
+func TestRDRework_F5_T3_CompactionReserveFailureKeepsLedgerAndSessions(t *testing.T) {
+	resetA3TestLedger(t)
+	c, _ := testCollector(t)
+	table := newSessionOpenTable[*forensicSessionState](64)
+	cost := table.Cost()
+	if !agentForensicBudget.reserve(forensicSessionClass, cost) {
+		t.Fatal("failed to reserve session table")
+	}
+	agentForensicBudget.commit(forensicSessionClass, cost)
+	c.forensicSessions = table
+	c.forensicSessionMapCharge = cost
+	c.forensicSessionCapacity = table.Capacity()
+	var live []*Session
+	for i := 0; i < 3; i++ {
+		s := &Session{}
+		if c.addForensicSession(s) == nil {
+			t.Fatal("failed to register live session")
+		}
+		live = append(live, s)
+	}
+	_, classes := agentForensicBudget.snapshot()
+	leave := forensicSessionBudget - classes[forensicSessionClass]
+	if leave <= 0 || !agentForensicBudget.reserve(forensicSessionClass, leave) {
+		t.Fatal("failed to exhaust the session budget")
+	}
+	before, _ := agentForensicBudget.snapshot()
+	c.reset(testBase.Add(windowSize), testBase.Add(windowSize))
+	if c.forensicSessionCapacity != 64 {
+		t.Fatalf("capacity changed on failed compaction: %d, want 64", c.forensicSessionCapacity)
+	}
+	if after, _ := agentForensicBudget.snapshot(); after != before {
+		t.Fatalf("ledger changed on failed compaction: before=%d after=%d", before, after)
+	}
+	for i, s := range live {
+		if _, ok := c.forensicSessions.Get(s); !ok {
+			t.Fatalf("live session %d lost on failed compaction", i)
+		}
+	}
+	agentForensicBudget.release(forensicSessionClass, leave)
+	c.releaseForensicSessions()
+}

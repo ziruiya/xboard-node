@@ -15,7 +15,16 @@ forensicSession      session sidecar struct plus map entry/header/bucket high-wa
 forensicQueue        both M1 and forensic reportQueue backing arrays at capacity;
                      growth reserves old plus new backing arrays; pending reports
                      include their encoded/struct and pending row charges
-forensicBuffer       seal row buffer and JSON/marshal staging charges
+forensicBuffer       seal row buffer and JSON/marshal staging charges;
+                     B09 persistence channels (persist-request, wake and
+                     per-request ACK channels, charged cap x element size
+                     at their construction points), the state snapshot and
+                     JSON write buffer (use-point RESERVE/RELEASE), B10
+                     growth/compaction/migration temporary space including
+                     the state-file parse temporary map (use-point
+                     RESERVE/RELEASE), and B11 fixed control state
+                     including the stateLog lifecycle channel (charged at
+                     construction in NewChannel)
 
 The global ceiling remains ForensicMemoryBudget (16 MiB); class caps in
 forensicBudgetCaps are advisory class partitions and never raise the ceiling.
