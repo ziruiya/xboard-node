@@ -186,7 +186,9 @@ func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 			return nil
 		}
 		c.forensicSessionMapCharge = forensicSessionMapBaseCharge
-		c.forensicSessions = make(map[*Session]*forensicSessionState)
+		c.forensicSessionCapacity = 8
+		c.forensicSessions = make(map[*Session]*forensicSessionState, c.forensicSessionCapacity)
+		agentForensicBudget.commit(forensicSessionClass, forensicSessionMapBaseCharge)
 	}
 	if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
 		if len(c.forensicSessions) == 0 {
@@ -199,6 +201,7 @@ func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 	state := new(forensicSessionState)
 	c.forensicSessions[s] = state
 	c.forensicSessionEntryCharge += forensicSessionCharge()
+	agentForensicBudget.commit(forensicSessionClass, forensicSessionCharge())
 	return state
 }
 
@@ -234,22 +237,51 @@ func (c *Collector) reserveForensicSessionLedger() {
 	if len(c.forensicSessions) == 0 {
 		return
 	}
-	if c.forensicSessionMapCharge == 0 {
-		if agentForensicBudget.reserve(forensicSessionClass, forensicSessionMapBaseCharge) {
-			c.forensicSessionMapCharge = forensicSessionMapBaseCharge
-		} else {
-			c.forensicSessions = nil
-			c.forensicSessionEntryCharge = 0
-			return
-		}
+	// live sessions inherited across rollover remain charged; no reserve
+	// or re-charge occurs.  reserve was obtained by addForensicSession.
+}
+
+// compactForensicSessions executes capacity ownership migration at rollover:
+// reserve next capacity, copy live objects, then release old ownership.
+func (c *Collector) compactForensicSessions() bool {
+	live := len(c.forensicSessions)
+	floor := 8
+	if c.forensicSessionCapacity <= live || c.forensicSessionCapacity <= max(8, 2*live) {
+		return true
 	}
-	for s := range c.forensicSessions {
-		if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
-			delete(c.forensicSessions, s)
-			continue
-		}
-		c.forensicSessionEntryCharge += forensicSessionCharge()
+	next := floor
+	for next < live {
+		next *= 2
 	}
+	oldCharge := c.forensicSessionMapCharge
+	oldEntryCharge := c.forensicSessionEntryCharge
+	newEntryCharge := live * forensicSessionCharge()
+	newCharge := forensicSessionMapBaseCharge
+	if !agentForensicBudget.reserve(forensicSessionClass, newCharge) {
+		return false
+	}
+	agentForensicBudget.commit(forensicSessionClass, newCharge)
+	if newEntryCharge > 0 {
+		if !agentForensicBudget.reserve(forensicSessionClass, newEntryCharge) {
+			agentForensicBudget.release(forensicSessionClass, newCharge)
+			c.forensicSessionMapCharge = oldCharge
+			return false
+		}
+		agentForensicBudget.commit(forensicSessionClass, newEntryCharge)
+	}
+	migrated := make(map[*Session]*forensicSessionState, next)
+	for s, state := range c.forensicSessions {
+		migrated[s] = state
+	}
+	c.forensicSessions = migrated
+	c.forensicSessionCapacity = next
+	agentForensicBudget.release(forensicSessionClass, oldCharge)
+	if oldEntryCharge > 0 {
+		agentForensicBudget.release(forensicSessionClass, oldEntryCharge)
+	}
+	c.forensicSessionMapCharge = newCharge
+	c.forensicSessionEntryCharge = newEntryCharge
+	return true
 }
 
 func incrementTaxonomy(dialFail, policyClose, establishedClose *uint64, reason CloseReason) {

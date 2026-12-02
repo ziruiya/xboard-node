@@ -57,18 +57,18 @@ func (c *Channel) dropForensic() {
 	for {
 		previous := c.forensicDrops.Load()
 		if previous == maxCounter || c.forensicDrops.CompareAndSwap(previous, previous+1) {
+			c.persistenceMu.Lock()
 			if c.forensicPersistSignal != nil {
-				c.persistenceMu.Lock()
 				c.forensicSeq++
 				request := forensicPersistRequest{
 					seq: c.forensicSeq, value: previous + 1,
 				}
-				c.persistenceMu.Unlock()
 				select {
 				case c.forensicPersistSignal <- request:
 				default:
 				}
 			}
+			c.persistenceMu.Unlock()
 			return
 		}
 	}
@@ -224,14 +224,8 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	if q.pos == nil {
 		q.pos = make(map[int]int)
 	}
-	q.observeWindowLocked(r.Start)
-	if _, ok := q.pos[r.NodeID]; !ok {
-		q.pos[r.NodeID] = len(q.order)
-		q.order = append(q.order, r.NodeID)
-	}
 	if q.nodes == nil {
 		q.nodes = make(map[int]time.Time)
-		q.pos = make(map[int]int)
 	}
 	q.observeWindowLocked(r.Start)
 	q.nodes[r.NodeID] = now
@@ -356,7 +350,8 @@ func (q *reportQueue) fairEvictionIndexLocked() int {
 			continue
 		}
 		rank := q.rank(node)
-		if victimRank < 0 || rank > victimRank {
+		if victimRank < 0 || rank > victimRank ||
+			(rank == victimRank && node < victimNode) {
 			victimNode, victimRank = node, rank
 		}
 	}
@@ -431,16 +426,13 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		len(r.Rows)*int(unsafe.Sizeof(ForensicRow{}))
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.items) == cap(q.items) && cap(q.items) >= q.maxReports {
-		idx := q.fairEvictionIndexLocked()
-		if idx < 0 {
-			onDrop()
-			return
-		}
-		q.bytes -= q.items[idx].size
-		agentForensicBudget.release(forensicQueueClass, q.items[idx].budgetBytes)
-		q.removeAt(idx)
-		onDrop()
+	q.observeWindowLocked(r.Start)
+	if q.pos == nil {
+		q.pos = make(map[int]int)
+	}
+	if _, ok := q.pos[r.NodeID]; !ok {
+		q.pos[r.NodeID] = len(q.order)
+		q.order = append(q.order, r.NodeID)
 	}
 	growing := false
 	nextCap := cap(q.items)
@@ -481,6 +473,7 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		onDrop()
 		return
 	}
+	agentForensicBudget.commit(forensicQueueClass, budgetBytes)
 	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes})
 	q.bytes += size
 	if q.forensicNodeCounts == nil {
@@ -488,12 +481,14 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	}
 	if q.forensicNodeCounts[r.NodeID] == 0 {
 		if !agentForensicBudget.reserve(forensicQueueClass, forensicMapEntryCharge) {
+			q.items[len(q.items)-1] = queuedReport{}
 			q.items = q.items[:len(q.items)-1]
 			q.bytes -= size
 			agentForensicBudget.release(forensicQueueClass, budgetBytes)
 			onDrop()
 			return
 		}
+		agentForensicBudget.commit(forensicQueueClass, forensicMapEntryCharge)
 		q.forensicNodeMapCharge += forensicMapEntryCharge
 	}
 	q.forensicNodeCounts[r.NodeID]++
@@ -520,6 +515,10 @@ func (q *reportQueue) popForensic() (*ForensicReport, bool) {
 	r, size, ok := q.popForensicWithCharge()
 	if ok {
 		agentForensicBudget.release(forensicQueueClass, size)
+		if len(q.forensicNodeCounts) == 0 && q.forensicNodeMapCharge > 0 {
+			agentForensicBudget.release(forensicQueueClass, q.forensicNodeMapCharge)
+			q.forensicNodeMapCharge = 0
+		}
 	}
 	return r, ok
 }
@@ -532,7 +531,15 @@ func (q *reportQueue) popForensicWithCharge() (*ForensicReport, int, bool) {
 			r := item.forensic
 			q.bytes -= item.size
 			size := item.budgetBytes
-			q.removeAt(i)
+			node := r.NodeID
+			if q.forensicNodeCounts[node] <= 1 {
+				delete(q.forensicNodeCounts, node)
+			} else {
+				q.forensicNodeCounts[node]--
+			}
+			copy(q.items[i:], q.items[i+1:])
+			q.items[len(q.items)-1] = queuedReport{}
+			q.items = q.items[:len(q.items)-1]
 			return r, size, true
 		}
 	}
@@ -566,8 +573,22 @@ func (q *reportQueue) drain() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	n := len(q.items)
+	hasForensic := false
+	for _, item := range q.items {
+		if item.forensic != nil {
+			hasForensic = true
+			break
+		}
+	}
+	if hasForensic && q.forensicItemsCharge == 0 && cap(q.items) > 0 {
+		fallbackCharge := cap(q.items) * int(unsafe.Sizeof(queuedReport{}))
+		agentForensicBudget.release(forensicQueueClass, fallbackCharge)
+	}
 	for _, item := range q.items {
 		agentForensicBudget.release(forensicQueueClass, item.budgetBytes)
+	}
+	for i := range q.items {
+		q.items[i] = queuedReport{}
 	}
 	q.items = nil
 	q.bytes = 0
@@ -987,6 +1008,26 @@ func (c *Channel) enqueueForensic(r ForensicReport) {
 	c.evictForensicForM1(0, 0)
 }
 
+// observeForensicWindow closes the seal/forensic window loop: observation and
+// stable node registration happen before any admission decision.
+func (c *Channel) observeForensicWindow(start time.Time, node int) {
+	c.queueMu.Lock()
+	defer c.queueMu.Unlock()
+	if c.forensicQueue == nil {
+		c.forensicQueue = newReportQueue()
+	}
+	c.forensicQueue.mu.Lock()
+	c.forensicQueue.observeWindowLocked(start)
+	if c.forensicQueue.pos == nil {
+		c.forensicQueue.pos = make(map[int]int)
+	}
+	if _, ok := c.forensicQueue.pos[node]; !ok {
+		c.forensicQueue.pos[node] = len(c.forensicQueue.order)
+		c.forensicQueue.order = append(c.forensicQueue.order, node)
+	}
+	c.forensicQueue.mu.Unlock()
+}
+
 func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
 	if c.forensicQueue == nil {
 		return
@@ -1014,7 +1055,9 @@ func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
 func (c *Channel) Run(ctx context.Context) {
 	defer c.client.CloseIdleConnections()
 	if c.forensicPersistSignal == nil {
+		c.persistenceMu.Lock()
 		c.forensicPersistSignal = make(chan forensicPersistRequest, 16)
+		c.persistenceMu.Unlock()
 	}
 	c.startForensicOwner()
 	if c.forensicPersistenceDegraded.Load() && !c.firstLineageAuth {
@@ -1098,30 +1141,49 @@ func (c *Channel) Run(ctx context.Context) {
 		select {
 		case c.forensicPersistSignal <- finalRequest:
 		case <-deadline.C:
+			c.ownerMu.Lock()
 			c.ownerExitResult = ExitOwnerUnjoined
+			c.ownerMu.Unlock()
 		}
-		if c.ownerExitResult == "" {
+		c.ownerMu.Lock()
+		ownerResult := c.ownerExitResult
+		c.ownerMu.Unlock()
+		if ownerResult == "" {
 			select {
 			case ack := <-finalAck:
 				ackSuccess = ack.Seq == finalSeq && ack.Value == finalValue && ack.Clean
 			case <-deadline.C:
+				c.ownerMu.Lock()
 				c.ownerExitResult = ExitOwnerUnjoined
+				c.ownerMu.Unlock()
 			}
 			if ackSuccess {
 				select {
 				case <-c.ownerExited:
+					c.ownerMu.Lock()
 					c.ownerExitResult = ExitCleanStop
+					c.ownerMu.Unlock()
 					c.setSubsystemState(SubsystemStopped)
 				case <-deadline.C:
+					c.ownerMu.Lock()
 					c.ownerExitResult = ExitOwnerUnjoined
+					c.ownerMu.Unlock()
 				}
-			} else if c.ownerExitResult == "" {
-				c.ownerExitResult = ExitUncleanStop
+			} else {
+				c.ownerMu.Lock()
+				ownerResult = c.ownerExitResult
+				if ownerResult == "" {
+					c.ownerExitResult = ExitUncleanStop
+				}
+				c.ownerMu.Unlock()
 			}
 		}
-		if c.ownerExitResult == ExitOwnerUnjoined {
+		c.ownerMu.Lock()
+		ownerResult = c.ownerExitResult
+		c.ownerMu.Unlock()
+		if ownerResult == ExitOwnerUnjoined {
 			c.setSubsystemState(SubsystemStoppedUnclean)
-		} else if c.ownerExitResult == ExitUncleanStop {
+		} else if ownerResult == ExitUncleanStop {
 			c.setSubsystemState(SubsystemStoppedUnclean)
 		}
 		c.logSubsystemState()

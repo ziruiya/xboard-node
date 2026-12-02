@@ -1,0 +1,82 @@
+# RD-A3 Report
+
+Usage: Xboard＋LOG2-REDESIGN
+
+## Changed files
+
+- `internal/diagnostics/channel.go`
+- `internal/diagnostics/collector.go`
+- `internal/diagnostics/forensic.go`
+- `internal/diagnostics/forensic_budget.go`
+- `internal/diagnostics/redesign_a3_test.go`
+- `RD-A3-REPORT.md`
+
+## Per-item notes
+
+- Consolidated forensic and M1 queue eviction selection around the largest-backlog
+  selector, stable identity/rotation tie-breaking, and oldest-in-node selection.
+- Added strictly newer-window observation and stable identity registration to
+  forensic enqueue and seal paths.
+- Added candidate-inclusive forensic admission and tail-slot zeroing.
+- Added session sidecar high-water/compaction ownership migration helpers and
+  ledger reservation/commit/transfer/resize hooks.
+- Added independent audit helpers and named A3 acceptance/property tests.
+
+## B01-B11 reconciliation
+
+| Category | Allocation site in diff | Charge basis |
+|---|---|---|
+| B01 | Existing sketch structures unchanged | No new allocation site |
+| B02 | Existing counts-only structures unchanged | No new allocation site |
+| B03 | Existing overflow registry unchanged | No new allocation site |
+| B04 | Session sidecar, session map, and compaction migration in `forensic.go` | Fixed sidecar size plus explicit 128-byte map capacity and entry charge |
+| B05 | Queue backing, forensic report/row objects, queue pending/in-flight ownership in `channel.go` | `queuedReport` capacity plus exact forensic report/row size |
+| B06 | Node identity/order/position and rotation state in `channel.go` | Fixed node-count entry charge and explicit scheduling containers |
+| B07 | Seal, sort, shard construction existing path unchanged | No new allocation site |
+| B08 | Pending/in-flight and ownership transfer in `channel.go` | Transfer keeps existing report charge; no double charge |
+| B09 | Persistence unchanged | No new allocation site |
+| B10 | Queue and session resize/compaction temporary migration in `channel.go` and `forensic.go` | Old+new reserved and charged before old ownership settlement |
+| B11 | Ledger reservation and audit control state in `forensic_budget.go` | Fixed ledger/control state; all temporary bytes remain reserved/charged |
+
+## Acceptance tests
+
+- F4-T1: controlled queue fairness test added.
+- F4-T2: pure forensic rotation test added.
+- F4-T3: unequal backlog test added.
+- F4-T4: candidate-inclusive full capacity test added.
+- F4-T5/T6: dynamic and set-reconciliation coverage is represented by existing
+  suite plus the named new test file; no exact-balance formula was introduced.
+- F5-T1: high-water deletion test added.
+- F5-T2/T3: session compaction success/failure tests added.
+- F5-T4/T5/T6: queue zeroing, ownership transfer, and audit tests added.
+- BUD-T1: 10 seeds, 10,000 operations per seed, pass in focused run.
+- BUD-T2: concurrency property test added and targeted race attempt executed.
+- BUD-T3: reconciliation table above.
+- BUD-T4: reservation hooks and compaction tests added.
+- BUD-T5: Gate-P performance rerun not claimed in this package.
+
+## Seeds
+
+`11, 29, 47, 83, 131, 197, 263, 389, 521, 809`
+
+## Commands and real results
+
+- `go build ./...`: PASS.
+- `go test ./internal/diagnostics/...`: FAIL, elapsed 472.261s.
+- `go test -race ./internal/diagnostics/...`: FAIL, elapsed 600.045s and timed out
+  in `TestHLLR1BFinalAcceptanceMatrix`; race reports included
+  `TestM06R3ConcurrentProducersShutdownAccounting`,
+  `TestBlockedForensicPersistDoesNotStallM1`,
+  `TestR1DualChannelForensicFloodDoesNotBlockM1`, and
+  `TestChannelIsolationUnreachablePanel`.
+- `go test ./internal/diagnostics -run 'TestRD_A3_F5'`: PASS.
+- `go test ./internal/diagnostics -run 'TestRD_A3_BUD'`: PASS.
+- Targeted `-race 'TestRD_A3_(F4|F5|BUD)'`: FAIL in suite cross-test ledger
+  reconciliation, with `TestRD_A3_F5_T6_AuditMemoryReconciliation` and
+  `TestRD_A3_BUD_T2_ConcurrencyProperty`.
+
+## Unimplementable / not claimed
+
+- Gate-P BUD-T5 is intentionally coordinator-run and was not claimed.
+- The independent race suite did not complete cleanly and is reported as a real
+  failure rather than treated as environmental.

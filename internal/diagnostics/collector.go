@@ -82,6 +82,7 @@ type Collector struct {
 	forensicSessions                  map[*Session]*forensicSessionState
 	forensicSessionMapCharge          int
 	forensicSessionEntryCharge        int
+	forensicSessionCapacity           int
 	carriedDomainUnattributedSessions uint64
 	domainTargetSessions              uint64
 	windowState                       WindowState
@@ -202,6 +203,7 @@ func (c *Collector) advance(now time.Time) {
 func (c *Collector) reset(start, since time.Time) {
 	c.releaseForensicUsers()
 	c.releaseForensicSessionLedger()
+	c.compactForensicSessions()
 	c.start, c.since, c.last = start, since, since
 	c.windowState = WindowOpen
 	c.users = make(map[int]*userWindow)
@@ -612,6 +614,7 @@ func (c *Collector) sealForensic() {
 		c.windowState = WindowAbandoned
 		return
 	}
+	c.channel.observeForensicWindow(c.start, c.node)
 	rowCount := len(c.forensicUsers) + len(c.forensicCounts)
 	bufferCharge := rowCount*(2*int(unsafe.Sizeof(ForensicRow{}))+64) + 512
 	if !agentForensicBudget.reserve(forensicBufferClass, bufferCharge) {

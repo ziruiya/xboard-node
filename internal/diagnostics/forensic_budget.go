@@ -23,6 +23,7 @@ forensicBudgetCaps are advisory class partitions and never raise the ceiling.
 
 import (
 	"sync"
+	"unsafe"
 )
 
 const (
@@ -59,8 +60,9 @@ var forensicBudgetCaps = [forensicBudgetClassCount]int{
 }
 
 type forensicBudgetLedger struct {
-	mu   sync.Mutex
-	used [forensicBudgetClassCount]int
+	mu       sync.Mutex
+	used     [forensicBudgetClassCount]int
+	reserved [forensicBudgetClassCount]int
 }
 
 var agentForensicBudget forensicBudgetLedger
@@ -79,6 +81,7 @@ func (b *forensicBudgetLedger) reserve(class forensicBudgetClass, size int) bool
 		return false
 	}
 	b.used[class] += size
+	b.reserved[class] += size
 	return true
 }
 
@@ -92,6 +95,72 @@ func (b *forensicBudgetLedger) release(class forensicBudgetClass, size int) {
 		panic("diagnostics: forensic memory budget underflow")
 	}
 	b.used[class] -= size
+	if b.reserved[class] >= size {
+		b.reserved[class] -= size
+	}
+}
+
+// commit converts a reservation into allocated ownership.  It does not change
+// the ledger occupancy; it only changes the audit category from reserved to
+// allocated-and-owned.
+func (b *forensicBudgetLedger) commit(class forensicBudgetClass, size int) bool {
+	if size <= 0 || class >= forensicBudgetClassCount {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.reserved[class] < size {
+		return false
+	}
+	b.reserved[class] -= size
+	return true
+}
+
+func (b *forensicBudgetLedger) abort(class forensicBudgetClass, size int) {
+	b.release(class, size)
+}
+
+// transfer changes ownership without changing ledger occupancy.
+func (b *forensicBudgetLedger) transfer(class forensicBudgetClass, size int) {
+	if size <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// The object remains allocated; this hook is intentionally a consistency
+	// marker for ownership transfer and must not add or remove charge.
+}
+
+// resize protects old+new capacity: the caller reserves the replacement
+// before invoking resize, migrates live objects, and only then settles old.
+func (b *forensicBudgetLedger) resize(class forensicBudgetClass, oldCharge, newCharge int) bool {
+	if oldCharge < 0 || newCharge < 0 || class >= forensicBudgetClassCount {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if oldCharge > b.used[class] {
+		return false
+	}
+	if newCharge > forensicBudgetCaps[class] {
+		return false
+	}
+	total := newCharge
+	for i, used := range b.used {
+		if i == int(class) {
+			total += used - oldCharge
+		} else {
+			total += used
+		}
+	}
+	if total > ForensicMemoryBudget {
+		return false
+	}
+	b.used[class] = b.used[class] - oldCharge + newCharge
+	if b.reserved[class] >= newCharge {
+		b.reserved[class] -= newCharge
+	}
+	return true
 }
 
 func (b *forensicBudgetLedger) replace(class forensicBudgetClass, oldAndTemporary, replacement int) bool {
@@ -113,6 +182,9 @@ func (b *forensicBudgetLedger) replace(class forensicBudgetClass, oldAndTemporar
 		return false
 	}
 	b.used[class] += replacement
+	if b.reserved[class] >= replacement {
+		b.reserved[class] -= replacement
+	}
 	return true
 }
 
@@ -125,4 +197,66 @@ func (b *forensicBudgetLedger) snapshot() (int, [forensicBudgetClassCount]int) {
 		total += n
 	}
 	return total, used
+}
+
+func (b *forensicBudgetLedger) reservedSnapshot() (int, [forensicBudgetClassCount]int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return func() int {
+		total := 0
+		for _, n := range b.reserved {
+			total += n
+		}
+		return total
+	}(), b.reserved
+}
+
+// AuditMemory is an independent test-only reconciliation view.  It derives
+// allocated and reserved bytes from public container state and never reads the
+// ledger charge fields.
+type AuditMemory struct {
+	Allocated [forensicBudgetClassCount]int
+	Reserved  [forensicBudgetClassCount]int
+}
+
+func (a AuditMemory) TotalAllocated() int {
+	total := 0
+	for _, n := range a.Allocated {
+		total += n
+	}
+	return total
+}
+
+func (a AuditMemory) TotalReserved() int {
+	total := 0
+	for _, n := range a.Reserved {
+		total += n
+	}
+	return total
+}
+
+func auditReportQueueMemory(q *reportQueue) int {
+	if q == nil {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	cost := cap(q.items) * int(unsafe.Sizeof(queuedReport{}))
+	for _, item := range q.items {
+		if item.forensic != nil {
+			cost += item.budgetBytes
+		}
+	}
+	cost += len(q.forensicNodeCounts) * forensicMapEntryCharge
+	return cost
+}
+
+func AuditMemoryReconcile(a AuditMemory, l *forensicBudgetLedger) bool {
+	if l == nil {
+		return false
+	}
+	ledgerTotal, _ := l.snapshot()
+	reservedTotal, _ := l.reservedSnapshot()
+	return ledgerTotal == a.TotalAllocated()+a.TotalReserved() &&
+		reservedTotal == a.TotalReserved()
 }
