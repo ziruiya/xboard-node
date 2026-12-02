@@ -285,6 +285,7 @@ func (r *Ring) evictForAppendLocked(now time.Time, needed int64) error {
 		size int64
 	}
 	items := make([]item, 0, len(entries))
+	var scannedBytes int64
 	for _, e := range entries {
 		if e.IsDir() || isPinStateFile(e.Name()) {
 			continue
@@ -293,8 +294,10 @@ func (r *Ring) evictForAppendLocked(now time.Time, needed int64) error {
 		if err != nil {
 			continue
 		}
+		scannedBytes += st.Size()
 		items = append(items, item{name: e.Name(), mod: st.ModTime(), size: st.Size()})
 	}
+	r.currentBytes = scannedBytes
 	sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
 	for _, it := range items {
 		remove := false

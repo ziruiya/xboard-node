@@ -613,6 +613,72 @@ func TestRingHardCapReturnsErrRingFullWhenAllCandidatesPinned(t *testing.T) {
 	}
 }
 
+func TestRingEvictionResyncsByteAccountingBeforeCapacityCheck(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HourStart(time.Now())
+	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"}
+	if err := r.Append(row); err != nil {
+		t.Fatal(err)
+	}
+
+	var appendedBytes int64
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendedBytes += info.Size()
+	}
+	fillerSize := Capacity - appendedBytes + 1
+	if err := os.WriteFile(filepath.Join(dir, "out-of-band.bin"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(dir, "out-of-band.bin"), fillerSize); err != nil {
+		t.Fatal(err)
+	}
+
+	r.mu.Lock()
+	r.currentBytes = 0
+	r.mu.Unlock()
+	if err := r.Evict(time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	var actualBytes int64
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		actualBytes += info.Size()
+	}
+	if got := r.Stats().Bytes; got != actualBytes {
+		t.Fatalf("ring byte accounting=%d, directory total=%d", got, actualBytes)
+	}
+	if actualBytes != fillerSize {
+		t.Fatalf("directory total after capacity eviction=%d, want filler size %d", actualBytes, fillerSize)
+	}
+
+	if err := r.Append(row); !errors.Is(err, ErrRingFull) {
+		t.Fatalf("Append error=%v want ErrRingFull after accounting resync", err)
+	}
+	if got := r.Stats(); got.Bytes != actualBytes || got.Dropped != 1 {
+		t.Fatalf("ring stats after rejected append: %+v, want bytes=%d and dropped=1", got, actualBytes)
+	}
+}
+
 func TestEvidenceQualityMergesByMinimum(t *testing.T) {
 	r, _ := NewRing(t.TempDir(), 1, "token")
 	a := NewAggregator(r, 1, 1)
