@@ -160,3 +160,30 @@ Additional failures encountered and resolved during rework:
   assumptions; assertions were updated to public table and object cost.
 
 No failing test names remain in the final diagnostics suite.
+
+## A3R2 — BUD-T1 test-fidelity fixes
+
+Usage: Xboard LOG2-REDESIGN A3R2
+
+- `degrade` now exhausts the counts budget and calls the Collector's real
+  counts-only degradation path, asserting its window-level untracked-degraded
+  state.
+- `compact` registers and deletes sessions in an oversized bounded session
+  table, then calls production session compaction and verifies capacity and
+  backing cost decrease.
+- `growth-failure` reserves the remaining queue budget, attempts and asserts a
+  rejected forensic enqueue, releases the reservation, and asserts the same
+  enqueue succeeds.
+- Per-step `AuditMemory` recomputes queue backing plus schedule-table costs
+  (`auditReportQueueMemory` already included `nodes`, `pos`, and
+  `forensicNodeCounts`) and all Collector container costs by budget class from
+  public table contents/capacities. Temporary queue reservation is audited as
+  reserved. Removed the dead reservation block.
+
+Real results:
+
+- `go test ./internal/diagnostics/ -run 'TestRD_A3_' -count=5`: PASS
+  (40.791s).
+- `go test -race ./internal/diagnostics/ -run 'TestRD_A3_BUD_T2_ConcurrencyProperty$' -count=3`:
+  PASS (1.408s).
+- `go test ./internal/diagnostics/...`: PASS (489.774s).

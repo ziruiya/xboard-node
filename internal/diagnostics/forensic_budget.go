@@ -264,35 +264,44 @@ func auditReportQueueMemory(q *reportQueue) int {
 }
 
 func auditCollectorMemory(c *Collector) int {
-	if c == nil {
-		return 0
+	costs := auditCollectorMemoryByClass(c)
+	total := 0
+	for _, cost := range costs {
+		total += cost
 	}
-	cost := 0
+	return total
+}
+
+func auditCollectorMemoryByClass(c *Collector) [forensicBudgetClassCount]int {
+	var costs [forensicBudgetClassCount]int
+	if c == nil {
+		return costs
+	}
 	if c.forensicUsers != nil {
-		cost += c.forensicUsers.Cost()
+		costs[forensicSketchClass] += c.forensicUsers.Cost()
 		c.forensicUsers.Range(func(_ int, u *forensicUserWindow) bool {
-			cost += forensicSketchCharge()
+			costs[forensicSketchClass] += forensicSketchCharge()
 			return true
 		})
 	}
 	if c.forensicCounts != nil {
-		cost += c.forensicCounts.Cost()
+		costs[forensicCountsClass] += c.forensicCounts.Cost()
 		c.forensicCounts.Range(func(_ int, u *forensicCountsOnlyUser) bool {
-			cost += forensicCountsCharge()
+			costs[forensicCountsClass] += forensicCountsCharge()
 			return true
 		})
 	}
 	if c.forensicOverflowUsers != nil {
-		cost += c.forensicOverflowUsers.Cost()
+		costs[forensicCountsClass] += c.forensicOverflowUsers.Cost()
 	}
 	if c.forensicSessions != nil {
-		cost += c.forensicSessions.Cost()
+		costs[forensicSessionClass] += c.forensicSessions.Cost()
 		c.forensicSessions.Range(func(_ *Session, s *forensicSessionState) bool {
-			cost += int(unsafe.Sizeof(forensicSessionState{}))
+			costs[forensicSessionClass] += int(unsafe.Sizeof(forensicSessionState{}))
 			return true
 		})
 	}
-	return cost
+	return costs
 }
 
 func AuditMemoryReconcile(a AuditMemory, l *forensicBudgetLedger) bool {

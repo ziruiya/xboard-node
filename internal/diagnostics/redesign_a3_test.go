@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"fmt"
 	"math/rand"
 	"sync"
 	"testing"
@@ -306,7 +307,36 @@ func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
 		q := newReportQueue()
 		q.maxReports = 64
 		q.maxBytes = 1 << 20
+		compactor := NewCollector(nil, nil, 0)
+		var degrader *Collector
 		ops := make([]string, 0, 10000)
+		fail := func(step, op int, reason string) {
+			repro := ops
+			if len(repro) > 32 {
+				repro = repro[len(repro)-32:]
+			}
+			t.Fatalf("%s seed=%d step=%d op=%d op-name=%s seed-sequence=%v",
+				reason, seed, step, op, ops[len(ops)-1], repro)
+		}
+		auditAt := func(step, op, reservedQueue int) {
+			a := AuditMemory{}
+			a.Allocated[forensicQueueClass] = auditReportQueueMemory(q)
+			for _, c := range []*Collector{degrader, compactor} {
+				for class, cost := range auditCollectorMemoryByClass(c) {
+					a.Allocated[class] += cost
+				}
+			}
+			a.Reserved[forensicQueueClass] = reservedQueue
+			if degrader != nil && !degrader.forensicUntrackedDegraded {
+				fail(step, op, "collector degradation state was lost")
+			}
+			if !AuditMemoryReconcile(a, &agentForensicBudget) {
+				ledger, used := agentForensicBudget.snapshot()
+				reserved, reservedUsed := agentForensicBudget.reservedSnapshot()
+				fail(step, op, fmt.Sprintf("audit=%d ledger=%d reserved=%d used=%v reserved-used=%v",
+					a.TotalAllocated()+a.TotalReserved(), ledger, reserved, used, reservedUsed))
+			}
+		}
 		for step := 0; step < 10000; step++ {
 			op := r.Intn(9)
 			switch op {
@@ -329,46 +359,88 @@ func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
 				q.mu.Unlock()
 			case 5:
 				ops = append(ops, "degrade")
-				q.mu.Lock()
-				q.bytes = q.bytes
-				q.mu.Unlock()
+				degrader = NewCollector(nil, nil, int(seed))
+				_, classes := agentForensicBudget.snapshot()
+				leave := forensicCountsBudget - classes[forensicCountsClass]
+				if leave <= 0 || !agentForensicBudget.reserve(forensicCountsClass, leave) {
+					fail(step, op, "failed to reserve remaining counts budget for degradation")
+				}
+				counts := degrader.ensureCountsOnlyUser(step + 1)
+				if counts != nil || !degrader.forensicUntrackedDegraded {
+					agentForensicBudget.release(forensicCountsClass, leave)
+					fail(step, op, "collector did not enter untracked-degraded state")
+				}
+				agentForensicBudget.release(forensicCountsClass, leave)
 			case 6:
 				ops = append(ops, "compact")
+				compactor.releaseForensicSessions()
+				oldTable := newSessionOpenTable[*forensicSessionState](64)
+				oldCost := oldTable.Cost()
+				if !agentForensicBudget.reserve(forensicSessionClass, oldCost) {
+					fail(step, op, "failed to reserve oversized session table")
+				}
+				agentForensicBudget.commit(forensicSessionClass, oldCost)
+				compactor.forensicSessions = oldTable
+				compactor.forensicSessionMapCharge = oldCost
+				compactor.forensicSessionCapacity = oldTable.Capacity()
+				sessions := make([]*Session, 8)
+				for i := range sessions {
+					sessions[i] = &Session{}
+					if compactor.addForensicSession(sessions[i]) == nil {
+						fail(step, op, "failed to register session before compaction")
+					}
+				}
+				for i := len(sessions) - 1; i >= 0; i-- {
+					compactor.releaseForensicSession(sessions[i])
+				}
+				beforeCapacity := compactor.forensicSessions.Capacity()
+				beforeCost := compactor.forensicSessions.Cost()
+				if compactor.forensicSessions.Len() != 0 || beforeCapacity <= max(2*compactor.forensicSessions.Len(), 8) {
+					fail(step, op, fmt.Sprintf("session table did not exceed the compaction trigger after deletion: live=%d capacity=%d",
+						compactor.forensicSessions.Len(), beforeCapacity))
+				}
+				if !compactor.compactForensicSessions() {
+					fail(step, op, "production session compaction failed")
+				}
+				if after := compactor.forensicSessions.Capacity(); after >= beforeCapacity ||
+					compactor.forensicSessions.Cost() >= beforeCost {
+					fail(step, op, fmt.Sprintf("session table did not compact: capacity=%d->%d cost=%d->%d",
+						beforeCapacity, compactor.forensicSessions.Capacity(), beforeCost, compactor.forensicSessions.Cost()))
+				}
+			case 7:
+				ops = append(ops, "growth-failure")
+				q.drain()
 				q.mu.Lock()
 				q.ensureScheduleTablesLocked()
 				q.mu.Unlock()
-			case 7:
-				ops = append(ops, "growth-failure")
-				total, _ := agentForensicBudget.snapshot()
-				leave := ForensicMemoryBudget - total
-				if leave > 0 {
-					if agentForensicBudget.reserve(forensicQueueClass, leave) {
-						// Deterministic exhaustion: this preallocation owns no object
-						// and must remain visible as R until aborted.
-						agentForensicBudget.abort(forensicQueueClass, leave)
-					}
+				_, classes := agentForensicBudget.snapshot()
+				leave := forensicQueueBudget - classes[forensicQueueClass]
+				if leave <= 0 || !agentForensicBudget.reserve(forensicQueueClass, leave) {
+					fail(step, op, "failed to reserve remaining queue budget")
+				}
+				probe := ForensicReport{NodeID: 1, Start: testBase, Rows: []ForensicRow{{UserID: step}}}
+				dropped := 0
+				q.enqueueForensic(probe, time.Now(), func() { dropped++ })
+				if dropped != 1 || q.len() != 0 {
+					agentForensicBudget.release(forensicQueueClass, leave)
+					fail(step, op, fmt.Sprintf("exhausted enqueue was not rejected: dropped=%d queued=%d", dropped, q.len()))
+				}
+				auditAt(step, op, leave)
+				agentForensicBudget.release(forensicQueueClass, leave)
+				auditAt(step, op, 0)
+				q.enqueueForensic(probe, time.Now(), func() { dropped++ })
+				if dropped != 1 || q.len() != 1 {
+					fail(step, op, fmt.Sprintf("identical enqueue did not recover: dropped=%d queued=%d", dropped, q.len()))
 				}
 			default:
 				ops = append(ops, "shutdown-cleanup")
 				q.drain()
 			}
 
-			a := AuditMemory{}
-			a.Allocated[forensicQueueClass] = auditReportQueueMemory(q)
-			if _, reserved := agentForensicBudget.reservedSnapshot(); false {
-				_ = reserved
-			}
-			if !AuditMemoryReconcile(a, &agentForensicBudget) {
-				repro := ops
-				if len(repro) > 32 {
-					repro = repro[len(repro)-32:]
-				}
-				ledger, used := agentForensicBudget.snapshot()
-				reserved, reservedUsed := agentForensicBudget.reservedSnapshot()
-				t.Fatalf("seed=%d step=%d op=%d op-name=%s audit=%d ledger=%d reserved=%d used=%v reserved-used=%v seed-sequence=%v", seed, step, op, ops[len(ops)-1], a.TotalAllocated()+a.TotalReserved(), ledger, reserved, used, reservedUsed, repro)
-			}
+			auditAt(step, op, 0)
 		}
 		q.drain()
+		compactor.releaseForensicSessions()
 	}
 }
 
