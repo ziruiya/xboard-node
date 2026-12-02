@@ -77,12 +77,18 @@ type Collector struct {
 	forensicOverflowSaturated         bool
 	forensicUntrackedDegraded         bool
 	forensicMapBaseCharge             int
+	forensicMapBaseHandle             uint64
 	forensicCountsMapBaseCharge       int
+	forensicCountsMapBaseHandle       uint64
 	forensicOverflowMapBaseCharge     int
+	forensicOverflowMapBaseHandle     uint64
 	forensicUserMapBaseCharge         int
+	forensicUserMapBaseHandle         uint64
 	forensicSessions                  *sessionOpenTable[*forensicSessionState]
 	forensicSessionMapCharge          int
+	forensicSessionMapHandle          uint64
 	forensicSessionEntryCharge        int
+	forensicRetiredSessions           *forensicSessionState
 	forensicSessionCapacity           int
 	carriedDomainUnattributedSessions uint64
 	domainTargetSessions              uint64
@@ -646,13 +652,15 @@ func (c *Collector) sealForensic() {
 	c.channel.observeForensicWindow(c.start, c.node)
 	rowCount := c.forensicUsers.Len() + c.forensicCounts.Len()
 	bufferCharge := rowCount*(2*int(unsafe.Sizeof(ForensicRow{}))+64) + 512
-	if !agentForensicBudget.reserve(forensicBufferClass, bufferCharge) {
+	bufferHandle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, bufferCharge)
+	if !ok {
 		c.channel.dropForensic()
 		return
 	}
 	c.windowState = WindowDelivering
-	defer agentForensicBudget.release(forensicBufferClass, bufferCharge)
+	defer agentForensicBudget.releaseHandle(bufferHandle)
 	rows := make([]ForensicRow, 0, rowCount)
+	agentForensicBudget.commitHandle(bufferHandle)
 	c.forensicUsers.Range(func(id int, u *forensicUserWindow) bool {
 		row := forensicRow(id, u)
 		degraded := false

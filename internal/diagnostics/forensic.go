@@ -134,6 +134,7 @@ func (s *SpaceSaving) Top(n int) []ssSort {
 }
 
 type forensicUserWindow struct {
+	budgetHandle                            uint64
 	ip4, ip6, prefix4, prefix6, ports       HyperLogLog
 	top                                     *SpaceSaving
 	histogram                               PortCategoryCounts
@@ -149,6 +150,7 @@ func newForensicUserWindow() *forensicUserWindow {
 }
 
 type forensicCountsOnlyUser struct {
+	budgetHandle                            uint64
 	histogram                               PortCategoryCounts
 	dialFail, policyClose, establishedClose uint64
 	observed, initial                       uint64
@@ -156,6 +158,8 @@ type forensicCountsOnlyUser struct {
 }
 
 type forensicSessionState struct {
+	retiredNext    *forensicSessionState
+	budgetHandle   uint64
 	targetKey      uint64
 	domainIdentity [8]byte
 	domainSession  bool
@@ -181,13 +185,15 @@ func forensicSessionCharge() int {
 
 func (c *Collector) installForensicSessionTable(capacity int) bool {
 	charge := sessionOpenTableCost[*forensicSessionState](capacity)
-	if !agentForensicBudget.reserve(forensicSessionClass, charge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicSessionClass, charge)
+	if !ok {
 		return false
 	}
 	c.forensicSessions = newSessionOpenTable[*forensicSessionState](capacity)
 	c.forensicSessionCapacity = capacity
 	c.forensicSessionMapCharge = charge
-	agentForensicBudget.commit(forensicSessionClass, charge)
+	c.forensicSessionMapHandle = handle
+	agentForensicBudget.commitHandle(handle)
 	return true
 }
 
@@ -195,62 +201,76 @@ func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 	if c.forensicSessions == nil && !c.installForensicSessionTable(8) {
 		return nil
 	}
-	if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
+	if c.forensicSessions.Len() == c.forensicSessionCapacity {
+		c.forensicUntrackedDegraded = true
+		c.forensicOverflowSaturated = true
+		return nil
+	}
+	handle, ok := agentForensicBudget.reserveHandle(forensicSessionClass, forensicSessionCharge())
+	if !ok {
 		if c.forensicSessions.Len() == 0 {
-			agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
+			agentForensicBudget.releaseHandle(c.forensicSessionMapHandle)
+			c.forensicSessionMapHandle = 0
 			c.forensicSessionMapCharge = 0
 			c.forensicSessions = nil
 		}
 		return nil
 	}
-	state := new(forensicSessionState)
+	state := &forensicSessionState{budgetHandle: handle}
+	agentForensicBudget.commitHandle(handle)
 	if !c.forensicSessions.Set(s, state) {
-		// Table full: the session is NOT registered. Abort the entry
+		// Table full: the session is NOT registered. Release the entry
 		// reservation and surface real degradation to the caller; never
 		// hand back an unregistered state as if registration succeeded.
-		agentForensicBudget.abort(forensicSessionClass, forensicSessionCharge())
+		agentForensicBudget.releaseHandle(handle)
 		c.forensicUntrackedDegraded = true
 		c.forensicOverflowSaturated = true
 		return nil
 	}
 	c.forensicSessionEntryCharge += forensicSessionCharge()
-	agentForensicBudget.commit(forensicSessionClass, forensicSessionCharge())
 	return state
 }
 
 func (c *Collector) releaseForensicSession(s *Session) {
-	if _, ok := c.forensicSessions.Get(s); !ok {
+	state, ok := c.forensicSessions.Get(s)
+	if !ok {
 		return
 	}
 	c.forensicSessions.Delete(s)
+	// Retain the sidecar until compaction to preserve high-water ownership.
+	state.retiredNext = c.forensicRetiredSessions
+	c.forensicRetiredSessions = state
+}
+
+func (c *Collector) releaseRetiredForensicSessions() {
+	for c.forensicRetiredSessions != nil {
+		state := c.forensicRetiredSessions
+		c.forensicRetiredSessions = state.retiredNext
+		agentForensicBudget.releaseHandle(state.budgetHandle)
+		c.forensicSessionEntryCharge -= forensicSessionCharge()
+	}
 }
 
 func (c *Collector) releaseForensicSessions() {
-	if c.forensicSessionEntryCharge > 0 {
-		agentForensicBudget.release(forensicSessionClass, c.forensicSessionEntryCharge)
-		c.forensicSessionEntryCharge = 0
-	}
-	agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
-	c.forensicSessionMapCharge = 0
+	c.releaseForensicSessionLedger()
 	c.forensicSessions = nil
 }
 
 func (c *Collector) releaseForensicSessionLedger() {
-	if c.forensicSessionEntryCharge > 0 {
-		agentForensicBudget.release(forensicSessionClass, c.forensicSessionEntryCharge)
-		c.forensicSessionEntryCharge = 0
-	}
-	if c.forensicSessionMapCharge > 0 {
-		agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
+	c.releaseRetiredForensicSessions()
+	c.forensicSessions.Range(func(_ *Session, state *forensicSessionState) bool {
+		if state.budgetHandle != 0 {
+			agentForensicBudget.releaseHandle(state.budgetHandle)
+			state.budgetHandle = 0
+		}
+		return true
+	})
+	c.forensicSessionEntryCharge = 0
+	if c.forensicSessionMapHandle != 0 {
+		agentForensicBudget.releaseHandle(c.forensicSessionMapHandle)
+		c.forensicSessionMapHandle = 0
 		c.forensicSessionMapCharge = 0
 	}
-}
-
-// reserveForensicSessionLedger is retained for call-site compatibility:
-// rollover no longer releases live session ownership at all (see
-// Collector.reset), so coverage continues uninterrupted and there is
-// nothing to re-reserve.
-func (c *Collector) reserveForensicSessionLedger() {
 }
 
 // forensicCompactionHook observes rollover ownership transitions in tests.
@@ -274,9 +294,10 @@ func (c *Collector) compactForensicSessions() bool {
 	for next < live {
 		next *= 2
 	}
-	oldCharge := c.forensicSessionMapCharge
+	oldHandle := c.forensicSessionMapHandle
 	newCharge := sessionOpenTableCost[*forensicSessionState](next)
-	if !agentForensicBudget.reserve(forensicSessionClass, newCharge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicSessionClass, newCharge)
+	if !ok {
 		return false
 	}
 	if forensicCompactionHook != nil {
@@ -285,27 +306,14 @@ func (c *Collector) compactForensicSessions() bool {
 	migrated := c.forensicSessions.Repack(next)
 	c.forensicSessions = migrated
 	c.forensicSessionCapacity = next
-	agentForensicBudget.commit(forensicSessionClass, newCharge)
+	agentForensicBudget.commitHandle(handle)
 	if forensicCompactionHook != nil {
 		forensicCompactionHook("migrated")
 	}
-	agentForensicBudget.release(forensicSessionClass, oldCharge)
+	agentForensicBudget.releaseHandle(oldHandle)
 	c.forensicSessionMapCharge = newCharge
-	// Entry charges are high-water between compactions; at compaction
-	// they settle to the live entry count (deleted entries stop being
-	// charged only here, never at delete time).
-	newEntryCharge := live * forensicSessionCharge()
-	if c.forensicSessionEntryCharge > newEntryCharge {
-		agentForensicBudget.release(forensicSessionClass, c.forensicSessionEntryCharge-newEntryCharge)
-	} else if c.forensicSessionEntryCharge < newEntryCharge {
-		diff := newEntryCharge - c.forensicSessionEntryCharge
-		if agentForensicBudget.reserve(forensicSessionClass, diff) {
-			agentForensicBudget.commit(forensicSessionClass, diff)
-		} else {
-			newEntryCharge = c.forensicSessionEntryCharge
-		}
-	}
-	c.forensicSessionEntryCharge = newEntryCharge
+	c.forensicSessionMapHandle = handle
+	c.releaseRetiredForensicSessions()
 	return true
 }
 
@@ -474,18 +482,22 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 	if c.forensicUntrackedDegraded {
 		return nil, c.ensureCountsOnlyUser(id)
 	}
-	if (c.forensicUsers == nil || c.forensicUsers.Len() < MaxForensicUsers) &&
-		agentForensicBudget.reserve(forensicSketchClass, forensicSketchCharge()) {
-		if c.forensicUsers == nil && !c.reserveForensicUserMapBase() {
-			agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
-			return nil, c.ensureCountsOnlyUser(id)
+	if c.forensicUsers.Len() < MaxForensicUsers {
+		if handle, ok := agentForensicBudget.reserveHandle(forensicSketchClass, forensicSketchCharge()); ok {
+			if c.forensicUsers == nil && !c.reserveForensicUserMapBase() {
+				agentForensicBudget.abortHandle(handle)
+				return nil, c.ensureCountsOnlyUser(id)
+			}
+			if c.forensicUsers == nil {
+				c.forensicUsers = newIntOpenTable[*forensicUserWindow](MaxForensicUsers)
+				agentForensicBudget.commitHandle(c.forensicUserMapBaseHandle)
+			}
+			u = newForensicUserWindow()
+			u.budgetHandle = handle
+			agentForensicBudget.commitHandle(handle)
+			c.forensicUsers.Set(id, u)
+			return u, nil
 		}
-		if c.forensicUsers == nil {
-			c.forensicUsers = newIntOpenTable[*forensicUserWindow](MaxForensicUsers)
-		}
-		u = newForensicUserWindow()
-		c.forensicUsers.Set(id, u)
-		return u, nil
 	}
 	if counts := c.ensureCountsOnlyUser(id); counts != nil {
 		return nil, counts
@@ -535,6 +547,7 @@ func (c *Collector) markForensicDegraded(id int) {
 			return
 		}
 		c.forensicOverflowUsers = newIntOpenTable[struct{}](MaxForensicOverflowUsers)
+		agentForensicBudget.commitHandle(c.forensicOverflowMapBaseHandle)
 	}
 	c.forensicOverflowUsers.Set(id, struct{}{})
 	c.sketchOverflowUsers = uint64(c.forensicOverflowUsers.Len())
@@ -545,48 +558,37 @@ func (c *Collector) ensureCountsOnlyStorage(id int) *forensicCountsOnlyUser {
 	if counts, exists := c.forensicCounts.Get(id); exists && counts != nil {
 		return counts
 	}
-	if u, exists := c.forensicUsers.Get(id); exists && u != nil {
-		if (c.forensicCounts != nil && c.forensicCounts.Len() >= MaxForensicCountsOnlyUsers) ||
-			!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
-			c.forensicOverflowSaturated = true
-			c.forensicUntrackedDegraded = true
-			return nil
-		}
-		counts := &forensicCountsOnlyUser{
-			histogram: u.histogram, dialFail: u.dialFail, policyClose: u.policyClose,
-			establishedClose: u.establishedClose, observed: u.observed, initial: u.initial,
-			domainTargetSessions: u.domainTargetSessions,
-		}
-		if c.forensicCounts == nil {
-			if c.forensicCountsMapBaseCharge == 0 && !c.reserveForensicCountsMapBase() {
-				agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
-				c.forensicOverflowSaturated = true
-				c.forensicUntrackedDegraded = true
-				return nil
-			}
-			c.forensicCounts = newIntOpenTable[*forensicCountsOnlyUser](MaxForensicCountsOnlyUsers)
-		}
-		c.forensicUsers.Delete(id)
-		agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
-		c.forensicCounts.Set(id, counts)
-		return counts
+	if c.forensicCounts.Len() >= MaxForensicCountsOnlyUsers {
+		c.forensicOverflowSaturated = true
+		c.forensicUntrackedDegraded = true
+		return nil
 	}
-	if (c.forensicCounts != nil && c.forensicCounts.Len() >= MaxForensicCountsOnlyUsers) ||
-		!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicCountsClass, forensicCountsCharge())
+	if !ok {
 		c.forensicOverflowSaturated = true
 		c.forensicUntrackedDegraded = true
 		return nil
 	}
 	if c.forensicCounts == nil {
 		if c.forensicCountsMapBaseCharge == 0 && !c.reserveForensicCountsMapBase() {
-			agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
+			agentForensicBudget.abortHandle(handle)
 			c.forensicOverflowSaturated = true
 			c.forensicUntrackedDegraded = true
 			return nil
 		}
 		c.forensicCounts = newIntOpenTable[*forensicCountsOnlyUser](MaxForensicCountsOnlyUsers)
+		agentForensicBudget.commitHandle(c.forensicCountsMapBaseHandle)
 	}
-	counts := &forensicCountsOnlyUser{}
+	counts := &forensicCountsOnlyUser{budgetHandle: handle}
+	agentForensicBudget.commitHandle(handle)
+	if u, exists := c.forensicUsers.Get(id); exists && u != nil {
+		counts.histogram, counts.dialFail = u.histogram, u.dialFail
+		counts.policyClose, counts.establishedClose = u.policyClose, u.establishedClose
+		counts.observed, counts.initial = u.observed, u.initial
+		counts.domainTargetSessions = u.domainTargetSessions
+		c.forensicUsers.Delete(id)
+		agentForensicBudget.releaseHandle(u.budgetHandle)
+	}
 	c.forensicCounts.Set(id, counts)
 	return counts
 }
@@ -601,64 +603,76 @@ func (c *Collector) reserveForensicMapBase() bool {
 
 func (c *Collector) reserveForensicCountsMapBase() bool {
 	charge := intOpenTableCost[*forensicCountsOnlyUser](MaxForensicCountsOnlyUsers)
-	if !agentForensicBudget.reserve(forensicCountsClass, charge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicCountsClass, charge)
+	if !ok {
 		return false
 	}
 	c.forensicCountsMapBaseCharge = charge
+	c.forensicCountsMapBaseHandle = handle
 	c.forensicMapBaseCharge = charge
+	c.forensicMapBaseHandle = handle
 	return true
 }
 
 func (c *Collector) reserveForensicOverflowMapBase() bool {
 	charge := intOpenTableCost[struct{}](MaxForensicOverflowUsers)
-	if !agentForensicBudget.reserve(forensicCountsClass, charge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicCountsClass, charge)
+	if !ok {
 		return false
 	}
 	c.forensicOverflowMapBaseCharge = charge
+	c.forensicOverflowMapBaseHandle = handle
 	return true
 }
 
 func (c *Collector) reserveForensicUserMapBase() bool {
 	charge := intOpenTableCost[*forensicUserWindow](MaxForensicUsers)
-	if !agentForensicBudget.reserve(forensicSketchClass, charge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicSketchClass, charge)
+	if !ok {
 		return false
 	}
 	c.forensicUserMapBaseCharge = charge
+	c.forensicUserMapBaseHandle = handle
 	return true
 }
 
 func (c *Collector) releaseForensicUsers() {
-	if c.forensicUsers != nil {
-		c.forensicUsers.Range(func(int, *forensicUserWindow) bool {
-			agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
-			return true
-		})
+	c.forensicUsers.Range(func(_ int, user *forensicUserWindow) bool {
+		if user.budgetHandle != 0 {
+			agentForensicBudget.releaseHandle(user.budgetHandle)
+		}
+		return true
+	})
+	c.forensicCounts.Range(func(_ int, user *forensicCountsOnlyUser) bool {
+		if user.budgetHandle != 0 {
+			agentForensicBudget.releaseHandle(user.budgetHandle)
+		}
+		return true
+	})
+	if c.forensicCountsMapBaseHandle != 0 {
+		if c.forensicCounts == nil {
+			agentForensicBudget.abortHandle(c.forensicCountsMapBaseHandle)
+		} else {
+			agentForensicBudget.releaseHandle(c.forensicCountsMapBaseHandle)
+		}
 	}
-	if c.forensicCounts != nil {
-		c.forensicCounts.Range(func(int, *forensicCountsOnlyUser) bool {
-			agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
-			return true
-		})
+	if c.forensicOverflowMapBaseHandle != 0 {
+		agentForensicBudget.releaseHandle(c.forensicOverflowMapBaseHandle)
 	}
-	if c.forensicOverflowUsers != nil {
-		c.forensicOverflowUsers.Range(func(int, struct{}) bool {
-			return true
-		})
+	if c.forensicUserMapBaseHandle != 0 {
+		agentForensicBudget.releaseHandle(c.forensicUserMapBaseHandle)
 	}
-	if c.forensicCountsMapBaseCharge > 0 {
-		agentForensicBudget.release(forensicCountsClass, c.forensicCountsMapBaseCharge)
-	}
-	if c.forensicOverflowMapBaseCharge > 0 {
-		agentForensicBudget.release(forensicCountsClass, c.forensicOverflowMapBaseCharge)
-	}
-	agentForensicBudget.release(forensicSketchClass, c.forensicUserMapBaseCharge)
 	c.forensicUsers = nil
 	c.forensicCounts = nil
 	c.forensicOverflowUsers = nil
 	c.forensicMapBaseCharge = 0
+	c.forensicMapBaseHandle = 0
 	c.forensicCountsMapBaseCharge = 0
+	c.forensicCountsMapBaseHandle = 0
 	c.forensicOverflowMapBaseCharge = 0
+	c.forensicOverflowMapBaseHandle = 0
 	c.forensicUserMapBaseCharge = 0
+	c.forensicUserMapBaseHandle = 0
 	c.sketchOverflowUsers = 0
 	c.forensicOverflowSaturated = false
 }

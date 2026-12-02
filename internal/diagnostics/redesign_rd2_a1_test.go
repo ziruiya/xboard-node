@@ -276,15 +276,17 @@ func TestRD2_LIFE_L6_RolloverOrder(t *testing.T) {
 	_, used := agentForensicBudget.snapshot()
 	sessionReserve := forensicBudgetCaps[forensicSessionClass] - used[forensicSessionClass]
 	countsReserve := forensicBudgetCaps[forensicCountsClass] - used[forensicCountsClass]
-	if !agentForensicBudget.reserve(forensicSessionClass, sessionReserve) {
+	sessionHandle, ok := agentForensicBudget.reserveHandle(forensicSessionClass, sessionReserve)
+	if !ok {
 		t.Fatal("could not inject session allocation pressure")
 	}
-	releaseSession := sync.OnceFunc(func() { agentForensicBudget.abort(forensicSessionClass, sessionReserve) })
+	releaseSession := sync.OnceFunc(func() { agentForensicBudget.abortHandle(sessionHandle) })
 	defer releaseSession()
-	if !agentForensicBudget.reserve(forensicCountsClass, countsReserve) {
+	countsHandle, ok := agentForensicBudget.reserveHandle(forensicCountsClass, countsReserve)
+	if !ok {
 		t.Fatal("could not inject counts allocation pressure")
 	}
-	releaseCounts := sync.OnceFunc(func() { agentForensicBudget.abort(forensicCountsClass, countsReserve) })
+	releaseCounts := sync.OnceFunc(func() { agentForensicBudget.abortHandle(countsHandle) })
 	defer releaseCounts()
 	untracked := c.open(now, 1002, rd2Source, rd2Target, false, 443)
 	if untracked == nil {

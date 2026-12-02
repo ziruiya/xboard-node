@@ -168,7 +168,7 @@ func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
 		t.Run(fmt.Sprintf("collectors=%d", collectorsCount), func(t *testing.T) {
 			agentForensicBudget.resetForTest()
 			t.Cleanup(agentForensicBudget.resetForTest)
-			if total, _ := agentForensicBudget.snapshot(); total != 0 {
+			if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 				t.Fatalf("budget not clean before load: %d bytes", total)
 			}
 			runtime.GC()
@@ -225,7 +225,7 @@ func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
 			for _, c := range collectors {
 				c.releaseForensicUsers()
 			}
-			if total, _ := agentForensicBudget.snapshot(); total != 0 {
+			if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 				t.Fatalf("budget not fully released after collectors: %d bytes", total)
 			}
 		})
@@ -236,21 +236,25 @@ func TestA02R2LedgerFourItemAssertions(t *testing.T) {
 	agentForensicBudget.resetForTest()
 	t.Cleanup(agentForensicBudget.resetForTest)
 	t.Run("independent map bases", func(t *testing.T) {
+		agentForensicBudget.resetForTest()
 		c := NewCollector(nil, nil, 42)
 		totalBefore, classesBefore := agentForensicBudget.snapshot()
+		backingBefore := auditLedgerBacking(&agentForensicBudget)
 
 		if !c.reserveForensicOverflowMapBase() {
 			t.Fatal("overflow map base reserve failed")
 		}
 		overflowCost := c.forensicOverflowMapBaseCharge
 		total, classes := agentForensicBudget.snapshot()
-		if total-totalBefore != overflowCost ||
+		backingAfter := auditLedgerBacking(&agentForensicBudget)
+		if total-totalBefore != overflowCost+backingAfter-backingBefore ||
 			classes[forensicCountsClass]-classesBefore[forensicCountsClass] != overflowCost ||
 			c.forensicOverflowMapBaseCharge != overflowCost ||
 			c.forensicCountsMapBaseCharge != 0 {
 			t.Fatalf("overflow map base changed ledger incorrectly: before=%v after=%v", classesBefore, classes)
 		}
-		agentForensicBudget.release(forensicCountsClass, c.forensicOverflowMapBaseCharge)
+		agentForensicBudget.abortHandle(c.forensicOverflowMapBaseHandle)
+		c.forensicOverflowMapBaseHandle = 0
 		c.forensicOverflowMapBaseCharge = 0
 
 		if !c.reserveForensicCountsMapBase() {
@@ -258,29 +262,33 @@ func TestA02R2LedgerFourItemAssertions(t *testing.T) {
 		}
 		countsCost := c.forensicCountsMapBaseCharge
 		total, classes = agentForensicBudget.snapshot()
-		if total-totalBefore != countsCost ||
+		backingAfterCounts := auditLedgerBacking(&agentForensicBudget)
+		if total-totalBefore != countsCost+backingAfterCounts-backingBefore ||
 			classes[forensicCountsClass]-classesBefore[forensicCountsClass] != countsCost ||
 			c.forensicCountsMapBaseCharge != countsCost ||
 			c.forensicOverflowMapBaseCharge != 0 {
 			t.Fatalf("counts map base changed ledger incorrectly: before=%v after=%v", classesBefore, classes)
 		}
 		c.releaseForensicUsers()
-		if total, _ := agentForensicBudget.snapshot(); total != totalBefore {
+		if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 			t.Fatalf("independent map bases not fully released: got=%d want=%d", total, totalBefore)
 		}
 	})
 
 	t.Run("session entry and window reset", func(t *testing.T) {
+		agentForensicBudget.resetForTest()
 		c := NewCollector(nil, nil, 43)
 		totalBefore, classesBefore := agentForensicBudget.snapshot()
+		backingBefore := auditLedgerBacking(&agentForensicBudget)
 		s := &Session{}
 		state := c.addForensicSession(s)
 		if state == nil {
 			t.Fatal("session sidecar reserve failed")
 		}
 		total, classes := agentForensicBudget.snapshot()
-		wantEntry := c.forensicSessions.Cost() + forensicSessionCharge()
-		if total-totalBefore != wantEntry ||
+		backingAfter := auditLedgerBacking(&agentForensicBudget)
+		wantEntry := c.forensicSessions.Cost() + c.forensicSessionEntryCharge
+		if total-totalBefore != wantEntry+backingAfter-backingBefore ||
 			classes[forensicSessionClass]-classesBefore[forensicSessionClass] != wantEntry {
 			t.Fatalf("session reserve=%d, want map+entry %d; ledger=%v", total-totalBefore, wantEntry, classes)
 		}
@@ -294,14 +302,15 @@ func TestA02R2LedgerFourItemAssertions(t *testing.T) {
 
 		c.releaseForensicSessionLedger()
 		total, classes = agentForensicBudget.snapshot()
-		if total != totalBefore ||
+		if total != auditLedgerBacking(&agentForensicBudget) ||
 			classes[forensicSessionClass] != classesBefore[forensicSessionClass] {
 			t.Fatalf("session ledger after window reset: before=%v after=%v", classesBefore, classes)
 		}
 	})
 
 	t.Run("forensic node counts entry", func(t *testing.T) {
-		if total, _ := agentForensicBudget.snapshot(); total != 0 {
+		agentForensicBudget.resetForTest()
+		if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 			t.Fatalf("budget not clean before node map test: %d", total)
 		}
 		q := newReportQueue()
@@ -322,13 +331,14 @@ func TestA02R2LedgerFourItemAssertions(t *testing.T) {
 			t.Fatalf("deletion released table capacity before compaction: charge=%d", q.forensicNodeMapCharge)
 		}
 		q.drain()
-		if total, _ := agentForensicBudget.snapshot(); total != 0 {
+		if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 			t.Fatalf("node and queue ledger not released after removal/drain: %d", total)
 		}
 	})
 
 	t.Run("queue backing array doubling", func(t *testing.T) {
-		if total, _ := agentForensicBudget.snapshot(); total != 0 {
+		agentForensicBudget.resetForTest()
+		if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 			t.Fatalf("budget not clean before expansion test: %d", total)
 		}
 		q := newReportQueue()
@@ -355,7 +365,7 @@ func TestA02R2LedgerFourItemAssertions(t *testing.T) {
 			t.Fatalf("temporary expansion charge remained after copy: %d", q.forensicItemsTemporaryCharge)
 		}
 		q.drain()
-		if total, _ := agentForensicBudget.snapshot(); total != 0 {
+		if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 			t.Fatalf("expanded queue ledger not released after drain: %d", total)
 		}
 	})
@@ -364,7 +374,7 @@ func TestA02R2LedgerFourItemAssertions(t *testing.T) {
 func TestForensicQueueBudgetTracksReportAndBackingArray(t *testing.T) {
 	agentForensicBudget.resetForTest()
 	t.Cleanup(agentForensicBudget.resetForTest)
-	if total, _ := agentForensicBudget.snapshot(); total != 0 {
+	if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 		t.Fatalf("budget not clean before queue test: %d bytes", total)
 	}
 	q := newReportQueue()
@@ -376,8 +386,8 @@ func TestForensicQueueBudgetTracksReportAndBackingArray(t *testing.T) {
 	// too (forensicAuxCharge), on top of the schedule-table charge.
 	want := cap(q.items)*int(unsafe.Sizeof(queuedReport{})) +
 		int(unsafe.Sizeof(ForensicReport{})) + int(unsafe.Sizeof(ForensicRow{})) +
-		q.forensicNodeMapCharge + q.forensicAuxCharge
-	if classes[forensicQueueClass] != want || total != want {
+		rd2A2ScheduleCost(q)
+	if classes[forensicQueueClass] != want || total != want+auditLedgerBacking(&agentForensicBudget) {
 		t.Fatalf("queue charge=%d total=%d, want report+row+backing allocation %d",
 			classes[forensicQueueClass], total, want)
 	}
@@ -385,7 +395,7 @@ func TestForensicQueueBudgetTracksReportAndBackingArray(t *testing.T) {
 		t.Fatal("queued report missing")
 	}
 	q.drain()
-	if total, _ := agentForensicBudget.snapshot(); total != 0 {
+	if total, _ := agentForensicBudget.snapshot(); total != auditLedgerBacking(&agentForensicBudget) {
 		t.Fatalf("queue allocations remained charged after drain: %d", total)
 	}
 }

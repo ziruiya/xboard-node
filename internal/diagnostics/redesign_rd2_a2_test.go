@@ -30,10 +30,16 @@ func rd2A2Exhaust(t *testing.T, class forensicBudgetClass) func() {
 	t.Helper()
 	_, used := agentForensicBudget.snapshot()
 	remaining := forensicBudgetCaps[class] - used[class]
-	if !agentForensicBudget.reserve(class, remaining) {
+	total, _ := agentForensicBudget.snapshot()
+	remaining = min(remaining, ForensicMemoryBudget-total)
+	if remaining <= 0 {
+		return func() {}
+	}
+	handle, ok := agentForensicBudget.reserveHandle(class, remaining)
+	if !ok {
 		t.Fatalf("could not exhaust budget class %d", class)
 	}
-	release := sync.OnceFunc(func() { agentForensicBudget.release(class, remaining) })
+	release := sync.OnceFunc(func() { agentForensicBudget.abortHandle(handle) })
 	t.Cleanup(release)
 	return release
 }
@@ -157,7 +163,7 @@ func TestRD2A2_F3_T5_SaturatedWireWithCompleteShardCoverage(t *testing.T) {
 
 func rd2A2ReconcileQueue(t *testing.T, q *reportQueue) {
 	t.Helper()
-	var audit AuditMemory
+	audit := AuditMemory{LedgerSelfBacking: auditLedgerBacking(&agentForensicBudget)}
 	audit.Allocated[forensicQueueClass] = auditReportQueueMemory(q)
 	if !AuditMemoryReconcile(audit, &agentForensicBudget) {
 		total, classes := agentForensicBudget.snapshot()
@@ -325,10 +331,10 @@ func rd2A2SendAudit(t *testing.T, ch *Channel) func(string, int, bool, int, int)
 		if q.len() != queueLen || ch.forensicPending.Load() != pending {
 			t.Fatalf("%s: queue len=%d pending=%t", stage, q.len(), ch.forensicPending.Load())
 		}
-		var expected AuditMemory
+		expected := AuditMemory{LedgerSelfBacking: auditLedgerBacking(&agentForensicBudget)}
 		expected.Allocated[forensicQueueClass] = auditReportQueueMemory(ch.queue) + auditReportQueueMemory(q) + pendingCharge
 		expected.Allocated[forensicBufferClass] = persist + wake + log
-		expected.Reserved[forensicBufferClass] = marshalCharge
+		expected.Allocated[forensicBufferClass] += marshalCharge
 		total, used := agentForensicBudget.snapshot()
 		if used[forensicQueueClass] != expected.Allocated[forensicQueueClass] ||
 			!AuditMemoryReconcile(expected, &agentForensicBudget) {
@@ -457,10 +463,11 @@ func TestRD2A2_QueueScheduleReserveFailureAndRecovery(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			resetA3TestLedger(t)
 			reserve := forensicBudgetCaps[forensicQueueClass] - tc.headroom
-			if !agentForensicBudget.reserve(forensicQueueClass, reserve) {
+			handle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, reserve)
+			if !ok {
 				t.Fatal("could not restrict schedule budget")
 			}
-			release := sync.OnceFunc(func() { agentForensicBudget.release(forensicQueueClass, reserve) })
+			release := sync.OnceFunc(func() { agentForensicBudget.abortHandle(handle) })
 			t.Cleanup(release)
 			q := newReportQueue()
 			q.maxReports = 2
@@ -472,7 +479,7 @@ func TestRD2A2_QueueScheduleReserveFailureAndRecovery(t *testing.T) {
 					(q.scratchCounts != nil) != tc.aux || q.auxCovered != tc.aux || q.budgetCovered {
 					t.Fatal("partially covered queue has unexpected schedule allocations or flags")
 				}
-				var expected AuditMemory
+				expected := AuditMemory{LedgerSelfBacking: auditLedgerBacking(&agentForensicBudget)}
 				expected.Allocated[forensicQueueClass] = rd2A2ScheduleCost(q)
 				expected.Reserved[forensicQueueClass] = reserve
 				if !AuditMemoryReconcile(expected, &agentForensicBudget) {

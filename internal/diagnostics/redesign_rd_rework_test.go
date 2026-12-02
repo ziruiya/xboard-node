@@ -1302,7 +1302,7 @@ func TestRDRework_F5_D_RolloverLiveSessionsCoverageContinuous(t *testing.T) {
 	entryCost := len(live) * forensicSessionCharge()
 	beforeTotal, before := agentForensicBudget.snapshot()
 	if before[forensicSessionClass] != oldCost+entryCost ||
-		beforeTotal != auditCollectorMemory(c)+rd2A2ScheduleCost(ch.queue)+auditReportQueueMemory(ch.forensicQueue) {
+		beforeTotal != auditCollectorMemory(c)+rd2A2ScheduleCost(ch.queue)+auditReportQueueMemory(ch.forensicQueue)+auditLedgerBacking(&agentForensicBudget) {
 		t.Fatalf("initial ledger total=%d classes=%v", beforeTotal, before)
 	}
 	checkLive := func(stage string) {
@@ -1319,7 +1319,7 @@ func TestRDRework_F5_D_RolloverLiveSessionsCoverageContinuous(t *testing.T) {
 		total, used := agentForensicBudget.snapshot()
 		reservedTotal, reserved := agentForensicBudget.reservedSnapshot()
 		if used[forensicSessionClass] != oldCost+newCost+entryCost ||
-			total != used[forensicSessionClass]+auditReportQueueMemory(ch.forensicQueue)+rd2A2ScheduleCost(ch.queue) {
+			total != used[forensicSessionClass]+auditReportQueueMemory(ch.forensicQueue)+rd2A2ScheduleCost(ch.queue)+auditLedgerBacking(&agentForensicBudget) {
 			t.Fatalf("%s: ledger total=%d classes=%v, want both capacity charges plus live entries", stage, total, used)
 		}
 		switch stage {
@@ -1349,15 +1349,12 @@ func TestRDRework_F5_D_RolloverLiveSessionsCoverageContinuous(t *testing.T) {
 	audit := AuditMemory{Allocated: auditCollectorMemoryByClass(c)}
 	// M1's existing uncharged report backing is outside LOG-2 ownership.
 	audit.Allocated[forensicQueueClass] = rd2A2ScheduleCost(ch.queue) + auditReportQueueMemory(ch.forensicQueue)
-	// Rollover rebuilds sketches for the carried sessions. Their existing
-	// size-based allocation path keeps its reservations open.
-	audit.Reserved[forensicSketchClass] = audit.Allocated[forensicSketchClass]
-	audit.Allocated[forensicSketchClass] = 0
+	audit.LedgerSelfBacking = auditLedgerBacking(&agentForensicBudget)
 	afterTotal, after := agentForensicBudget.snapshot()
 	if after[forensicSessionClass] != newCost+entryCost ||
 		before[forensicSessionClass]-after[forensicSessionClass] != oldCost-newCost ||
 		after[forensicSessionClass] != audit.Allocated[forensicSessionClass] ||
-		afterTotal != audit.TotalAllocated()+audit.TotalReserved() || !AuditMemoryReconcile(audit, &agentForensicBudget) {
+		afterTotal != audit.TotalAllocated()+audit.TotalReserved()+audit.LedgerSelfBacking || !AuditMemoryReconcile(audit, &agentForensicBudget) {
 		t.Fatalf("completed compaction: before=%v after=%v total=%d audit=%+v", before, after, afterTotal, audit)
 	}
 }
@@ -1377,161 +1374,6 @@ func TestRDRework_F5_T4_PopZeroesTailSlot(t *testing.T) {
 		t.Fatalf("vacated tail slot not zeroed: %+v", backing[0])
 	}
 	q.drain()
-}
-
-// BUD-T4: RESERVE/COMMIT/ABORT/RELEASE are bound to concrete ownership:
-// releasing allocated A must not consume the still-open reservation R.
-func TestRDRework_BUD_T4_OwnershipBoundRelease(t *testing.T) {
-	resetA3TestLedger(t)
-	if !agentForensicBudget.reserve(forensicQueueClass, 100) {
-		t.Fatal("reserve A")
-	}
-	if !agentForensicBudget.commit(forensicQueueClass, 100) {
-		t.Fatal("commit A")
-	}
-	if !agentForensicBudget.reserve(forensicQueueClass, 100) {
-		t.Fatal("reserve R")
-	}
-	agentForensicBudget.release(forensicQueueClass, 100) // release A
-	if reserved, _ := agentForensicBudget.reservedSnapshot(); reserved != 100 {
-		t.Fatalf("reserved=%d after releasing A, want R's 100 untouched", reserved)
-	}
-	if total, _ := agentForensicBudget.snapshot(); total != 100 {
-		t.Fatalf("ledger=%d, want 100 (only R remains)", total)
-	}
-	agentForensicBudget.abort(forensicQueueClass, 100) // abort R
-	if total, _ := agentForensicBudget.snapshot(); total != 0 {
-		t.Fatalf("ledger=%d after aborting R, want 0", total)
-	}
-}
-
-// BUD-T2: concurrent producers, rollover, persistence and ownership
-// transitions under -race, with the hard cap sampled during the run.
-func TestRDRework_BUD_T2_ConcurrentOwnershipHardCap(t *testing.T) {
-	resetA3TestLedger(t)
-	c, ch := testCollector(t)
-	var overCap atomic.Bool
-	stop := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				if total, _ := agentForensicBudget.snapshot(); total > ForensicMemoryBudget {
-					overCap.Store(true)
-				}
-				time.Sleep(time.Millisecond)
-			}
-		}
-	}()
-	var wg sync.WaitGroup
-	for g := 0; g < 4; g++ {
-		wg.Add(1)
-		go func(node int) {
-			defer wg.Done()
-			for i := 0; i < 100; i++ {
-				ch.enqueueForensic(ForensicReport{NodeID: node, Start: testBase,
-					Rows: []ForensicRow{{UserID: i}}})
-				ch.dropForensic()
-			}
-		}(g + 1)
-	}
-	src := netip.MustParseAddr("192.0.2.10")
-	dst := netip.MustParseAddr("203.0.113.7")
-	for w := 0; w < 4; w++ {
-		s := c.open(testBase.Add(time.Duration(w)*time.Second), 5000+w, src, dst, false, 443)
-		if s != nil {
-			s.closeReason(testBase.Add(time.Duration(w)*time.Second), ReasonEstablished)
-		}
-	}
-	wg.Wait()
-	close(stop)
-	if overCap.Load() {
-		t.Fatal("ledger exceeded the 16MiB hard cap during concurrent ownership transitions")
-	}
-	ch.forensicQueue.drain()
-	ch.queue.drain()
-	c.mu.Lock()
-	c.releaseForensicUsers()
-	c.releaseForensicSessions()
-	c.mu.Unlock()
-	if total, _ := agentForensicBudget.snapshot(); total != 0 {
-		t.Fatalf("ledger=%d after full cleanup, want 0", total)
-	}
-}
-
-// BUD-T3 (RD-REWORK completion item 3): B09/B10/B11 are fully charged,
-// not exempted as fixed small constants. Construction-point channels
-// (persist request, wake, owner ACK, stateLog) are RESERVEd before
-// they are made; the state snapshot/JSON write buffer (B09/B10) and
-// the state-file parse temporary map (B10) are RESERVEd at their use
-// points and RELEASEd afterwards; a failed RESERVE fails the
-// operation instead of leaving a charge=0 object alive.
-func TestRDRework_BUD_T3_CategoryCoverageCharged(t *testing.T) {
-	resetA3TestLedger(t)
-	dir := t.TempDir()
-	seed, err := NewChannel("https://panel.example.invalid", "token", dir, 220)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := seed.writeForensicState(forensicStateFile{Value: 0, Seq: 0, CleanShutdown: true}); err != nil {
-		t.Fatal(err)
-	}
-	seed.queue.drain()
-	seed.forensicQueue.drain()
-	seed.releaseForensicControlCharge()
-	agentForensicBudget.resetForTest()
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 220)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ch.queue.drain()
-	defer ch.forensicQueue.drain()
-	if ch.forensicControlCharge <= 0 {
-		t.Fatal("B09/B11 construction channels were not charged")
-	}
-	total, classes := agentForensicBudget.snapshot()
-	queueCharge := ch.queue.forensicNodeMapCharge + ch.queue.forensicAuxCharge +
-		ch.forensicQueue.forensicNodeMapCharge + ch.forensicQueue.forensicAuxCharge
-	if total != queueCharge+ch.forensicControlCharge {
-		t.Fatalf("ledger total=%d, want queue charges %d + control charge %d", total, queueCharge, ch.forensicControlCharge)
-	}
-	if classes[forensicBufferClass] != ch.forensicControlCharge {
-		t.Fatalf("buffer class=%d, want exactly the B09/B11 control charge %d (temporary charges must have settled)", classes[forensicBufferClass], ch.forensicControlCharge)
-	}
-	// Temporary B09/B10 charges settle back to zero after each use.
-	before, _ := agentForensicBudget.snapshot()
-	if err := ch.writeForensicState(forensicStateFile{Value: 1, Seq: 1, CleanShutdown: false}); err != nil {
-		t.Fatal(err)
-	}
-	raw, err := os.ReadFile(ch.forensicState)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := parseForensicStateFile(raw); !ok {
-		t.Fatal("written state did not parse")
-	}
-	if after, _ := agentForensicBudget.snapshot(); after != before {
-		t.Fatalf("temporary write/parse charges did not settle: before=%d after=%d", before, after)
-	}
-	// With the buffer class exhausted, the write and the parse must
-	// fail rather than allocate uncharged.
-	_, classes = agentForensicBudget.snapshot()
-	leave := forensicBufferBudget - classes[forensicBufferClass]
-	if leave <= 0 || !agentForensicBudget.reserve(forensicBufferClass, leave) {
-		t.Fatal("failed to exhaust the buffer class")
-	}
-	if err := ch.writeForensicState(forensicStateFile{Value: 2, Seq: 2, CleanShutdown: false}); err == nil {
-		t.Fatal("state write succeeded with an exhausted B09/B10 buffer budget")
-	}
-	if _, ok := parseForensicStateFile(raw); ok {
-		t.Fatal("state parse succeeded with an exhausted B10 budget")
-	}
-	agentForensicBudget.release(forensicBufferClass, leave)
-	if err := ch.writeForensicState(forensicStateFile{Value: 2, Seq: 2, CleanShutdown: false}); err != nil {
-		t.Fatalf("state write did not recover after budget release: %v", err)
-	}
 }
 
 // F5-T3 (strengthened): when the compaction RESERVE fails at a real

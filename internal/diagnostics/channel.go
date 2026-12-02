@@ -48,10 +48,11 @@ const (
 // queuedReport is one undelivered window report plus its estimated
 // encoded size, used for the queue byte bound.
 type queuedReport struct {
-	report      Report
-	forensic    *ForensicReport
-	size        int
-	budgetBytes int
+	report       Report
+	forensic     *ForensicReport
+	size         int
+	budgetBytes  int
+	budgetHandle uint64
 }
 
 func (c *Channel) dropForensic() {
@@ -109,7 +110,9 @@ type reportQueue struct {
 	mu                           sync.Mutex
 	items                        []queuedReport
 	forensicItemsCharge          int
+	forensicItemsHandle          uint64
 	forensicItemsTemporaryCharge int
+	forensicItemsTemporaryHandle uint64
 	bytes                        int
 	nodes                        *intOpenTable[time.Time]
 	maxReports                   int
@@ -126,6 +129,7 @@ type reportQueue struct {
 	tablesCovered         bool
 	auxCovered            bool
 	forensicAuxCharge     int
+	forensicAuxHandle     uint64
 	scratchNodes          []int
 	scratchCounts         []int
 	pos                   *intOpenTable[int]
@@ -134,6 +138,8 @@ type reportQueue struct {
 	hasStart              bool
 	forensicNodeCounts    *intOpenTable[int]
 	forensicNodeMapCharge int
+	forensicNodeMapHandle uint64
+	forensicPosHandle     uint64
 }
 
 func (c *Channel) persistForensic() error {
@@ -189,20 +195,25 @@ func (c *Channel) writeForensicState(state forensicStateFile) error {
 	// before marshaling and RELEASEd when the write completes; a
 	// failed RESERVE fails the persist (the caller degrades) instead
 	// of leaving an uncharged buffer alive.
-	if !agentForensicBudget.reserve(forensicBufferClass, forensicStateWriteCharge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicStateWriteCharge)
+	if !ok {
 		return errors.New("forensic state write buffer budget unavailable")
 	}
-	defer agentForensicBudget.release(forensicBufferClass, forensicStateWriteCharge)
+
 	dir := filepath.Dir(c.forensicState)
 	if err := os.MkdirAll(dir, 0700); err != nil {
+		agentForensicBudget.abortHandle(handle)
 		return err
 	}
 	file, err := os.CreateTemp(dir, ".diag-forensic-drops-")
 	if err != nil {
+		agentForensicBudget.abortHandle(handle)
 		return err
 	}
 	defer os.Remove(file.Name())
 	payload, err := json.Marshal(state)
+	agentForensicBudget.commitHandle(handle)
+	defer agentForensicBudget.releaseHandle(handle)
 	if err == nil {
 		_, err = file.Write(payload)
 	}
@@ -270,13 +281,23 @@ func (q *reportQueue) installTablesLocked() {
 		return
 	}
 	charge := queueTablesCharge()
-	if !agentForensicBudget.reserve(forensicQueueClass, charge) {
+	posCharge := intOpenTableCost[int](maxTrackedNodes)
+	handle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, charge-posCharge)
+	if !ok {
+		return
+	}
+	posHandle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, posCharge)
+	if !ok {
+		agentForensicBudget.abortHandle(handle)
 		return
 	}
 	q.nodes = newIntOpenTable[time.Time](maxTrackedNodes)
 	q.pos = newIntOpenTable[int](maxTrackedNodes)
 	q.forensicNodeCounts = newIntOpenTable[int](maxTrackedNodes)
-	agentForensicBudget.commit(forensicQueueClass, charge)
+	agentForensicBudget.commitHandle(handle)
+	agentForensicBudget.commitHandle(posHandle)
+	q.forensicNodeMapHandle = handle
+	q.forensicPosHandle = posHandle
 	q.forensicNodeMapCharge = charge
 	q.tablesCovered = true
 }
@@ -286,7 +307,8 @@ func (q *reportQueue) installAuxLocked() {
 		return
 	}
 	charge := queueAuxCharge()
-	if !agentForensicBudget.reserve(forensicQueueClass, charge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, charge)
+	if !ok {
 		return
 	}
 	q.order = make([]int, q.pos.Len(), maxTrackedNodes)
@@ -296,7 +318,8 @@ func (q *reportQueue) installAuxLocked() {
 	})
 	q.scratchNodes = make([]int, 0, maxQueueReports+1)
 	q.scratchCounts = make([]int, 0, maxQueueReports+1)
-	agentForensicBudget.commit(forensicQueueClass, charge)
+	agentForensicBudget.commitHandle(handle)
+	q.forensicAuxHandle = handle
 	q.forensicAuxCharge = charge
 	q.auxCovered = true
 }
@@ -433,14 +456,15 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 		// RESIZE with identical capacity cost: reserve the replacement,
 		// migrate, then release the old table's identical charge.
 		rebuildCharge := intOpenTableCost[int](maxTrackedNodes)
-		if agentForensicBudget.reserve(forensicQueueClass, rebuildCharge) {
+		if handle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, rebuildCharge); ok {
 			rebuilt := newIntOpenTable[int](maxTrackedNodes)
 			for i, id := range kept {
 				rebuilt.Set(id, i)
 			}
 			q.pos = rebuilt
-			agentForensicBudget.commit(forensicQueueClass, rebuildCharge)
-			agentForensicBudget.release(forensicQueueClass, rebuildCharge)
+			agentForensicBudget.commitHandle(handle)
+			agentForensicBudget.releaseHandle(q.forensicPosHandle)
+			q.forensicPosHandle = handle
 		} else {
 			for i, id := range kept {
 				q.pos.Set(id, i)
@@ -597,12 +621,15 @@ func (q *reportQueue) pop() (Report, bool) {
 // enqueueForensic admits to the independent forensic queue and accounts
 // rejected or evicted shards only on the forensic loss counter.
 func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop func()) {
-	if !agentForensicBudget.reserve(forensicBufferClass, forensicMarshalBufferCharge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicMarshalBufferCharge)
+	if !ok {
 		onDrop()
 		return
 	}
-	defer agentForensicBudget.release(forensicBufferClass, forensicMarshalBufferCharge)
+
 	body, err := json.Marshal(r)
+	agentForensicBudget.commitHandle(handle)
+	defer agentForensicBudget.releaseHandle(handle)
 	if err != nil {
 		onDrop()
 		return
@@ -639,43 +666,45 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		newCharge = nextCap * int(unsafe.Sizeof(queuedReport{}))
 	}
 	if growing {
-		if !agentForensicBudget.reserve(forensicQueueClass, newCharge) {
+		newHandle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, newCharge)
+		if !ok {
 			onDrop()
 			return
 		}
 		q.forensicItemsTemporaryCharge = oldCharge + newCharge
+		q.forensicItemsTemporaryHandle = newHandle
 		items := make([]queuedReport, len(q.items), nextCap)
 		copy(items, q.items)
 		q.items = items
-		if !agentForensicBudget.replace(forensicQueueClass, oldCharge+newCharge, newCharge) {
-			onDrop()
-			q.forensicItemsTemporaryCharge = 0
-			q.forensicItemsCharge = 0
-			q.items = nil
-			return
+		agentForensicBudget.commitHandle(newHandle)
+		if q.forensicItemsHandle != 0 {
+			agentForensicBudget.releaseHandle(q.forensicItemsHandle)
 		}
+		q.forensicItemsHandle = newHandle
 		q.forensicItemsTemporaryCharge = 0
+		q.forensicItemsTemporaryHandle = 0
 		q.forensicItemsCharge = newCharge
 	}
-	if !agentForensicBudget.reserve(forensicQueueClass, budgetBytes) {
+	budgetHandle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, budgetBytes)
+	if !ok {
 		onDrop()
 		return
 	}
-	agentForensicBudget.commit(forensicQueueClass, budgetBytes)
+	agentForensicBudget.commitHandle(budgetHandle)
 	if len(q.items) == cap(q.items) && cap(q.items) >= q.maxReports && q.maxReports > 0 {
 		idx := q.evictionIndexWithCandidate(r.NodeID)
 		if idx < 0 {
 			// The candidate itself is the fair victim: reject it.
-			agentForensicBudget.release(forensicQueueClass, budgetBytes)
+			agentForensicBudget.releaseHandle(budgetHandle)
 			onDrop()
 			return
 		}
 		q.bytes -= q.items[idx].size
-		agentForensicBudget.release(forensicQueueClass, q.items[idx].budgetBytes)
+		agentForensicBudget.releaseHandle(q.items[idx].budgetHandle)
 		q.removeAt(idx)
 		onDrop()
 	}
-	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes})
+	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes, budgetHandle: budgetHandle})
 	q.bytes += size
 	count, _ := q.forensicNodeCounts.Get(r.NodeID)
 	q.forensicNodeCounts.Set(r.NodeID, count+1)
@@ -686,7 +715,7 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 			idx = q.evictionIndex(r.NodeID)
 		}
 		q.bytes -= q.items[idx].size
-		agentForensicBudget.release(forensicQueueClass, q.items[idx].budgetBytes)
+		agentForensicBudget.releaseHandle(q.items[idx].budgetHandle)
 		q.removeAt(idx)
 		onDrop()
 	}
@@ -797,14 +826,14 @@ func (q *reportQueue) scanEvictionIndexLocked(candidate int, includeCandidate bo
 }
 
 func (q *reportQueue) popForensic() (*ForensicReport, bool) {
-	r, size, ok := q.popForensicWithCharge()
+	r, _, handle, ok := q.popForensicWithCharge()
 	if ok {
-		agentForensicBudget.release(forensicQueueClass, size)
+		agentForensicBudget.releaseHandle(handle)
 	}
 	return r, ok
 }
 
-func (q *reportQueue) popForensicWithCharge() (*ForensicReport, int, bool) {
+func (q *reportQueue) popForensicWithCharge() (*ForensicReport, int, uint64, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for i, item := range q.items {
@@ -822,10 +851,10 @@ func (q *reportQueue) popForensicWithCharge() (*ForensicReport, int, bool) {
 			copy(q.items[i:], q.items[i+1:])
 			q.items[len(q.items)-1] = queuedReport{}
 			q.items = q.items[:len(q.items)-1]
-			return r, size, true
+			return r, size, item.budgetHandle, true
 		}
 	}
-	return nil, 0, false
+	return nil, 0, 0, false
 }
 
 func (q *reportQueue) evictOldestForensic(onDrop func()) bool {
@@ -837,7 +866,7 @@ func (q *reportQueue) evictOldestForensic(onDrop func()) bool {
 	}
 	item := q.items[idx]
 	q.bytes -= item.size
-	agentForensicBudget.release(forensicQueueClass, item.budgetBytes)
+	agentForensicBudget.releaseHandle(item.budgetHandle)
 	q.removeAt(idx)
 	onDrop()
 	return true
@@ -855,19 +884,10 @@ func (q *reportQueue) drain() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	n := len(q.items)
-	hasForensic := false
 	for _, item := range q.items {
-		if item.forensic != nil {
-			hasForensic = true
-			break
+		if item.budgetHandle != 0 {
+			agentForensicBudget.releaseHandle(item.budgetHandle)
 		}
-	}
-	if hasForensic && q.forensicItemsCharge == 0 && cap(q.items) > 0 {
-		fallbackCharge := cap(q.items) * int(unsafe.Sizeof(queuedReport{}))
-		agentForensicBudget.release(forensicQueueClass, fallbackCharge)
-	}
-	for _, item := range q.items {
-		agentForensicBudget.release(forensicQueueClass, item.budgetBytes)
 	}
 	for i := range q.items {
 		q.items[i] = queuedReport{}
@@ -875,11 +895,15 @@ func (q *reportQueue) drain() int {
 	q.items = nil
 	q.bytes = 0
 	if q.forensicNodeMapCharge > 0 {
-		agentForensicBudget.release(forensicQueueClass, q.forensicNodeMapCharge)
+		agentForensicBudget.releaseHandle(q.forensicNodeMapHandle)
+		q.forensicNodeMapHandle = 0
+		agentForensicBudget.releaseHandle(q.forensicPosHandle)
+		q.forensicPosHandle = 0
 		q.forensicNodeMapCharge = 0
 	}
 	if q.forensicAuxCharge > 0 {
-		agentForensicBudget.release(forensicQueueClass, q.forensicAuxCharge)
+		agentForensicBudget.releaseHandle(q.forensicAuxHandle)
+		q.forensicAuxHandle = 0
 		q.forensicAuxCharge = 0
 	}
 	q.nodes = nil
@@ -891,11 +915,10 @@ func (q *reportQueue) drain() int {
 	q.budgetCovered = false
 	q.tablesCovered = false
 	q.auxCovered = false
-	if q.forensicItemsTemporaryCharge > 0 {
-		agentForensicBudget.release(forensicQueueClass, q.forensicItemsTemporaryCharge)
-		q.forensicItemsTemporaryCharge = 0
+	if q.forensicItemsHandle != 0 {
+		agentForensicBudget.releaseHandle(q.forensicItemsHandle)
+		q.forensicItemsHandle = 0
 	}
-	agentForensicBudget.release(forensicQueueClass, q.forensicItemsCharge)
 	q.forensicItemsCharge = 0
 	return n
 }
@@ -953,16 +976,19 @@ type Channel struct {
 	// for the construction-point channels: persist signal, wake, owner
 	// ACK and the stateLog lifecycle channel. It is released only after
 	// the persistence owner has actually exited (RF-02).
-	forensicControlCharge int
-	stateLog              chan string
+	forensicControlCharge      int
+	forensicControlHandles     [3]uint64
+	forensicControlHandleCount int
+	stateLog                   chan string
 }
 
 type forensicPersistRequest struct {
-	final bool
-	seq   uint64
-	value uint64
-	clean bool
-	ack   chan forensicPersistAck
+	final     bool
+	seq       uint64
+	value     uint64
+	clean     bool
+	ack       chan forensicPersistAck
+	ackHandle uint64
 }
 
 type forensicPersistAck struct {
@@ -1063,12 +1089,11 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	{
 		persistCh, wakeCh, _, logCh := forensicControlCharges(1, 1, 0, 32)
 		total := persistCh + wakeCh + logCh
-		if agentForensicBudget.reserve(forensicBufferClass, total) {
+		if handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, total); ok {
 			c.forensicPersistSignal = make(chan forensicPersistRequest, 1)
 			c.forensicWake = make(chan struct{}, 1)
 			c.stateLog = make(chan string, 32)
-			agentForensicBudget.commit(forensicBufferClass, total)
-			c.forensicControlCharge = total
+			c.commitForensicControl(handle, total)
 		}
 	}
 	raw, err := os.ReadFile(c.state)
@@ -1189,10 +1214,19 @@ func (c *Channel) completeStartupDirtyMark() {
 // Callers must guarantee the charged channels are no longer reachable
 // (construction failure, or the persistence owner has exited).
 func (c *Channel) releaseForensicControlCharge() {
-	if c.forensicControlCharge > 0 {
-		agentForensicBudget.release(forensicBufferClass, c.forensicControlCharge)
-		c.forensicControlCharge = 0
+	for _, handle := range c.forensicControlHandles[:c.forensicControlHandleCount] {
+		agentForensicBudget.releaseHandle(handle)
 	}
+	c.forensicControlHandles = [3]uint64{}
+	c.forensicControlHandleCount = 0
+	c.forensicControlCharge = 0
+}
+
+func (c *Channel) commitForensicControl(handle uint64, charge int) {
+	agentForensicBudget.commitHandle(handle)
+	c.forensicControlHandles[c.forensicControlHandleCount] = handle
+	c.forensicControlHandleCount++
+	c.forensicControlCharge += charge
 }
 
 // parseForensicStateFile strictly validates a forensic state document:
@@ -1202,11 +1236,14 @@ func parseForensicStateFile(raw []byte) (forensicStateFile, bool) {
 	// B10: the parse temporary map is RESERVEd before it is allocated
 	// and RELEASEd when parsing finishes; a failed RESERVE is a failed
 	// parse (the caller degrades), never an uncharged live map.
-	if !agentForensicBudget.reserve(forensicBufferClass, forensicStateParseCharge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicStateParseCharge)
+	if !ok {
 		return forensicStateFile{}, false
 	}
-	defer agentForensicBudget.release(forensicBufferClass, forensicStateParseCharge)
+
 	fields := make(map[string]json.RawMessage, 4)
+	agentForensicBudget.commitHandle(handle)
+	defer agentForensicBudget.releaseHandle(handle)
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if start, err := decoder.Token(); err != nil || start != json.Delim('{') {
 		return forensicStateFile{}, false
@@ -1483,6 +1520,9 @@ func (c *Channel) handleOwnerRequest(request forensicPersistRequest) bool {
 		state == SubsystemStopped || state == SubsystemStoppedUnclean) {
 		if request.ack != nil {
 			request.ack <- forensicPersistAck{}
+			if request.ackHandle != 0 {
+				agentForensicBudget.releaseHandle(request.ackHandle)
+			}
 		}
 		return false
 	}
@@ -1492,6 +1532,9 @@ func (c *Channel) handleOwnerRequest(request forensicPersistRequest) bool {
 	}
 	if request.ack != nil {
 		request.ack <- ack
+		if request.ackHandle != 0 {
+			agentForensicBudget.releaseHandle(request.ackHandle)
+		}
 	}
 	if request.final {
 		result := ExitUncleanStop
@@ -1572,15 +1615,18 @@ func (c *Channel) dirtyMarkForensic() error {
 	}
 	request := forensicPersistRequest{seq: seq, value: value, clean: false}
 	// B09: the ACK channel is RESERVEd before it is made and RELEASEd
-	// once the ACK wait resolves; a failed RESERVE fails the mark.
-	if !agentForensicBudget.reserve(forensicBufferClass, forensicAckChannelCharge) {
+	// by the owner after send; a failed RESERVE fails the mark.
+	ackHandle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicAckChannelCharge)
+	if !ok {
 		return errors.New("startup persistence ack budget unavailable")
 	}
-	defer agentForensicBudget.release(forensicBufferClass, forensicAckChannelCharge)
 	request.ack = make(chan forensicPersistAck, 1)
+	request.ackHandle = ackHandle
+	agentForensicBudget.commitHandle(ackHandle)
 	select {
 	case c.forensicPersistSignal <- request:
 	case <-time.After(c.exitBudget()):
+		agentForensicBudget.releaseHandle(ackHandle)
 		return errors.New("startup persistence timeout")
 	}
 	select {
@@ -1710,22 +1756,20 @@ func (c *Channel) Run(ctx context.Context) {
 	// startup dirty mark below fails into DEGRADED_DISABLED.
 	if c.forensicPersistSignal == nil {
 		charge := 16*int(unsafe.Sizeof(forensicPersistRequest{})) + forensicChanOverhead
-		if agentForensicBudget.reserve(forensicBufferClass, charge) {
+		if handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, charge); ok {
 			c.persistenceMu.Lock()
 			c.forensicPersistSignal = make(chan forensicPersistRequest, 16)
 			c.persistenceMu.Unlock()
-			agentForensicBudget.commit(forensicBufferClass, charge)
-			c.forensicControlCharge += charge
+			c.commitForensicControl(handle, charge)
 		}
 	}
 	if c.forensicWake == nil {
 		charge := forensicChanOverhead
-		if agentForensicBudget.reserve(forensicBufferClass, charge) {
+		if handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, charge); ok {
 			c.persistenceMu.Lock()
 			c.forensicWake = make(chan struct{}, 1)
 			c.persistenceMu.Unlock()
-			agentForensicBudget.commit(forensicBufferClass, charge)
-			c.forensicControlCharge += charge
+			c.commitForensicControl(handle, charge)
 		}
 	}
 	var startupDone chan struct{}
@@ -1755,7 +1799,7 @@ func (c *Channel) Run(ctx context.Context) {
 	defer ticker.Stop()
 	var pending *Report
 	var pendingForensic *ForensicReport
-	pendingForensicCharge := 0
+	var pendingForensicHandle uint64
 	var nextM1, nextForensic time.Time
 	forensicResult := make(chan forensicDeliveryResult, 1)
 	forensicInFlight := false
@@ -1771,13 +1815,13 @@ func (c *Channel) Run(ctx context.Context) {
 		if !result.accepted {
 			c.dropForensic()
 		}
-		agentForensicBudget.release(forensicQueueClass, pendingForensicCharge)
-		pendingForensic, pendingForensicCharge = nil, 0
+		agentForensicBudget.releaseHandle(pendingForensicHandle)
+		pendingForensic, pendingForensicHandle = nil, 0
 		c.forensicPending.Store(false)
 		nextForensic = time.Now()
 	}
 	defer func() {
-		c.shutdown(pending, pendingForensic, pendingForensicCharge, forensicInFlight, forensicResult, finishForensic, startupDone)
+		c.shutdown(pending, pendingForensic, pendingForensicHandle, forensicInFlight, forensicResult, finishForensic, startupDone)
 	}()
 
 	for {
@@ -1813,15 +1857,15 @@ func (c *Channel) Run(ctx context.Context) {
 				continue
 			}
 			if pendingForensic == nil && c.forensicQueue != nil {
-				pendingForensic, pendingForensicCharge, _ = c.forensicQueue.popForensicWithCharge()
+				pendingForensic, _, pendingForensicHandle, _ = c.forensicQueue.popForensicWithCharge()
 				c.forensicPending.Store(pendingForensic != nil)
 			}
 			if pendingForensic != nil && !forensicInFlight &&
 				!now.Before(nextForensic) {
 				if now.Sub(pendingForensic.End) >= reportTTL {
-					agentForensicBudget.release(forensicQueueClass, pendingForensicCharge)
+					agentForensicBudget.releaseHandle(pendingForensicHandle)
 					c.dropForensic()
-					pendingForensic, pendingForensicCharge = nil, 0
+					pendingForensic, pendingForensicHandle = nil, 0
 					c.forensicPending.Store(false)
 					continue
 				}
@@ -1843,7 +1887,7 @@ func (c *Channel) exitBudget() time.Duration {
 	return defaultForensicExitBudget
 }
 
-func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pendingCharge int,
+func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pendingHandle uint64,
 	inFlight bool, delivery <-chan forensicDeliveryResult, finishDelivery func(forensicDeliveryResult, bool), startupDone <-chan struct{}) {
 	expires := time.Now().Add(c.exitBudget())
 	deadline := time.NewTimer(time.Until(expires))
@@ -1863,7 +1907,7 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 			}()
 		}
 	}
-	ackCharge := 0
+	var unsentAckHandle uint64
 	defer func() {
 		stopOwner()
 		c.ownerMu.Lock()
@@ -1876,7 +1920,9 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 			c.setSubsystemState(SubsystemStopped) // DEGRADED_DISABLED
 		}
 		release := func() {
-			agentForensicBudget.release(forensicBufferClass, ackCharge)
+			if unsentAckHandle != 0 {
+				agentForensicBudget.releaseHandle(unsentAckHandle)
+			}
 			c.releaseForensicControlCharge()
 		}
 		if !c.ownerStarted {
@@ -1918,7 +1964,7 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 			c.finalizeExitResult(ExitOwnerUnjoined)
 			go func() {
 				<-delivery
-				agentForensicBudget.release(forensicQueueClass, pendingCharge)
+				agentForensicBudget.releaseHandle(pendingHandle)
 				c.forensicPending.Store(false)
 			}()
 			return
@@ -1937,7 +1983,7 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 		return
 	}
 	if pendingForensic != nil {
-		agentForensicBudget.release(forensicQueueClass, pendingCharge)
+		agentForensicBudget.releaseHandle(pendingHandle)
 		c.dropForensic()
 		c.forensicPending.Store(false)
 	}
@@ -1970,16 +2016,17 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 		c.finalizeExitResult(ExitUncleanStop)
 		return
 	}
-	if agentForensicBudget.reserve(forensicBufferClass, forensicAckChannelCharge) {
-		ackCharge = forensicAckChannelCharge
-		agentForensicBudget.commit(forensicBufferClass, ackCharge)
+	if handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicAckChannelCharge); ok {
 		c.ownerAck = make(chan forensicPersistAck, 1)
 		request.ack = c.ownerAck
+		request.ackHandle = handle
+		agentForensicBudget.commitHandle(handle)
 	}
 	select {
 	case c.forensicPersistSignal <- request:
 		ownerStopping = true
 	case <-deadline.C:
+		unsentAckHandle = request.ackHandle
 		c.finalizeExitResult(ExitOwnerUnjoined)
 		return
 	}
@@ -2048,12 +2095,15 @@ func (c *Channel) sampleResponse(resp *http.Response, rtt time.Duration, receive
 }
 
 func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, accepted bool) {
-	if !agentForensicBudget.reserve(forensicBufferClass, forensicMarshalBufferCharge) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicMarshalBufferCharge)
+	if !ok {
 		return false, false
 	}
-	defer agentForensicBudget.release(forensicBufferClass, forensicMarshalBufferCharge)
+
 	r.MachineID, r.Token = c.machine, c.token
 	body, err := json.Marshal(r)
+	agentForensicBudget.commitHandle(handle)
+	defer agentForensicBudget.releaseHandle(handle)
 	if err != nil || len(body) > maxBody {
 		return false, false
 	}

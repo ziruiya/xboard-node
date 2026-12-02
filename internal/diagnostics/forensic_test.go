@@ -788,20 +788,22 @@ func TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts(
 	t.Run("counts unavailable then storage recovered", func(t *testing.T) {
 		c, ch := testCollector(t)
 
-		if !c.reserveForensicMapBase() {
+		if !c.reserveForensicCountsMapBase() || !c.reserveForensicOverflowMapBase() {
 			t.Fatal("failed to reserve shared forensic counts map base")
 		}
 		c.forensicOverflowUsers = newIntOpenTable[struct{}](MaxForensicOverflowUsers)
+		agentForensicBudget.commitHandle(c.forensicOverflowMapBaseHandle)
 
 		_, used := agentForensicBudget.snapshot()
 		leave := forensicCountsBudget - used[forensicCountsClass] - 64
-		if leave <= 0 || !agentForensicBudget.reserve(forensicCountsClass, leave) {
+		handle, ok := agentForensicBudget.reserveHandle(forensicCountsClass, leave)
+		if !ok {
 			t.Fatal("failed to exhaust forensic counts budget for degraded-user gap")
 		}
 		heldBudget := true
 		defer func() {
 			if heldBudget {
-				agentForensicBudget.release(forensicCountsClass, leave)
+				agentForensicBudget.abortHandle(handle)
 			}
 		}()
 
@@ -813,7 +815,7 @@ func TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts(
 			t.Fatalf("degraded registry count=%d, want 1", got)
 		}
 
-		agentForensicBudget.release(forensicCountsClass, leave)
+		agentForensicBudget.abortHandle(handle)
 		heldBudget = false
 
 		for i := 0; i < 3; i++ {
@@ -932,13 +934,14 @@ func TestF3T4RegistryCountsRecoveryOnlyAppliesNextWindow(t *testing.T) {
 	if leave <= 0 {
 		t.Fatal("counts budget was already exhausted while preparing the combined gap")
 	}
-	if !agentForensicBudget.reserve(forensicCountsClass, leave) {
+	handle, ok := agentForensicBudget.reserveHandle(forensicCountsClass, leave)
+	if !ok {
 		t.Fatal("failed to reserve counts budget gap")
 	}
 	heldBudget := true
 	defer func() {
 		if heldBudget {
-			agentForensicBudget.release(forensicCountsClass, leave)
+			agentForensicBudget.abortHandle(handle)
 		}
 	}()
 
@@ -965,7 +968,7 @@ func TestF3T4RegistryCountsRecoveryOnlyAppliesNextWindow(t *testing.T) {
 
 	// Release the counts budget, then verify U and a newly arrived V cannot
 	// acquire a full sketch while the window's irreversible flag remains set.
-	agentForensicBudget.release(forensicCountsClass, leave)
+	agentForensicBudget.abortHandle(handle)
 	heldBudget = false
 
 	for _, id := range []int{U, 9002} {
@@ -1271,10 +1274,11 @@ func TestF3T1ExistingSketchWholeWindowSealSuppression(t *testing.T) {
 	_, used := agentForensicBudget.snapshot()
 	leave := forensicCountsBudget - used[forensicCountsClass] - 64
 	if leave > 0 {
-		if !agentForensicBudget.reserve(forensicCountsClass, leave) {
+		handle, ok := agentForensicBudget.reserveHandle(forensicCountsClass, leave)
+		if !ok {
 			t.Fatal("failed to exhaust counts budget")
 		}
-		defer agentForensicBudget.release(forensicCountsClass, leave)
+		defer agentForensicBudget.abortHandle(handle)
 	}
 	c.markForensicDegraded(77)
 	if _, exists := c.forensicUsers.Get(77); !exists {
@@ -1403,10 +1407,11 @@ func TestP02T7BudgetFailureDoesNotImpersonateIPUnavailability(t *testing.T) {
 	_, used := agentForensicBudget.snapshot()
 	leave := forensicSketchBudget - used[forensicSketchClass] - 64
 	if leave > 0 {
-		if !agentForensicBudget.reserve(forensicSketchClass, leave) {
+		handle, ok := agentForensicBudget.reserveHandle(forensicSketchClass, leave)
+		if !ok {
 			t.Fatal("failed to exhaust sketch budget")
 		}
-		defer agentForensicBudget.release(forensicSketchClass, leave)
+		defer agentForensicBudget.abortHandle(handle)
 	}
 	session := c.openDomain(testBase, 1001, src, dst, false, 443, "budget.example")
 	if session == nil {

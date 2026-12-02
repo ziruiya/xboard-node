@@ -69,15 +69,18 @@ var forensicBudgetCaps = [forensicBudgetClassCount]int{
 }
 
 type ledgerRecord struct {
+	id        uint64
 	size      int
 	allocated bool
 }
 
 type forensicBudgetLedger struct {
-	mu       sync.Mutex
-	used     [forensicBudgetClassCount]int
-	reserved [forensicBudgetClassCount]int
-	records  [forensicBudgetClassCount][]ledgerRecord
+	mu          sync.Mutex
+	nextID      uint64
+	selfBacking [forensicBudgetClassCount]int
+	used        [forensicBudgetClassCount]int
+	reserved    [forensicBudgetClassCount]int
+	records     [forensicBudgetClassCount][]ledgerRecord
 }
 
 var agentForensicBudget forensicBudgetLedger
@@ -89,276 +92,111 @@ func (b *forensicBudgetLedger) resetForTest() {
 	b.mu.Lock()
 	b.used = [forensicBudgetClassCount]int{}
 	b.reserved = [forensicBudgetClassCount]int{}
+	b.nextID = 0
+	b.selfBacking = [forensicBudgetClassCount]int{}
 	b.records = [forensicBudgetClassCount][]ledgerRecord{}
 	b.mu.Unlock()
 }
 
-// compactRecordsLocked drops fully settled (zero-size) ownership records
-// so the record list stays proportional to live ownership, not history.
-func (b *forensicBudgetLedger) compactRecordsLocked(class forensicBudgetClass) {
-	records := b.records[class]
-	kept := records[:0]
-	for _, record := range records {
-		if record.size > 0 {
-			kept = append(kept, record)
-		}
-	}
-	b.records[class] = kept
-}
+const ledgerRecordSize = int(unsafe.Sizeof(ledgerRecord{}))
 
 func (b *forensicBudgetLedger) totalLocked() int {
 	total := 0
-	for _, used := range b.used {
-		total += used
+	for class, used := range b.used {
+		total += used + b.selfBacking[class]
 	}
 	return total
 }
 
-func (b *forensicBudgetLedger) reserve(class forensicBudgetClass, size int) bool {
+func (b *forensicBudgetLedger) growRecordsLocked(class forensicBudgetClass, capacity int) {
+	old := b.records[class]
+	records := make([]ledgerRecord, len(old), capacity)
+	copy(records, old)
+	b.records[class] = records
+	b.selfBacking[class] += (capacity - cap(old)) * ledgerRecordSize
+}
+
+func (b *forensicBudgetLedger) reserveHandle(class forensicBudgetClass, size int) (uint64, bool) {
 	if size <= 0 || class >= forensicBudgetClassCount {
-		return false
+		return 0, false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.used[class]+size > forensicBudgetCaps[class] || b.totalLocked()+size > ForensicMemoryBudget {
-		return false
+	records := b.records[class]
+	capacity := cap(records)
+	if len(records) == capacity {
+		capacity = max(2*capacity, 16)
 	}
+	growth := (capacity - cap(records)) * ledgerRecordSize
+	if size > forensicBudgetCaps[class]-b.used[class] || size > ForensicMemoryBudget-b.totalLocked()-growth {
+		return 0, false
+	}
+	if growth > 0 {
+		b.growRecordsLocked(class, capacity)
+		records = b.records[class]
+	}
+	// The low bits identify the class without retaining a separate index.
+	b.nextID++
+	id := b.nextID<<3 | uint64(class)
+	records = records[:len(records)+1]
+	records[len(records)-1] = ledgerRecord{id: id, size: size}
+	b.records[class] = records
 	b.used[class] += size
 	b.reserved[class] += size
-	b.records[class] = append(b.records[class], ledgerRecord{size: size})
-	return true
+	return id, true
 }
 
-// closeRecordsLocked settles amount against ownership records. Allocated
-// records are settled first when preferAllocated is set; a partial settle
-// splits the record so the remainder keeps its exact ownership state.
-func (b *forensicBudgetLedger) closeRecordsLocked(class forensicBudgetClass, amount int, preferAllocated bool) bool {
-	records := b.records[class]
-	// Phase 1: an exact-size ownership record is the strongest identity
-	// match (reservations are bound to concrete objects by size+state).
-	// Prefer the requested state among exact matches: releasing an
-	// allocated object A must never consume another object's still-open
-	// reservation R of the same size, and releasing an uncommitted
-	// reserve pair must settle its own record, not an allocated one.
-	for _, wantAllocated := range []bool{preferAllocated, !preferAllocated} {
-		for i := range records {
-			if records[i].allocated == wantAllocated && records[i].size == amount {
-				records[i].size = 0
-				if !wantAllocated {
-					b.reserved[class] -= amount
-				}
-				b.records[class] = records
-				return true
+func (b *forensicBudgetLedger) lookupLocked(id uint64) (forensicBudgetClass, int) {
+	class := forensicBudgetClass(id & 7)
+	if id != 0 && class < forensicBudgetClassCount {
+		records := b.records[class]
+		for i := len(records) - 1; i >= 0; i-- {
+			if records[i].id == id {
+				return class, i
 			}
 		}
 	}
-	// Phase 2: aggregate settle across records, preferred state first.
-	remaining := amount
-	settle := func(wantAllocated bool) {
-		for i := 0; i < len(records) && remaining > 0; i++ {
-			if records[i].allocated != wantAllocated || records[i].size == 0 {
-				continue
-			}
-			take := min(records[i].size, remaining)
-			records[i].size -= take
-			remaining -= take
-			if !wantAllocated {
-				b.reserved[class] -= take
-			}
-		}
-	}
-	if preferAllocated {
-		settle(true)
-		settle(false)
-	} else {
-		settle(false)
-		settle(true)
-	}
-	b.records[class] = records
-	return remaining == 0
+	return class, -1
 }
 
-func (b *forensicBudgetLedger) closeAmountLocked(class forensicBudgetClass, amount int, wantAllocated bool) bool {
-	remaining := amount
-	records := b.records[class]
-	for i := 0; i < len(records) && remaining > 0; i++ {
-		if records[i].allocated != wantAllocated || records[i].size == 0 {
-			continue
-		}
-		take := min(records[i].size, remaining)
-		records[i].size -= take
-		remaining -= take
-		if !wantAllocated {
-			b.reserved[class] -= take
-		}
-	}
-	b.records[class] = records
-	return remaining == 0
-}
-
-// commitAmountLocked marks exactly amount of reserved records allocated.
-func (b *forensicBudgetLedger) commitAmountLocked(class forensicBudgetClass, amount int) bool {
-	remaining := amount
-	records := b.records[class]
-	for i := 0; i < len(records) && remaining > 0; i++ {
-		if records[i].allocated || records[i].size == 0 {
-			continue
-		}
-		take := min(records[i].size, remaining)
-		if take == records[i].size {
-			records[i].allocated = true
-		} else {
-			records[i].size -= take
-			records = append(records, ledgerRecord{size: take, allocated: true})
-		}
-		remaining -= take
-	}
-	if remaining != 0 {
-		return false
-	}
-	b.records[class] = records
-	b.reserved[class] -= amount
-	return true
-}
-
-func (b *forensicBudgetLedger) release(class forensicBudgetClass, size int) {
-	if size <= 0 || class >= forensicBudgetClassCount {
-		return
-	}
+func (b *forensicBudgetLedger) commitHandle(id uint64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if size > b.used[class] {
-		panic("diagnostics: forensic memory budget underflow")
+	class, i := b.lookupLocked(id)
+	if i < 0 || b.records[class][i].allocated {
+		return false
 	}
-	// RELEASE settles allocated ownership first: releasing object A must
-	// never consume the still-open reservation R of another object.
-	if !b.closeRecordsLocked(class, size, true) {
-		panic("diagnostics: forensic memory budget record mismatch on release")
+	record := &b.records[class][i]
+	record.allocated = true
+	b.reserved[class] -= record.size
+	return true
+}
+
+func (b *forensicBudgetLedger) abortHandle(id uint64) {
+	b.settleHandle(id, false)
+}
+
+func (b *forensicBudgetLedger) releaseHandle(id uint64) {
+	b.settleHandle(id, true)
+}
+
+func (b *forensicBudgetLedger) settleHandle(id uint64, allocated bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	class, i := b.lookupLocked(id)
+	if i < 0 || b.records[class][i].allocated != allocated {
+		panic("diagnostics: forensic memory handle absent or in wrong ownership state")
 	}
+	records := b.records[class]
+	size := records[i].size
 	b.used[class] -= size
-	b.compactRecordsLocked(class)
-}
-
-// commit converts a reservation into allocated ownership.  It does not change
-// the ledger occupancy; it only changes the audit category from reserved to
-// allocated-and-owned.
-func (b *forensicBudgetLedger) commit(class forensicBudgetClass, size int) bool {
-	if size <= 0 || class >= forensicBudgetClassCount {
-		return false
+	if !allocated {
+		b.reserved[class] -= size
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.reserved[class] < size {
-		return false
-	}
-	remaining := size
-	records := b.records[class]
-	for i := 0; i < len(records) && remaining > 0; i++ {
-		if records[i].allocated || records[i].size == 0 {
-			continue
-		}
-		take := min(records[i].size, remaining)
-		if take == records[i].size {
-			records[i].allocated = true
-		} else {
-			records[i].size -= take
-			records = append(records, ledgerRecord{size: take, allocated: true})
-		}
-		remaining -= take
-	}
-	b.records[class] = records
-	b.reserved[class] -= size
-	b.compactRecordsLocked(class)
-	return true
-}
-
-// abort returns an uncommitted reservation: it settles reserved records
-// first and never touches allocated ownership.
-func (b *forensicBudgetLedger) abort(class forensicBudgetClass, size int) {
-	if size <= 0 || class >= forensicBudgetClassCount {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if size > b.used[class] {
-		panic("diagnostics: forensic memory budget underflow")
-	}
-	if !b.closeRecordsLocked(class, size, false) {
-		panic("diagnostics: forensic memory budget record mismatch on abort")
-	}
-	b.used[class] -= size
-	b.compactRecordsLocked(class)
-}
-
-// transfer changes ownership without changing ledger occupancy.
-func (b *forensicBudgetLedger) transfer(class forensicBudgetClass, size int) {
-	if size <= 0 {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	// The object remains allocated; this hook is intentionally a consistency
-	// marker for ownership transfer and must not add or remove charge.
-}
-
-// resize protects old+new capacity: the caller reserves the replacement
-// before invoking resize, migrates live objects, and only then settles old.
-func (b *forensicBudgetLedger) resize(class forensicBudgetClass, oldCharge, newCharge int) bool {
-	if oldCharge < 0 || newCharge < 0 || class >= forensicBudgetClassCount {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if oldCharge > b.used[class] {
-		return false
-	}
-	if newCharge > forensicBudgetCaps[class] {
-		return false
-	}
-	total := b.totalLocked() - oldCharge + newCharge
-	if total > ForensicMemoryBudget {
-		return false
-	}
-	if oldCharge > 0 {
-		b.closeRecordsLocked(class, oldCharge, true)
-		b.used[class] -= oldCharge
-	}
-	if newCharge > 0 {
-		b.used[class] += newCharge
-		b.records[class] = append(b.records[class], ledgerRecord{size: newCharge, allocated: true})
-	}
-	return true
-}
-
-func (b *forensicBudgetLedger) replace(class forensicBudgetClass, oldAndTemporary, replacement int) bool {
-	if oldAndTemporary < 0 || replacement <= 0 || class >= forensicBudgetClassCount {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if oldAndTemporary > b.used[class] {
-		return false
-	}
-	oldCharge := oldAndTemporary - replacement
-	if oldCharge < 0 {
-		return false
-	}
-	total := b.totalLocked() - oldCharge
-	if replacement > forensicBudgetCaps[class] || total > ForensicMemoryBudget {
-		return false
-	}
-	// The temporary reservation (replacement) becomes the allocated new
-	// backing; the old backing (oldCharge) is settled as allocated.
-	if !b.commitAmountLocked(class, replacement) {
-		return false
-	}
-	if oldCharge > 0 {
-		if !b.closeAmountLocked(class, oldCharge, true) {
-			return false
-		}
-		b.used[class] -= oldCharge
-	}
-	return true
+	last := len(records) - 1
+	records[i] = records[last]
+	records[last] = ledgerRecord{}
+	b.records[class] = records[:last]
 }
 
 func (b *forensicBudgetLedger) snapshot() (int, [forensicBudgetClassCount]int) {
@@ -381,8 +219,9 @@ func (b *forensicBudgetLedger) reservedSnapshot() (int, [forensicBudgetClassCoun
 // allocated and reserved bytes from public container state and never reads the
 // ledger charge fields.
 type AuditMemory struct {
-	Allocated [forensicBudgetClassCount]int
-	Reserved  [forensicBudgetClassCount]int
+	Allocated         [forensicBudgetClassCount]int
+	LedgerSelfBacking int
+	Reserved          [forensicBudgetClassCount]int
 }
 
 func (a AuditMemory) TotalAllocated() int {
@@ -442,14 +281,17 @@ func auditCollectorMemoryByClass(c *Collector) [forensicBudgetClassCount]int {
 	if c.forensicUsers != nil {
 		costs[forensicSketchClass] += c.forensicUsers.Cost()
 		c.forensicUsers.Range(func(_ int, u *forensicUserWindow) bool {
-			costs[forensicSketchClass] += forensicSketchCharge()
+			costs[forensicSketchClass] += int(unsafe.Sizeof(*u))
+			if u.top != nil {
+				costs[forensicSketchClass] += int(unsafe.Sizeof(*u.top)) + cap(u.top.counters)*int(unsafe.Sizeof(ssCounter{}))
+			}
 			return true
 		})
 	}
 	if c.forensicCounts != nil {
 		costs[forensicCountsClass] += c.forensicCounts.Cost()
 		c.forensicCounts.Range(func(_ int, u *forensicCountsOnlyUser) bool {
-			costs[forensicCountsClass] += forensicCountsCharge()
+			costs[forensicCountsClass] += int(unsafe.Sizeof(*u))
 			return true
 		})
 	}
@@ -459,19 +301,46 @@ func auditCollectorMemoryByClass(c *Collector) [forensicBudgetClassCount]int {
 	if c.forensicSessions != nil {
 		costs[forensicSessionClass] += c.forensicSessions.Cost()
 		c.forensicSessions.Range(func(_ *Session, s *forensicSessionState) bool {
-			costs[forensicSessionClass] += int(unsafe.Sizeof(forensicSessionState{}))
+			costs[forensicSessionClass] += int(unsafe.Sizeof(*s))
 			return true
 		})
+	}
+	for state := c.forensicRetiredSessions; state != nil; state = state.retiredNext {
+		costs[forensicSessionClass] += int(unsafe.Sizeof(*state))
 	}
 	return costs
 }
 
+// auditLedgerBacking reads the actual record slices. Their backing is B11.
+func auditLedgerBacking(l *forensicBudgetLedger) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	total := 0
+	for _, records := range l.records {
+		total += cap(records) * int(unsafe.Sizeof(ledgerRecord{}))
+	}
+	return total
+}
+
+// AuditMemoryReconcile checks ledger total == allocated + reserved + self-backing.
 func AuditMemoryReconcile(a AuditMemory, l *forensicBudgetLedger) bool {
 	if l == nil {
 		return false
 	}
-	ledgerTotal, _ := l.snapshot()
-	reservedTotal, _ := l.reservedSnapshot()
-	return ledgerTotal == a.TotalAllocated()+a.TotalReserved() &&
-		reservedTotal == a.TotalReserved()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	actualBacking := 0
+	for _, records := range l.records {
+		actualBacking += cap(records) * ledgerRecordSize
+	}
+	if actualBacking != a.LedgerSelfBacking ||
+		l.totalLocked() != a.TotalAllocated()+a.TotalReserved()+a.LedgerSelfBacking {
+		return false
+	}
+	for class, used := range l.used {
+		if l.reserved[class] != a.Reserved[class] || used != a.Allocated[class]+a.Reserved[class] {
+			return false
+		}
+	}
+	return true
 }
