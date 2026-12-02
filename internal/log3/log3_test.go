@@ -1,7 +1,12 @@
 package log3
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,7 +16,7 @@ import (
 	"time"
 )
 
-func TestAggregatorAllFactsAndDedupe(t *testing.T) {
+func TestAggregatorRetainsIndependentFactsForSameDomain(t *testing.T) {
 	r, _ := NewRing(t.TempDir(), 12, "secret")
 	a := NewAggregator(r, 1, 7)
 	h := HourStart(time.Now())
@@ -31,13 +36,13 @@ func TestAggregatorAllFactsAndDedupe(t *testing.T) {
 	for _, row := range rows {
 		got[row.FactSource] = true
 	}
-	for _, fact := range []string{"requested_domain", "requested_ip", "resolved_ip", "sni_observed"} {
+	for _, fact := range []string{"requested_domain", "requested_ip", "resolved_ip", "sni_observed", "dns_query"} {
 		if !got[fact] {
 			t.Errorf("missing fact %s", fact)
 		}
 	}
-	if got["dns_query"] {
-		t.Errorf("dns_query should be deduplicated against requested_domain")
+	if len(rows) < 5 {
+		t.Errorf("independent same-domain facts were not retained: %d rows", len(rows))
 	}
 }
 
@@ -46,7 +51,7 @@ func TestTopKOverflowAccounting(t *testing.T) {
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
 	for i := 0; i < TopK+20; i++ {
-		a.Record(Observation{Window: h, UserID: 9, DestDomain: filepath.Base(t.Name()) + string(rune(i)), DestPort: 443, FactSource: "requested_domain", BytesUp: int64(i + 1)})
+		a.Record(Observation{Window: h, UserID: 9, DestDomain: filepath.Base(t.Name()) + string(rune(i)), DestPort: 443, FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: int64(i + 1), BytesDown: int64(i + 2)})
 	}
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
@@ -62,6 +67,13 @@ func TestTopKOverflowAccounting(t *testing.T) {
 	}
 	if overflowCount != 20 {
 		t.Errorf("omitted_count=%d want 20", overflowCount)
+	}
+	for _, row := range rows {
+		if row.Overflow {
+			if row.Sessions != 20 || row.Established != 40 || row.DialFail != 60 || row.BytesUp != 210 || row.BytesDown != 230 {
+				t.Errorf("overflow stats not summed: %+v", row)
+			}
+		}
 	}
 }
 
@@ -88,9 +100,9 @@ func TestRingEvictionAndEncryptedRoundTrip(t *testing.T) {
 	if _, err := r.ReadSlice([]int{2}, h, h.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	r.mu.Lock()
-	r.evictLocked(time.Now().UTC())
-	r.mu.Unlock()
+	if err := r.Evict(time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	rows, _ := r.ReadSlice([]int{2}, h, h.Add(time.Hour))
 	if len(rows) != 0 {
 		t.Errorf("old row survived time eviction")
@@ -228,6 +240,346 @@ func TestFreezeHashMismatchRetriesThenAckFailed(t *testing.T) {
 	}
 	if failed != 1 {
 		t.Errorf("failed ack=%d want 1", failed)
+	}
+}
+
+func TestReadSliceAndFreezeUploadEmptyArray(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HourStart(time.Now())
+	rows, err := r.ReadSlice([]int{5}, h, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows == nil || len(rows) != 0 {
+		t.Fatalf("empty slice = %#v, want non-nil empty slice", rows)
+	}
+	var body []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		switch rq.URL.Path {
+		case "/api/v2/diagnostics/destlog/commands":
+			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 42, UserIDs: []int{5}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
+		case "/api/v2/diagnostics/destlog/slices":
+			body, _ = io.ReadAll(rq.Body)
+			var p struct {
+				RowCount int    `json:"row_count"`
+				SHA256   string `json:"sha256"`
+				Rows     []Row  `json:"rows"`
+			}
+			_ = json.Unmarshal(body, &p)
+			_ = json.NewEncoder(w).Encode(SliceReply{HashOK: p.RowCount == 0 && p.Rows != nil && len(p.Rows) == 0 && p.SHA256 == CanonicalHash([]Row{})})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		}
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 3, 1, r)
+	c.SetHTTPClient(server.Client())
+	if err := c.PollOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if string(body) == "" || !bytes.Contains(body, []byte(`"rows":[]`)) || bytes.Contains(body, []byte(`"rows":null`)) {
+		t.Fatalf("empty upload rows shape: %s", body)
+	}
+}
+
+func TestFreezeCommandNodeScopeSkipsWithoutAckOrPin(t *testing.T) {
+	r, _ := NewRing(t.TempDir(), 1, "token")
+	h := HourStart(time.Now())
+	posts, acks := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		switch rq.URL.Path {
+		case "/api/v2/diagnostics/destlog/commands":
+			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 7, NodeID: 9, UserIDs: []int{2}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
+		case "/api/v2/diagnostics/destlog/slices":
+			posts++
+			w.WriteHeader(http.StatusOK)
+		default:
+			acks++
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 3, 1, r)
+	c.SetHTTPClient(server.Client())
+	if err := c.PollOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	pins := len(r.pinSpecs)
+	r.mu.Unlock()
+	if posts != 0 || acks != 0 || pins != 0 {
+		t.Fatalf("wrong-node command side effects: posts=%d acks=%d pins=%d", posts, acks, pins)
+	}
+}
+
+func TestFreezeAckFailureKeepsPinAndAckPrecedesUnpin(t *testing.T) {
+	r, _ := NewRing(t.TempDir(), 1, "token")
+	h := HourStart(time.Now())
+	_ = r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 5, FactSource: "requested_ip"})
+	ackCalls, pinPresentAtAck := 0, false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		switch rq.URL.Path {
+		case "/api/v2/diagnostics/destlog/commands":
+			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 15, UserIDs: []int{5}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
+		case "/api/v2/diagnostics/destlog/slices":
+			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 15, HashOK: true})
+		default:
+			ackCalls++
+			r.mu.Lock()
+			pinPresentAtAck = len(r.pinSpecs) == 1
+			r.mu.Unlock()
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 3, 1, r)
+	c.SetHTTPClient(server.Client())
+	if err := c.PollOnce(t.Context()); err == nil {
+		t.Fatal("expected ack error")
+	}
+	r.mu.Lock()
+	pinsAfter := len(r.pinSpecs)
+	r.mu.Unlock()
+	if ackCalls != 1 || !pinPresentAtAck || pinsAfter != 1 {
+		t.Fatalf("ack ordering/pin preservation: calls=%d present_at_ack=%v pins_after=%d", ackCalls, pinPresentAtAck, pinsAfter)
+	}
+}
+
+func TestReadSliceCorruptWindowRecordReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := NewRing(dir, 1, "token")
+	h := HourStart(time.Now())
+	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("ring entries=%d", len(entries))
+	}
+	if err := os.WriteFile(filepath.Join(dir, entries[0].Name()), []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ReadSlice(nil, h, h.Add(time.Hour)); err == nil {
+		t.Fatal("corrupt in-window record was silently skipped")
+	}
+}
+
+func TestRingHardCapReturnsErrRingFullWhenAllCandidatesPinned(t *testing.T) {
+	dir := t.TempDir()
+	h := HourStart(time.Now())
+	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"}
+	encoded, _ := json.Marshal(row)
+	recordSize := int64(len(encoded) + 12 + 16)
+	name := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", h.Unix(), 1, 1, time.Now().UnixNano())
+	if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(dir, name), Capacity-recordSize+1); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("full-ring", []int{1}, h, h.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Append(row); !errors.Is(err, ErrRingFull) {
+		t.Fatalf("Append error=%v want ErrRingFull", err)
+	}
+	stats := r.Stats()
+	if stats.Bytes > Capacity || stats.Dropped != 1 {
+		t.Fatalf("ring stats after rejected append: %+v", stats)
+	}
+}
+
+func TestEvidenceQualityMergesByMinimum(t *testing.T) {
+	r, _ := NewRing(t.TempDir(), 1, "token")
+	a := NewAggregator(r, 1, 1)
+	h := HourStart(time.Now())
+	obs := Observation{Window: h, UserID: 1, DestDomain: "quality.example", FactSource: "requested_domain", EvidenceQuality: 1}
+	a.Record(obs)
+	obs.EvidenceQuality = 0
+	a.Record(obs)
+	obs.EvidenceQuality = 1
+	a.Record(obs)
+	for _, row := range a.rows {
+		if row.EvidenceQuality != 0 {
+			t.Fatalf("quality merged to %d, want minimum 0", row.EvidenceQuality)
+		}
+	}
+}
+
+func TestAggregatorKeyIncludesAgentGeneration(t *testing.T) {
+	r, _ := NewRing(t.TempDir(), 1, "token")
+	a := NewAggregator(r, 1, 1)
+	h := HourStart(time.Now())
+	for _, generation := range []int{1, 2} {
+		a.Record(Observation{Window: h, UserID: 1, DestDomain: "generation.example", FactSource: "requested_domain", AgentGeneration: generation, Sessions: 1})
+	}
+	if len(a.rows) != 2 {
+		t.Fatalf("same destination in two generations produced %d row keys", len(a.rows))
+	}
+}
+
+func TestFreezePollOnceConcurrentCallReturnsImmediately(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		calls++
+		close(entered)
+		<-release
+		_ = json.NewEncoder(w).Encode(FreezePoll{})
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 3, 1, DisabledRing())
+	c.SetHTTPClient(server.Client())
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- c.PollOnce(t.Context()) }()
+	<-entered
+	if err := c.PollOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("concurrent poll made %d HTTP requests, want 1", calls)
+	}
+}
+
+func TestFreezeStartEvictsRetentionWithoutWrites(t *testing.T) {
+	r, _ := NewRing(t.TempDir(), 1, "token")
+	old := HourStart(time.Now().Add(-Retention - time.Hour))
+	if err := r.Append(Row{WindowStartUTC: old.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"}); err != nil {
+		t.Fatal(err)
+	}
+	c := NewFreezeClient("http://127.0.0.1:1", "token", 1, 1, 1, r)
+	c.SetPollInterval(time.Hour)
+	ctx, cancel := context.WithCancel(t.Context())
+	c.Start(ctx)
+	cancel()
+	c.Stop()
+	rows, err := r.ReadSlice(nil, old, old.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("Start did not evict expired row: %d rows", len(rows))
+	}
+}
+
+func TestFreezeTickerEvictsRowsAddedAfterStart(t *testing.T) {
+	r, _ := NewRing(t.TempDir(), 1, "token")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		_ = json.NewEncoder(w).Encode(FreezePoll{})
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 1, 1, r)
+	c.SetHTTPClient(server.Client())
+	c.SetPollInterval(10 * time.Millisecond)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.Start(ctx)
+	defer c.Stop()
+	old := HourStart(time.Now().Add(-Retention - time.Hour))
+	if err := r.Append(Row{WindowStartUTC: old.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for r.DiskBytes() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := r.DiskBytes(); got != 0 {
+		t.Fatalf("ticker did not evict expired row; ring bytes=%d", got)
+	}
+}
+
+func TestAggregatorBudgetCapFoldsStatsAndOverflow(t *testing.T) {
+	r, _ := NewRing(t.TempDir(), 1, "token")
+	a := NewAggregator(r, 1, 1)
+	h := HourStart(time.Now())
+	total := MemoryBudget/512 + 1
+	for i := 0; i < total; i++ {
+		a.Record(Observation{Window: h, UserID: 9, DestDomain: fmt.Sprintf("budget-%d.example", i), FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: 4, BytesDown: 5})
+	}
+	if len(a.rows) != MemoryBudget/512 {
+		t.Fatalf("retained rows=%d want %d", len(a.rows), MemoryBudget/512)
+	}
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.ReadSlice([]int{9}, h, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var overflow *Row
+	for i := range rows {
+		if rows[i].Overflow {
+			overflow = &rows[i]
+			break
+		}
+	}
+	if overflow == nil {
+		t.Fatal("missing overflow row")
+	}
+	omitted := int64(total - TopK)
+	if overflow.OmittedCount != omitted || overflow.Sessions != omitted || overflow.Established != omitted*2 || overflow.DialFail != omitted*3 || overflow.BytesUp != omitted*4 || overflow.BytesDown != omitted*5 {
+		t.Fatalf("overflow accounting mismatch: %+v, omitted=%d", *overflow, omitted)
+	}
+}
+
+func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
+	dir := t.TempDir()
+	h := HourStart(time.Now())
+	fillerName := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", h.Unix(), 1, 1, time.Now().UnixNano())
+	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1", Sessions: 1}
+	encoded, _ := json.Marshal(row)
+	frameSize := int64(len(encoded) + 12 + 16)
+	fillerSize := Capacity - frameSize - frameSize/2
+	if err := os.WriteFile(filepath.Join(dir, fillerName), []byte{}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(dir, fillerName), fillerSize); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("flush-failure", []int{1}, h, h.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	a := NewAggregator(r, 1, 1)
+	a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1", Sessions: 1})
+	a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "2.2.2.2", Sessions: 1})
+	if err := a.Flush(); !errors.Is(err, ErrRingFull) {
+		t.Fatalf("first flush error=%v want ErrRingFull", err)
+	}
+	if err := os.Remove(filepath.Join(dir, fillerName)); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.currentBytes -= fillerSize
+	r.mu.Unlock()
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.ReadSlice([]int{1}, h, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[string]int{}
+	for _, got := range rows {
+		counts[got.DestIP]++
+	}
+	if counts["1.1.1.1"] != 1 || counts["2.2.2.2"] != 1 {
+		t.Fatalf("retry duplicated or lost rows: %+v", counts)
 	}
 }
 

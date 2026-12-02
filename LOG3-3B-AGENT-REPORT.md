@@ -116,3 +116,19 @@ The runnable binary was built only as:
 ## Pin eviction fix
 
 Pinned ring slices now bypass time-based retention eviction as well as capacity eviction until their pin expires or is released. The eviction path evaluates pin status once only when a row otherwise qualifies for removal. A regression test verifies that an old pinned row survives while an unpinned row of the same age is evicted in the same eviction pass; the coordinator-owned `TestZCoordPinnedSliceSurvivesEviction` probe also passes.
+
+## GPT review round-3 fixes
+
+- **Empty slices:** `ReadSlice` returns a non-nil empty slice, and freeze uploads preserve `rows: []`, `row_count: 0`, and the canonical hash of `[]`. Tested by `TestReadSliceAndFreezeUploadEmptyArray`.
+- **Command node scope:** commands for another nonzero node ID are skipped before pinning, upload, or ack. Tested by `TestFreezeCommandNodeScopeSkipsWithoutAckOrPin`.
+- **Ring hard cap:** NewRing scans existing bytes, Append accounts encrypted frame sizes and evicts before crossing 128 MiB, and all-pinned capacity failures return `ErrRingFull` and increment dropped stats. Tested by `TestRingHardCapReturnsErrRingFullWhenAllCandidatesPinned`.
+- **Periodic retention:** exported `Ring.Evict` is invoked at Start and on every ticker interval, independently of write volume. Tested by `TestFreezeStartEvictsRetentionWithoutWrites`, `TestFreezeTickerEvictsRowsAddedAfterStart`, and `TestRingEvictionAndEncryptedRoundTrip`.
+- **Ack before unpin:** successful upload acks first; an ack error is returned and preserves the pin. Tested by `TestFreezeAckFailureKeepsPinAndAckPrecedesUnpin`.
+- **Read integrity:** unreadable, undecryptable, or unparsable records identified as belonging to the requested filename window now fail the slice read; recent undecryptable files are conservatively pinned. Tested by `TestReadSliceCorruptWindowRecordReturnsError`.
+- **Evidence quality:** removed implicit zero-to-one promotion and merge by minimum; tracker `registerDestlog` (including SNI/DNS classification) and sniffed-DNS emission explicitly set quality 1. Tested by `TestEvidenceQualityMergesByMinimum` and the coordinator sniff acceptance.
+- **Aggregator budget:** row keys are capped at `MemoryBudget/512`; new keys beyond the cap fold into per-(node,user,hour) omitted stats instead of being dropped. Tested by `TestAggregatorBudgetCapFoldsStatsAndOverflow`.
+- **Overflow statistics:** Top-K and budget overflow rows sum all five observation counters and carry combined omitted counts. Tested by `TestTopKOverflowAccounting` and `TestAggregatorBudgetCapFoldsStatsAndOverflow`.
+- **Flush recovery:** Flush snapshots and clears under lock, appends outside it, and restores only pending inputs after append failure. Tested by `TestAggregatorFlushFailureRetriesOnlyUnappendedRows`.
+- **Generation keying:** `AgentGeneration` is part of the aggregation key. Tested by `TestAggregatorKeyIncludesAgentGeneration`.
+- **Fact independence:** same-domain `dns_query` and `requested_domain` facts coexist without cross-suppression. Tested by `TestAggregatorRetainsIndependentFactsForSameDomain`; the coordinator `TestZJointLog3RealSniff` gate must continue to show no `dns_query` row for `localhost`.
+- **Poll guard:** concurrent `PollOnce` calls do not issue overlapping polls. Tested by `TestFreezePollOnceConcurrentCallReturnsImmediately`.
