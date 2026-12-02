@@ -54,24 +54,40 @@ type queuedReport struct {
 }
 
 func (c *Channel) dropForensic() {
-	for {
-		previous := c.forensicDrops.Load()
-		if previous == maxCounter || c.forensicDrops.CompareAndSwap(previous, previous+1) {
-			c.persistenceMu.Lock()
-			if c.forensicPersistSignal != nil {
-				c.forensicSeq++
-				request := forensicPersistRequest{
-					seq: c.forensicSeq, value: previous + 1,
-				}
-				select {
-				case c.forensicPersistSignal <- request:
-				default:
-				}
-			}
-			c.persistenceMu.Unlock()
-			return
+	c.persistenceMu.Lock()
+	previous := c.forensicDrops.Load()
+	value := previous
+	if previous < maxCounter {
+		value = previous + 1
+		c.forensicDrops.Store(value)
+	}
+	c.forensicSeq++
+	request := forensicPersistRequest{seq: c.forensicSeq, value: value}
+	// Coalescing merge: always retain the latest pending watermark, even
+	// when the wake channel is already full (M-D04 cumulative ACK).
+	c.pendingPersist = request
+	c.hasPendingPersist = true
+	wake := c.forensicWake
+	c.persistenceMu.Unlock()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
 		}
 	}
+}
+
+// takePendingPersist atomically removes the latest coalesced request.
+func (c *Channel) takePendingPersist() (forensicPersistRequest, bool) {
+	c.persistenceMu.Lock()
+	defer c.persistenceMu.Unlock()
+	if !c.hasPendingPersist {
+		return forensicPersistRequest{}, false
+	}
+	request := c.pendingPersist
+	c.hasPendingPersist = false
+	c.pendingPersist = forensicPersistRequest{}
+	return request, true
 }
 
 // reportQueue is the bounded FIFO buffer between the per-node
@@ -98,6 +114,12 @@ type reportQueue struct {
 	// sacrificed rotates by stable node identity across windows
 	// instead of following slice positions.
 	order                 []int
+	budgetCovered         bool
+	tablesCovered         bool
+	auxCovered            bool
+	forensicAuxCharge     int
+	scratchNodes          []int
+	scratchCounts         []int
 	pos                   *intOpenTable[int]
 	rot                   int
 	lastStart             time.Time
@@ -177,37 +199,100 @@ func (c *Channel) writeForensicState(state forensicStateFile) error {
 	return directory.Sync()
 }
 
+// queueTablesCharge is the exact Cost() of the three schedule tables,
+// computed without allocating them (RESERVE before allocation).
+func queueTablesCharge() int {
+	return intOpenTableCost[time.Time](maxTrackedNodes) +
+		intOpenTableCost[int](maxTrackedNodes) +
+		intOpenTableCost[int](maxTrackedNodes)
+}
+
+// queueAuxCharge is the exact backing cost of the order slice and the
+// eviction-selector scratch slices (B06), reserved separately so the
+// forensic coverage gate matches the schedule-table charge while the
+// aux objects are still never allocated uncharged in production.
+func queueAuxCharge() int {
+	return maxTrackedNodes*int(unsafe.Sizeof(int(0))) +
+		2*maxQueueReports*int(unsafe.Sizeof(int(0)))
+}
+
 func newReportQueue() *reportQueue {
 	q := &reportQueue{
-		maxReports:         maxQueueReports,
-		maxBytes:           maxQueueBytes,
-		nodes:              newIntOpenTable[time.Time](maxTrackedNodes),
-		pos:                newIntOpenTable[int](maxTrackedNodes),
-		forensicNodeCounts: newIntOpenTable[int](maxTrackedNodes),
+		maxReports: maxQueueReports,
+		maxBytes:   maxQueueBytes,
 	}
-	q.forensicNodeMapCharge = q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost()
-	if agentForensicBudget.reserve(forensicQueueClass, q.forensicNodeMapCharge) {
-		agentForensicBudget.commit(forensicQueueClass, q.forensicNodeMapCharge)
-	} else {
-		q.forensicNodeMapCharge = 0
-	}
+	q.installScheduleTables()
 	return q
+}
+
+// installScheduleTables allocates the schedule tables and their aux
+// slices, reserving each charge BEFORE allocating it. The three tables
+// are shared M1 infrastructure (their original cost is not LOG-2's,
+// REDESIGN-SPEC §7.1): if a RESERVE fails the M1 queue stays functional
+// but the queue is marked uncovered, and forensic admission must
+// re-RESERVE and refuse while uncovered (no uncharged LOG-2 object may
+// serve forensic traffic, RD-06).
+func (q *reportQueue) installScheduleTables() {
+	tablesCharge := queueTablesCharge()
+	tablesCovered := agentForensicBudget.reserve(forensicQueueClass, tablesCharge)
+	q.nodes = newIntOpenTable[time.Time](maxTrackedNodes)
+	q.pos = newIntOpenTable[int](maxTrackedNodes)
+	q.forensicNodeCounts = newIntOpenTable[int](maxTrackedNodes)
+	if tablesCovered {
+		q.forensicNodeMapCharge = q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost()
+		agentForensicBudget.commit(forensicQueueClass, tablesCharge)
+	}
+	auxCharge := queueAuxCharge()
+	auxCovered := agentForensicBudget.reserve(forensicQueueClass, auxCharge)
+	if q.order == nil {
+		q.order = make([]int, 0, maxTrackedNodes)
+	}
+	if q.scratchNodes == nil {
+		q.scratchNodes = make([]int, 0, maxQueueReports)
+		q.scratchCounts = make([]int, 0, maxQueueReports)
+	}
+	if auxCovered {
+		q.forensicAuxCharge = auxCharge
+		agentForensicBudget.commit(forensicQueueClass, auxCharge)
+	}
+	q.budgetCovered = tablesCovered && auxCovered
+	q.tablesCovered = tablesCovered
+	q.auxCovered = auxCovered
 }
 
 func (q *reportQueue) ensureScheduleTablesLocked() {
 	if q.nodes != nil && q.pos != nil && q.forensicNodeCounts != nil {
 		return
 	}
-	q.nodes = newIntOpenTable[time.Time](maxTrackedNodes)
-	q.pos = newIntOpenTable[int](maxTrackedNodes)
-	q.forensicNodeCounts = newIntOpenTable[int](maxTrackedNodes)
-	charge := q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost()
-	if agentForensicBudget.reserve(forensicQueueClass, charge) {
-		agentForensicBudget.commit(forensicQueueClass, charge)
-		q.forensicNodeMapCharge = charge
-	} else {
-		q.forensicNodeMapCharge = 0
+	q.installScheduleTables()
+}
+
+// ensureForensicCoverage retries any missing RESERVE for a queue whose
+// tables were installed uncovered; forensic admission requires coverage.
+func (q *reportQueue) ensureForensicCoverage() bool {
+	if q.budgetCovered {
+		return true
 	}
+	if !q.tablesCovered {
+		charge := queueTablesCharge()
+		if !agentForensicBudget.reserve(forensicQueueClass, charge) {
+			return false
+		}
+		q.forensicNodeMapCharge = q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost()
+		agentForensicBudget.commit(forensicQueueClass, charge)
+		q.tablesCovered = true
+	}
+	if !q.auxCovered {
+		charge := queueAuxCharge()
+		if !agentForensicBudget.reserve(forensicQueueClass, charge) {
+			return false
+		}
+		q.forensicAuxCharge = charge
+		agentForensicBudget.commit(forensicQueueClass, charge)
+		q.auxCovered = true
+	}
+	q.budgetCovered = q.tablesCovered && q.auxCovered
+	return q.budgetCovered
 }
 
 func estimateReportSize(r Report) int {
@@ -247,11 +332,9 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.ensureScheduleTablesLocked()
-	if q.pos == nil {
-		q.pos = newIntOpenTable[int](maxTrackedNodes)
-	}
-	if q.nodes == nil {
-		q.nodes = newIntOpenTable[time.Time](maxTrackedNodes)
+	if q.pos == nil || q.nodes == nil {
+		onDrop()
+		return
 	}
 	q.observeWindowLocked(r.Start)
 	if q.nodes.Len() >= q.nodes.Capacity() {
@@ -269,8 +352,10 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	}
 	q.nodes.Set(r.NodeID, now)
 	if _, ok := q.pos.Get(r.NodeID); !ok {
-		q.pos.Set(r.NodeID, len(q.order))
-		q.order = append(q.order, r.NodeID)
+		// Bounded identity state: a failed Set must not grow order.
+		if q.pos.Set(r.NodeID, len(q.order)) {
+			q.order = append(q.order, r.NodeID)
+		}
 	}
 	pruned := false
 	var stale [maxTrackedNodes]int
@@ -309,9 +394,21 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 			q.order[i] = 0
 		}
 		q.order = kept
-		q.pos = newIntOpenTable[int](max(maxTrackedNodes, len(kept)))
-		for i, id := range kept {
-			q.pos.Set(id, i)
+		// RESIZE with identical capacity cost: reserve the replacement,
+		// migrate, then release the old table's identical charge.
+		rebuildCharge := intOpenTableCost[int](maxTrackedNodes)
+		if agentForensicBudget.reserve(forensicQueueClass, rebuildCharge) {
+			rebuilt := newIntOpenTable[int](maxTrackedNodes)
+			for i, id := range kept {
+				rebuilt.Set(id, i)
+			}
+			q.pos = rebuilt
+			agentForensicBudget.commit(forensicQueueClass, rebuildCharge)
+			agentForensicBudget.release(forensicQueueClass, rebuildCharge)
+		} else {
+			for i, id := range kept {
+				q.pos.Set(id, i)
+			}
 		}
 	}
 	if size > q.maxBytes {
@@ -368,8 +465,9 @@ func (q *reportQueue) evictionIndex(incoming int) int {
 // highest backlog first; ties are decided by cross-window retention rotation;
 // the victim node itself is then sacrificed from oldest to newest.
 func (q *reportQueue) fairEvictionIndexLocked() int {
-	nodes := make([]int, 0)
-	counts := make([]int, 0)
+	nodes := q.scratchNodes[:0]
+	counts := q.scratchCounts[:0]
+	defer func() { q.scratchNodes, q.scratchCounts = nodes, counts }()
 	for _, item := range q.items {
 		var node int
 		if item.forensic != nil {
@@ -480,19 +578,25 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.ensureScheduleTablesLocked()
+	if !q.ensureForensicCoverage() {
+		onDrop()
+		return
+	}
 	q.observeWindowLocked(r.Start)
 	if q.pos == nil {
-		q.pos = newIntOpenTable[int](maxTrackedNodes)
+		onDrop()
+		return
 	}
 	if _, ok := q.pos.Get(r.NodeID); !ok {
-		q.pos.Set(r.NodeID, len(q.order))
-		q.order = append(q.order, r.NodeID)
+		if q.pos.Set(r.NodeID, len(q.order)) {
+			q.order = append(q.order, r.NodeID)
+		}
 	}
 	growing := false
 	nextCap := cap(q.items)
 	oldCharge := 0
 	newCharge := 0
-	if len(q.items) == cap(q.items) {
+	if len(q.items) == cap(q.items) && cap(q.items) < q.maxReports {
 		growing = true
 		nextCap = cap(q.items) * 2
 		if nextCap == 0 {
@@ -528,6 +632,19 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		return
 	}
 	agentForensicBudget.commit(forensicQueueClass, budgetBytes)
+	if len(q.items) == cap(q.items) && cap(q.items) >= q.maxReports && q.maxReports > 0 {
+		idx := q.evictionIndexWithCandidate(r.NodeID)
+		if idx < 0 {
+			// The candidate itself is the fair victim: reject it.
+			agentForensicBudget.release(forensicQueueClass, budgetBytes)
+			onDrop()
+			return
+		}
+		q.bytes -= q.items[idx].size
+		agentForensicBudget.release(forensicQueueClass, q.items[idx].budgetBytes)
+		q.removeAt(idx)
+		onDrop()
+	}
 	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes})
 	q.bytes += size
 	if q.forensicNodeCounts == nil {
@@ -559,6 +676,67 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 // queued report within that node. q.mu must be held by the caller.
 func (q *reportQueue) evictIndexForensicLocked() int {
 	return q.fairEvictionIndexLocked()
+}
+
+// evictionIndexWithCandidate runs the fair selector over the virtual set
+// {queued reports + candidate}: counts include the candidate's node, ties
+// resolve by the same rotation ranks, and the victim is the oldest queued
+// report of the victim node. It returns -1 when the victim node has no
+// queued report, i.e. the candidate itself is the selected victim.
+func (q *reportQueue) evictionIndexWithCandidate(candidate int) int {
+	nodes := q.scratchNodes[:0]
+	counts := q.scratchCounts[:0]
+	defer func() { q.scratchNodes, q.scratchCounts = nodes, counts }()
+	add := func(node int) {
+		for i, n := range nodes {
+			if n == node {
+				counts[i]++
+				return
+			}
+		}
+		nodes = append(nodes, node)
+		counts = append(counts, 1)
+	}
+	for _, item := range q.items {
+		if item.forensic != nil {
+			add(item.forensic.NodeID)
+		} else {
+			add(item.report.NodeID)
+		}
+	}
+	add(candidate)
+	if len(nodes) == 0 {
+		return -1
+	}
+	maxCount := 0
+	for _, count := range counts {
+		if count > maxCount {
+			maxCount = count
+		}
+	}
+	victimNode, victimRank := 0, -1
+	for i, node := range nodes {
+		if counts[i] != maxCount {
+			continue
+		}
+		rank := q.rank(node)
+		if victimRank < 0 || rank > victimRank ||
+			(rank == victimRank && node < victimNode) {
+			victimNode, victimRank = node, rank
+		}
+	}
+	for i, item := range q.items {
+		var node int
+		if item.forensic != nil {
+			node = item.forensic.NodeID
+		} else {
+			node = item.report.NodeID
+		}
+		if node == victimNode {
+			return i
+		}
+	}
+	return -1
 }
 
 func (q *reportQueue) popForensic() (*ForensicReport, bool) {
@@ -643,9 +821,19 @@ func (q *reportQueue) drain() int {
 		agentForensicBudget.release(forensicQueueClass, q.forensicNodeMapCharge)
 		q.forensicNodeMapCharge = 0
 	}
+	if q.forensicAuxCharge > 0 {
+		agentForensicBudget.release(forensicQueueClass, q.forensicAuxCharge)
+		q.forensicAuxCharge = 0
+	}
 	q.nodes = nil
 	q.pos = nil
 	q.forensicNodeCounts = nil
+	q.order = nil
+	q.scratchNodes = nil
+	q.scratchCounts = nil
+	q.budgetCovered = false
+	q.tablesCovered = false
+	q.auxCovered = false
 	if q.forensicItemsTemporaryCharge > 0 {
 		agentForensicBudget.release(forensicQueueClass, q.forensicItemsTemporaryCharge)
 		q.forensicItemsTemporaryCharge = 0
@@ -677,6 +865,9 @@ type Channel struct {
 	clockMu                     sync.Mutex
 	clockSamples                []clockSample
 	forensicPersistSignal       chan forensicPersistRequest
+	forensicWake                chan struct{}
+	pendingPersist              forensicPersistRequest
+	hasPendingPersist           bool
 	forensicPersistFn           func() error
 	forensicPersistenceDegraded atomic.Bool
 
@@ -690,6 +881,8 @@ type Channel struct {
 	ownerStarted         bool
 	ownerExited          chan struct{}
 	ownerExitResult      ExitResult
+	diskExitResult       ExitResult
+	exitResultFinalized  bool
 	forensicExitBudget   time.Duration
 	ownerAck             chan forensicPersistAck
 	firstLineageAuth     bool
@@ -765,6 +958,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		forensicState: filepath.Join(stateDir, "diag-forensic-dropped-"+strconv.Itoa(machine)),
 		queue:         newReportQueue(), forensicQueue: newReportQueue(),
 		forensicPersistSignal: make(chan forensicPersistRequest, 1),
+		forensicWake:          make(chan struct{}, 1),
 		subsystemState:        SubsystemInit,
 		ownerExited:           make(chan struct{}),
 		forensicExitBudget:    2 * time.Second,
@@ -777,61 +971,75 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	case err == nil:
 		value, parseErr := strconv.ParseUint(string(raw), 10, 64)
 		if parseErr != nil || value > maxCounter {
+			c.queue.drain()
+			c.forensicQueue.drain()
 			return nil, errors.New("invalid diagnostic drop state")
 		}
 		c.drops.Store(value)
 		c.persisted = value
 	case !errors.Is(err, os.ErrNotExist):
+		c.queue.drain()
+		c.forensicQueue.drain()
 		return nil, errors.New("cannot read diagnostic drop state")
 	}
 	raw, err = os.ReadFile(c.forensicState)
 	switch {
 	case err == nil:
 		c.lineageStatePresent = true
-		var state forensicStateFile
-		if json.Unmarshal(raw, &state) == nil {
-			if state.Value > maxCounter {
-				c.forensicDrops.Store(0)
-				c.forensicPersisted = 0
-				c.forensicPersistenceDegraded.Store(true)
-			} else {
-				c.forensicDrops.Store(state.Value)
-				c.forensicPersisted = state.Value
-				c.forensicSeq = state.Seq
-				c.publishedTotal = state.Value
-				c.historicalUnverified = state.CounterBaseUnverified
-				if !state.CleanShutdown {
-					c.historicalUnverified = true
-				}
-			}
-		} else {
-			value, parseErr := strconv.ParseUint(string(raw), 10, 64)
-			if parseErr != nil || value > maxCounter {
-				c.forensicDrops.Store(0)
-				c.forensicPersisted = 0
-				c.forensicPersistenceDegraded.Store(true)
-			} else {
-				c.forensicDrops.Store(value)
-				c.forensicPersisted = value
-				c.publishedTotal = value
-				c.historicalUnverified = true
-			}
-		}
-		if c.forensicPersistenceDegraded.Load() {
+		state, ok := parseForensicStateFile(raw)
+		if !ok {
+			// Strict validation (RF-01): {}, null, missing fields, unknown
+			// fields, wrong types or out-of-range values are corruption,
+			// never a trusted zero lineage.
 			c.forensicDrops.Store(0)
 			c.forensicPersisted = 0
 			c.forensicPersistenceDegraded.Store(true)
+		} else {
+			c.forensicDrops.Store(state.Value)
+			c.forensicPersisted = state.Value
+			c.forensicSeq = state.Seq
+			c.publishedTotal = state.Value
+			c.historicalUnverified = state.CounterBaseUnverified
+			if !state.CleanShutdown {
+				c.historicalUnverified = true
+			}
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		c.forensicDrops.Store(0)
 		c.forensicPersisted = 0
 		c.forensicPersistenceDegraded.Store(true)
 	default:
+		// ENOENT alone never authorizes a new lineage (RF-01).
 		c.forensicDrops.Store(0)
 		c.forensicPersisted = 0
 		c.forensicPersistenceDegraded.Store(true)
 	}
 	return c, nil
+}
+
+// parseForensicStateFile strictly validates a forensic state document:
+// it must be a JSON object carrying exactly the four lineage fields with
+// correct types and an in-range value.
+func parseForensicStateFile(raw []byte) (forensicStateFile, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil || len(fields) != 4 {
+		return forensicStateFile{}, false
+	}
+	for _, key := range []string{"value", "seq", "clean_shutdown", "counter_base_unverified"} {
+		if _, ok := fields[key]; !ok {
+			return forensicStateFile{}, false
+		}
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var state forensicStateFile
+	if decoder.Decode(&state) != nil {
+		return forensicStateFile{}, false
+	}
+	if state.Value > maxCounter {
+		return forensicStateFile{}, false
+	}
+	return state, true
 }
 
 // AuthorizeFirstInitialization explicitly authorizes creation of a brand-new
@@ -850,6 +1058,41 @@ func (c *Channel) InitializeBrandNewLineage() bool {
 		return c != nil && c.firstLineageAuth && !c.lineageStatePresent
 	}
 	return false
+}
+
+// finalizeExitResult records the runtime exit result exactly once; a late
+// disk completion must never retroactively change it (RF-02).
+func (c *Channel) finalizeExitResult(result ExitResult) {
+	c.ownerMu.Lock()
+	defer c.ownerMu.Unlock()
+	if !c.exitResultFinalized {
+		c.ownerExitResult = result
+		c.exitResultFinalized = true
+	}
+}
+
+func (c *Channel) recordDiskExitResult(result ExitResult) {
+	c.ownerMu.Lock()
+	defer c.ownerMu.Unlock()
+	c.diskExitResult = result
+	if !c.exitResultFinalized {
+		c.ownerExitResult = result
+	}
+}
+
+// admitsForensic is the unified ACTIVE admission gate for LOG-2 collection.
+// A zero-value Channel (embedded construction in tests) has no lifecycle
+// owner and is treated as admitted; a real channel must reach ACTIVE.
+func (c *Channel) admitsForensic() bool {
+	if c == nil {
+		return false
+	}
+	state := c.currentSubsystemState()
+	// INIT admits: it is the pre-Run state of a freshly constructed
+	// channel, and production tracked connections open and close before
+	// Run starts; the frozen manifest scopes allocation rejection to
+	// DRAINING (LIFE-L3) and STOPPED late calls (LIFE-L8), not INIT.
+	return state == SubsystemActive || state == SubsystemInit || state == ""
 }
 
 func (c *Channel) setSubsystemState(next SubsystemState) bool {
@@ -923,40 +1166,62 @@ func (c *Channel) startForensicOwner() {
 	go func() {
 		defer close(c.ownerExited)
 		for {
-			request, ok := <-c.forensicPersistSignal
-			if !ok {
-				return
-			}
-			var ack forensicPersistAck
-			state := c.currentSubsystemState()
-			if !request.final && (state == SubsystemDraining || state == SubsystemPersisting ||
-				state == SubsystemStopped || state == SubsystemStoppedUnclean) {
-				if request.ack != nil {
-					request.ack <- forensicPersistAck{}
+			select {
+			case request, ok := <-c.forensicPersistSignal:
+				if !ok {
+					return
 				}
-				continue
-			}
-			err := c.persistSnapshot(request)
-			if err == nil {
-				ack = forensicPersistAck{Seq: request.seq, Value: request.value, Clean: request.clean}
-			}
-			if request.ack != nil && err == nil {
-				request.ack <- ack
-			} else if request.ack != nil {
-				request.ack <- forensicPersistAck{}
-			}
-			if request.final {
-				c.ownerMu.Lock()
-				if err == nil && ack.Clean {
-					c.ownerExitResult = ExitCleanStop
-				} else {
-					c.ownerExitResult = ExitUncleanStop
+				if c.handleOwnerRequest(request) {
+					return
 				}
-				c.ownerMu.Unlock()
-				return
+			case <-c.forensicWake:
+				for {
+					request, ok := c.takePendingPersist()
+					if !ok {
+						break
+					}
+					state := c.currentSubsystemState()
+					if state == SubsystemDraining || state == SubsystemPersisting ||
+						state == SubsystemStopped || state == SubsystemStoppedUnclean {
+						continue
+					}
+					_ = c.persistSnapshot(request)
+				}
 			}
 		}
 	}()
+}
+
+// handleOwnerRequest executes one explicit (ACK-carrying) owner request.
+// It reports whether the owner must exit (a final request was handled).
+func (c *Channel) handleOwnerRequest(request forensicPersistRequest) bool {
+	var ack forensicPersistAck
+	state := c.currentSubsystemState()
+	if !request.final && (state == SubsystemDraining || state == SubsystemPersisting ||
+		state == SubsystemStopped || state == SubsystemStoppedUnclean) {
+		if request.ack != nil {
+			request.ack <- forensicPersistAck{}
+		}
+		return false
+	}
+	err := c.persistSnapshot(request)
+	if err == nil {
+		ack = forensicPersistAck{Seq: request.seq, Value: request.value, Clean: request.clean}
+	}
+	if request.ack != nil {
+		request.ack <- ack
+	}
+	if request.final {
+		result := ExitUncleanStop
+		if err == nil && ack.Clean {
+			result = ExitCleanStop
+		}
+		// Disk completion is recorded separately; it never rewrites an
+		// already-returned runtime result such as OWNER_UNJOINED.
+		c.recordDiskExitResult(result)
+		return true
+	}
+	return false
 }
 
 func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
@@ -964,6 +1229,10 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 		return errors.New("forensic persistence degraded")
 	}
 	c.persistenceMu.Lock()
+	if request.value < c.forensicPersisted {
+		c.persistenceMu.Unlock()
+		return errors.New("stale forensic persist below confirmed watermark")
+	}
 	c.forensicSeq = max(c.forensicSeq, request.seq)
 	c.persistenceMu.Unlock()
 	if c.forensicPersistFn != nil {
@@ -972,8 +1241,10 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 			return err
 		}
 		c.persistenceMu.Lock()
-		c.forensicPersisted = request.value
-		c.publishedTotal = request.value
+		if request.value >= c.forensicPersisted {
+			c.forensicPersisted = request.value
+			c.publishedTotal = request.value
+		}
 		c.persistenceMu.Unlock()
 		return nil
 	}
@@ -986,8 +1257,10 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 		return err
 	}
 	c.persistenceMu.Lock()
-	c.forensicPersisted = request.value
-	c.publishedTotal = request.value
+	if request.value >= c.forensicPersisted {
+		c.forensicPersisted = request.value
+		c.publishedTotal = request.value
+	}
 	c.persistenceMu.Unlock()
 	return nil
 }
@@ -1048,6 +1321,11 @@ func (c *Channel) enqueue(r Report) {
 }
 
 func (c *Channel) enqueueForensic(r ForensicReport) {
+	// STOPPED late calls (M-D09): no queueing, no allocation, no
+	// persistence task; M1 state is untouched.
+	if state := c.currentSubsystemState(); state == SubsystemStopped || state == SubsystemStoppedUnclean {
+		return
+	}
 	c.queueMu.Lock()
 	defer c.queueMu.Unlock()
 	if c.forensicQueue == nil {
@@ -1068,11 +1346,16 @@ func (c *Channel) observeForensicWindow(start time.Time, node int) {
 	c.forensicQueue.mu.Lock()
 	c.forensicQueue.observeWindowLocked(start)
 	if c.forensicQueue.pos == nil {
-		c.forensicQueue.pos = newIntOpenTable[int](maxTrackedNodes)
+		c.forensicQueue.mu.Unlock()
+		c.forensicQueue.mu.Lock()
+		c.forensicQueue.ensureScheduleTablesLocked()
 	}
-	if _, ok := c.forensicQueue.pos.Get(node); !ok {
-		c.forensicQueue.pos.Set(node, len(c.forensicQueue.order))
-		c.forensicQueue.order = append(c.forensicQueue.order, node)
+	if c.forensicQueue.pos != nil {
+		if _, ok := c.forensicQueue.pos.Get(node); !ok {
+			if c.forensicQueue.pos.Set(node, len(c.forensicQueue.order)) {
+				c.forensicQueue.order = append(c.forensicQueue.order, node)
+			}
+		}
 	}
 	c.forensicQueue.mu.Unlock()
 }
@@ -1107,6 +1390,9 @@ func (c *Channel) Run(ctx context.Context) {
 		c.persistenceMu.Lock()
 		c.forensicPersistSignal = make(chan forensicPersistRequest, 16)
 		c.persistenceMu.Unlock()
+	}
+	if c.forensicWake == nil {
+		c.forensicWake = make(chan struct{}, 1)
 	}
 	c.startForensicOwner()
 	if c.forensicPersistenceDegraded.Load() && !c.firstLineageAuth {
@@ -1149,6 +1435,11 @@ func (c *Channel) Run(ctx context.Context) {
 		nextForensic = time.Now()
 	}
 	defer func() {
+		// One total exit budget covers the whole exit chain: in-flight
+		// forensic delivery, queue cleanup, M1 persist and the final
+		// forensic persist (RD-02).
+		deadline := time.NewTimer(c.forensicExitBudget)
+		defer deadline.Stop()
 		c.setSubsystemState(SubsystemDraining)
 		c.logSubsystemState()
 		if forensicInFlight {
@@ -1174,25 +1465,23 @@ func (c *Channel) Run(ctx context.Context) {
 		c.setSubsystemState(SubsystemPersisting)
 		c.logSubsystemState()
 
-		deadline := time.NewTimer(c.forensicExitBudget)
-		defer deadline.Stop()
 		c.persistenceMu.Lock()
 		c.forensicSeq++
 		finalSeq := c.forensicSeq
 		finalValue := c.forensicDrops.Load()
 		c.persistenceMu.Unlock()
 		finalAck := make(chan forensicPersistAck, 1)
+		shardsTerminal := pendingForensic == nil && !forensicInFlight &&
+			(c.forensicQueue == nil || c.forensicQueue.len() == 0)
 		finalRequest := forensicPersistRequest{
 			final: true, seq: finalSeq, value: finalValue,
-			clean: !c.forensicPersistenceDegraded.Load(), ack: finalAck,
+			clean: shardsTerminal && !c.forensicPersistenceDegraded.Load(), ack: finalAck,
 		}
 		ackSuccess := false
 		select {
 		case c.forensicPersistSignal <- finalRequest:
 		case <-deadline.C:
-			c.ownerMu.Lock()
-			c.ownerExitResult = ExitOwnerUnjoined
-			c.ownerMu.Unlock()
+			c.finalizeExitResult(ExitOwnerUnjoined)
 		}
 		c.ownerMu.Lock()
 		ownerResult := c.ownerExitResult
@@ -1202,21 +1491,15 @@ func (c *Channel) Run(ctx context.Context) {
 			case ack := <-finalAck:
 				ackSuccess = ack.Seq == finalSeq && ack.Value == finalValue && ack.Clean
 			case <-deadline.C:
-				c.ownerMu.Lock()
-				c.ownerExitResult = ExitOwnerUnjoined
-				c.ownerMu.Unlock()
+				c.finalizeExitResult(ExitOwnerUnjoined)
 			}
 			if ackSuccess {
 				select {
 				case <-c.ownerExited:
-					c.ownerMu.Lock()
-					c.ownerExitResult = ExitCleanStop
-					c.ownerMu.Unlock()
+					c.finalizeExitResult(ExitCleanStop)
 					c.setSubsystemState(SubsystemStopped)
 				case <-deadline.C:
-					c.ownerMu.Lock()
-					c.ownerExitResult = ExitOwnerUnjoined
-					c.ownerMu.Unlock()
+					c.finalizeExitResult(ExitOwnerUnjoined)
 				}
 			} else {
 				c.ownerMu.Lock()

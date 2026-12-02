@@ -181,14 +181,14 @@ func forensicSessionCharge() int {
 
 func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 	if c.forensicSessions == nil {
-		table := newSessionOpenTable[*forensicSessionState](8)
-		charge := table.Cost()
+		charge := sessionOpenTableCost[*forensicSessionState](8)
 		if !agentForensicBudget.reserve(forensicSessionClass, charge) {
 			return nil
 		}
+		table := newSessionOpenTable[*forensicSessionState](8)
 		c.forensicSessionMapCharge = charge
 		c.forensicSessionCapacity = 8
-		c.forensicSessions = newSessionOpenTable[*forensicSessionState](c.forensicSessionCapacity)
+		c.forensicSessions = table
 		agentForensicBudget.commit(forensicSessionClass, charge)
 	}
 	if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
@@ -200,7 +200,15 @@ func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 		return nil
 	}
 	state := new(forensicSessionState)
-	c.forensicSessions.Set(s, state)
+	if !c.forensicSessions.Set(s, state) {
+		// Table full: the session is NOT registered. Abort the entry
+		// reservation and surface real degradation to the caller; never
+		// hand back an unregistered state as if registration succeeded.
+		agentForensicBudget.abort(forensicSessionClass, forensicSessionCharge())
+		c.forensicUntrackedDegraded = true
+		c.forensicOverflowSaturated = true
+		return nil
+	}
 	c.forensicSessionEntryCharge += forensicSessionCharge()
 	agentForensicBudget.commit(forensicSessionClass, forensicSessionCharge())
 	return state
@@ -234,16 +242,18 @@ func (c *Collector) releaseForensicSessionLedger() {
 	}
 }
 
+// reserveForensicSessionLedger is retained for call-site compatibility:
+// rollover no longer releases live session ownership at all (see
+// Collector.reset), so coverage continues uninterrupted and there is
+// nothing to re-reserve.
 func (c *Collector) reserveForensicSessionLedger() {
-	if c.forensicSessions == nil || c.forensicSessions.Len() == 0 {
-		return
-	}
-	// live sessions inherited across rollover remain charged; no reserve
-	// or re-charge occurs.  reserve was obtained by addForensicSession.
 }
 
 // compactForensicSessions executes capacity ownership migration at rollover:
-// reserve next capacity, copy live objects, then release old ownership.
+// RESERVE the new capacity first, migrate live objects, and only then
+// release the old capacity ownership. Entry charges belong to the same
+// live state objects before and after migration, so they are neither
+// released nor re-charged: coverage never lapses (RD-05).
 func (c *Collector) compactForensicSessions() bool {
 	if c.forensicSessions == nil {
 		return true
@@ -258,29 +268,30 @@ func (c *Collector) compactForensicSessions() bool {
 		next *= 2
 	}
 	oldCharge := c.forensicSessionMapCharge
-	oldEntryCharge := c.forensicSessionEntryCharge
-	newEntryCharge := live * forensicSessionCharge()
-	newCharge := newSessionOpenTable[*forensicSessionState](next).Cost()
+	newCharge := sessionOpenTableCost[*forensicSessionState](next)
 	if !agentForensicBudget.reserve(forensicSessionClass, newCharge) {
 		return false
-	}
-	agentForensicBudget.commit(forensicSessionClass, newCharge)
-	if newEntryCharge > 0 {
-		if !agentForensicBudget.reserve(forensicSessionClass, newEntryCharge) {
-			agentForensicBudget.release(forensicSessionClass, newCharge)
-			c.forensicSessionMapCharge = oldCharge
-			return false
-		}
-		agentForensicBudget.commit(forensicSessionClass, newEntryCharge)
 	}
 	migrated := c.forensicSessions.Repack(next)
 	c.forensicSessions = migrated
 	c.forensicSessionCapacity = next
+	agentForensicBudget.commit(forensicSessionClass, newCharge)
 	agentForensicBudget.release(forensicSessionClass, oldCharge)
-	if oldEntryCharge > 0 {
-		agentForensicBudget.release(forensicSessionClass, oldEntryCharge)
-	}
 	c.forensicSessionMapCharge = newCharge
+	// Entry charges are high-water between compactions; at compaction
+	// they settle to the live entry count (deleted entries stop being
+	// charged only here, never at delete time).
+	newEntryCharge := live * forensicSessionCharge()
+	if c.forensicSessionEntryCharge > newEntryCharge {
+		agentForensicBudget.release(forensicSessionClass, c.forensicSessionEntryCharge-newEntryCharge)
+	} else if c.forensicSessionEntryCharge < newEntryCharge {
+		diff := newEntryCharge - c.forensicSessionEntryCharge
+		if agentForensicBudget.reserve(forensicSessionClass, diff) {
+			agentForensicBudget.commit(forensicSessionClass, diff)
+		} else {
+			newEntryCharge = c.forensicSessionEntryCharge
+		}
+	}
 	c.forensicSessionEntryCharge = newEntryCharge
 	return true
 }
@@ -576,8 +587,7 @@ func (c *Collector) reserveForensicMapBase() bool {
 }
 
 func (c *Collector) reserveForensicCountsMapBase() bool {
-	t := newIntOpenTable[*forensicCountsOnlyUser](MaxForensicCountsOnlyUsers)
-	charge := t.Cost()
+	charge := intOpenTableCost[*forensicCountsOnlyUser](MaxForensicCountsOnlyUsers)
 	if !agentForensicBudget.reserve(forensicCountsClass, charge) {
 		return false
 	}
@@ -587,8 +597,7 @@ func (c *Collector) reserveForensicCountsMapBase() bool {
 }
 
 func (c *Collector) reserveForensicOverflowMapBase() bool {
-	t := newIntOpenTable[struct{}](MaxForensicOverflowUsers)
-	charge := t.Cost()
+	charge := intOpenTableCost[struct{}](MaxForensicOverflowUsers)
 	if !agentForensicBudget.reserve(forensicCountsClass, charge) {
 		return false
 	}
@@ -597,8 +606,7 @@ func (c *Collector) reserveForensicOverflowMapBase() bool {
 }
 
 func (c *Collector) reserveForensicUserMapBase() bool {
-	t := newIntOpenTable[*forensicUserWindow](MaxForensicUsers)
-	charge := t.Cost()
+	charge := intOpenTableCost[*forensicUserWindow](MaxForensicUsers)
 	if !agentForensicBudget.reserve(forensicSketchClass, charge) {
 		return false
 	}

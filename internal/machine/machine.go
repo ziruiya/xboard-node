@@ -5,6 +5,9 @@ package machine
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -160,6 +163,18 @@ func (o *Orchestrator) RunWithGeneration(ctx context.Context, relayMgr *relay.Ma
 
 	// Keep diagnostic shutdown after all node producers have stopped.
 	if channel, err := diagnostics.NewChannel(o.cfg.Panel.URL, o.cfg.Machine.Token, o.cfg.Kernel.ConfigDir, o.cfg.Machine.MachineID); err == nil {
+		// LOG-2 first-initialization authorization (RF-01): deployment
+		// signals a brand-new counter lineage by placing the marker file
+		// diag-forensic-first-init.authorized in the config directory
+		// before first start. ENOENT of the state file alone never
+		// authorizes initialization; the marker is consumed only when
+		// no lineage state file exists.
+		statePath := filepath.Join(o.cfg.Kernel.ConfigDir, "diag-forensic-dropped-"+strconv.Itoa(o.cfg.Machine.MachineID))
+		if _, statErr := os.Stat(statePath); os.IsNotExist(statErr) {
+			if _, authErr := os.Stat(filepath.Join(o.cfg.Kernel.ConfigDir, "diag-forensic-first-init.authorized")); authErr == nil {
+				channel.AuthorizeFirstInitialization()
+			}
+		}
 		if table, err := diagnostics.LoadASNTable(o.cfg.Machine.DiagnosticsASNTable); err == nil {
 			o.diag, o.asn = channel, table
 			diagCtx, cancel := context.WithCancel(context.Background())

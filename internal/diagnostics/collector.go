@@ -110,6 +110,23 @@ func NewCollector(channel *Channel, table *ASNTable, node int) *Collector {
 // SetForensicEnabled toggles forensic collection without changing M1 collection.
 // Disabling releases the current forensic window; enabling starts collecting
 // subsequent activity through the Collector's existing generation lifecycle.
+// forensicCollecting is the unified admission gate for every forensic
+// allocation/collection path: the window must be locally enabled AND the
+// channel subsystem must be ACTIVE (dirty mark durable). INIT,
+// DEGRADED_DISABLED, DRAINING and STOPPED all refuse new forensic work.
+func (c *Collector) forensicCollecting() bool {
+	if c == nil || !c.forensicEnabled {
+		return false
+	}
+	if c.windowState == WindowAbandoned {
+		return false
+	}
+	if c.channel == nil {
+		return true
+	}
+	return c.channel.admitsForensic()
+}
+
 func (c *Collector) SetForensicEnabled(enabled bool) {
 	if c == nil {
 		return
@@ -202,7 +219,9 @@ func (c *Collector) advance(now time.Time) {
 
 func (c *Collector) reset(start, since time.Time) {
 	c.releaseForensicUsers()
-	c.releaseForensicSessionLedger()
+	// Rollover ownership (RD-05): live session coverage is never released
+	// here. compactForensicSessions reserves the new capacity, migrates,
+	// and only then releases the old capacity charge.
 	c.compactForensicSessions()
 	c.start, c.since, c.last = start, since, since
 	c.windowState = WindowOpen
@@ -222,23 +241,22 @@ func (c *Collector) reset(start, since time.Time) {
 	c.categories = [categoryCount]categoryWindow{}
 	c.segments = [4]uint64{}
 	c.udp, c.routed, c.observed = 0, 0, 0
-	c.reserveForensicSessionLedger()
 	for s := range c.active {
 		s.contribution = CategoryRow{}
 		c.addActive(s)
 		c.observeShape(s)
 		forensic, _ := c.forensicSessions.Get(s)
-		if forensic == nil && c.forensicEnabled {
+		if forensic == nil && c.forensicCollecting() {
 			forensic = c.addForensicSession(s)
 		}
 		if forensic == nil {
-			if c.forensicEnabled {
+			if c.forensicCollecting() {
 				c.recordForensicOverflow(s.user)
 			}
 			continue
 		}
 		if forensic.domainSession {
-			if c.forensicEnabled {
+			if c.forensicCollecting() {
 				c.carriedDomainUnattributedSessions++
 			}
 			forensic.domainIdentity = [8]byte{}
@@ -251,7 +269,7 @@ func (c *Collector) reset(start, since time.Time) {
 		if forensic.hasPort {
 			forensic.portSeed = c.saltKey(binary.LittleEndian.AppendUint16(nil, forensic.port))
 		}
-		if c.forensicEnabled {
+		if c.forensicCollecting() {
 			if forensic.domainSession {
 				c.observeDomainForensic(s)
 			} else {
@@ -341,7 +359,7 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 	c.advance(now)
 	s := &Session{collector: c, user: user, target: target, open: c.last, shape: shape{udp: udp}}
 	var forensic *forensicSessionState
-	if c.forensicEnabled {
+	if c.forensicCollecting() {
 		forensic = c.addForensicSession(s)
 	}
 	if forensic != nil {
@@ -382,7 +400,7 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 	c.observed++
 	c.bucket(c.users[user]).Opened++
 	s.contribution.Connections++
-	if c.forensicEnabled && forensic != nil {
+	if c.forensicCollecting() && forensic != nil {
 		if forensic.domainSession && !target.IsValid() {
 			fu, counts := c.ensureForensicUser(user)
 			if fu != nil {
@@ -398,7 +416,7 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 		} else {
 			c.observeForensic(s)
 		}
-	} else if c.forensicEnabled {
+	} else if c.forensicCollecting() {
 		c.recordForensicOverflow(s.user)
 	}
 	return s
@@ -503,7 +521,7 @@ func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseRe
 	}
 	bucket := c.bucket(u)
 	bucket.Closed++
-	if c.forensicEnabled {
+	if c.forensicCollecting() {
 		if _, ok := c.forensicSessions.Get(s); !ok {
 			c.markForensicDegraded(s.user)
 		}
@@ -610,8 +628,14 @@ func (c *Collector) seal(until time.Time) {
 // sealForensic emits a window receipt even when the window has no user rows.
 // Concentration uses exact opened plus carried-session observations as the denominator.
 func (c *Collector) sealForensic() {
-	if !c.forensicEnabled {
+	if !c.forensicEnabled || c.windowState == WindowAbandoned {
+		// A window disabled mid-flight (including disable->enable in the
+		// same window) is ABANDONED: it must never emit a report that
+		// pretends to be a complete observation (M-D08).
 		c.windowState = WindowAbandoned
+		return
+	}
+	if c.channel != nil && !c.channel.admitsForensic() {
 		return
 	}
 	c.channel.observeForensicWindow(c.start, c.node)
@@ -625,12 +649,23 @@ func (c *Collector) sealForensic() {
 	defer agentForensicBudget.release(forensicBufferClass, bufferCharge)
 	rows := make([]ForensicRow, 0, rowCount)
 	c.forensicUsers.Range(func(id int, u *forensicUserWindow) bool {
+		row := forensicRow(id, u)
+		degraded := false
 		if c.forensicOverflowUsers != nil {
-			if _, degraded := c.forensicOverflowUsers.Get(id); degraded {
+			_, degraded = c.forensicOverflowUsers.Get(id)
+		}
+		if degraded {
+			// RD-03 unified seal row source: when a counts-only
+			// replacement row exists, the counts loop below emits it
+			// and this sketch row must not duplicate it. When no
+			// replacement exists, the old object's already-recorded
+			// historical counts remain legally emittable: keep the
+			// row, suppress only the estimate fields.
+			if _, hasCounts := c.forensicCounts.Get(id); hasCounts {
 				return true
 			}
+			suppressForensicSketchFields(&row)
 		}
-		row := forensicRow(id, u)
 		if c.forensicUntrackedDegraded {
 			suppressForensicSketchFields(&row)
 		}

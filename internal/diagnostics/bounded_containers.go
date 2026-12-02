@@ -22,6 +22,26 @@ func newIntOpenTable[V any](capacity int) *intOpenTable[V] {
 	return &intOpenTable[V]{keys: make([]int, capacity), values: make([]V, capacity), occupied: make([]bool, capacity), deleted: make([]bool, capacity)}
 }
 
+// intOpenTableCost computes Cost() for a table of the given capacity
+// without allocating it, so callers can RESERVE before allocating.
+func intOpenTableCost[V any](capacity int) int {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return capacity*int(unsafe.Sizeof(int(0))) +
+		capacity*int(unsafe.Sizeof(*new(V))) +
+		capacity + capacity
+}
+
+// sessionOpenTableCost is the no-allocation Cost() counterpart.
+func sessionOpenTableCost[V any](capacity int) int {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return capacity*int(unsafe.Sizeof((*Session)(nil))) +
+		capacity*int(unsafe.Sizeof(*new(V))) + capacity + capacity
+}
+
 func (t *intOpenTable[V]) Len() int {
 	if t == nil {
 		return 0
@@ -71,10 +91,21 @@ func (t *intOpenTable[V]) Set(key int, value V) bool {
 		return false
 	}
 	i := int(uint64(uint(key)) % uint64(len(t.keys)))
+	firstDeleted := -1
 	for probes := 0; probes < len(t.keys); probes++ {
 		j := (i + probes) % len(t.keys)
-		if t.deleted[j] || !t.occupied[j] {
-			t.keys[j], t.values[j], t.occupied[j], t.deleted[j] = key, value, true, false
+		if t.deleted[j] {
+			if firstDeleted < 0 {
+				firstDeleted = j
+			}
+			continue
+		}
+		if !t.occupied[j] {
+			slot := j
+			if firstDeleted >= 0 {
+				slot = firstDeleted
+			}
+			t.keys[slot], t.values[slot], t.occupied[slot], t.deleted[slot] = key, value, true, false
 			t.length++
 			return true
 		}
@@ -82,6 +113,11 @@ func (t *intOpenTable[V]) Set(key int, value V) bool {
 			t.values[j] = value
 			return true
 		}
+	}
+	if firstDeleted >= 0 {
+		t.keys[firstDeleted], t.values[firstDeleted], t.occupied[firstDeleted], t.deleted[firstDeleted] = key, value, true, false
+		t.length++
+		return true
 	}
 	return false
 }
@@ -135,6 +171,7 @@ type sessionOpenTable[V any] struct {
 	keys     []*Session
 	values   []V
 	occupied []bool
+	deleted  []bool
 	length   int
 }
 
@@ -142,7 +179,7 @@ func newSessionOpenTable[V any](capacity int) *sessionOpenTable[V] {
 	if capacity < 1 {
 		capacity = 1
 	}
-	return &sessionOpenTable[V]{keys: make([]*Session, capacity), values: make([]V, capacity), occupied: make([]bool, capacity)}
+	return &sessionOpenTable[V]{keys: make([]*Session, capacity), values: make([]V, capacity), occupied: make([]bool, capacity), deleted: make([]bool, capacity)}
 }
 
 func (t *sessionOpenTable[V]) Capacity() int {
@@ -162,7 +199,7 @@ func (t *sessionOpenTable[V]) Cost() int {
 		return 0
 	}
 	return len(t.keys)*int(unsafe.Sizeof((*Session)(nil))) +
-		len(t.values)*int(unsafe.Sizeof(*new(V))) + len(t.occupied)
+		len(t.values)*int(unsafe.Sizeof(*new(V))) + len(t.occupied) + len(t.deleted)
 }
 func (t *sessionOpenTable[V]) Get(key *Session) (V, bool) {
 	var zero V
@@ -172,6 +209,9 @@ func (t *sessionOpenTable[V]) Get(key *Session) (V, bool) {
 	i := int(uintptr(unsafe.Pointer(key)) % uintptr(len(t.keys)))
 	for probes := 0; probes < len(t.keys); probes++ {
 		j := (i + probes) % len(t.keys)
+		if t.deleted[j] {
+			continue
+		}
 		if !t.occupied[j] {
 			return zero, false
 		}
@@ -186,10 +226,21 @@ func (t *sessionOpenTable[V]) Set(key *Session, value V) bool {
 		return false
 	}
 	i := int(uintptr(unsafe.Pointer(key)) % uintptr(len(t.keys)))
+	firstDeleted := -1
 	for probes := 0; probes < len(t.keys); probes++ {
 		j := (i + probes) % len(t.keys)
+		if t.deleted[j] {
+			if firstDeleted < 0 {
+				firstDeleted = j
+			}
+			continue
+		}
 		if !t.occupied[j] {
-			t.keys[j], t.values[j], t.occupied[j] = key, value, true
+			slot := j
+			if firstDeleted >= 0 {
+				slot = firstDeleted
+			}
+			t.keys[slot], t.values[slot], t.occupied[slot], t.deleted[slot] = key, value, true, false
 			t.length++
 			return true
 		}
@@ -197,6 +248,11 @@ func (t *sessionOpenTable[V]) Set(key *Session, value V) bool {
 			t.values[j] = value
 			return true
 		}
+	}
+	if firstDeleted >= 0 {
+		t.keys[firstDeleted], t.values[firstDeleted], t.occupied[firstDeleted], t.deleted[firstDeleted] = key, value, true, false
+		t.length++
+		return true
 	}
 	return false
 }
@@ -207,12 +263,16 @@ func (t *sessionOpenTable[V]) Delete(key *Session) bool {
 	i := int(uintptr(unsafe.Pointer(key)) % uintptr(len(t.keys)))
 	for probes := 0; probes < len(t.keys); probes++ {
 		j := (i + probes) % len(t.keys)
+		if t.deleted[j] {
+			continue
+		}
 		if !t.occupied[j] {
 			return false
 		}
 		if t.keys[j] == key {
 			var zero V
 			t.keys[j], t.values[j], t.occupied[j] = nil, zero, false
+			t.deleted[j] = true
 			t.length--
 			return true
 		}
