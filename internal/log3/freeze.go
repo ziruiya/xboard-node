@@ -40,6 +40,19 @@ type SliceReply struct {
 	ExistingSlice bool `json:"existing_slice"`
 }
 
+type freezeSlicePayload struct {
+	CommandID       int    `json:"command_id"`
+	MachineID       int    `json:"machine_id"`
+	NodeID          int    `json:"node_id"`
+	AgentGeneration int    `json:"agent_generation"`
+	EntryMappingID  int    `json:"entry_mapping_id"`
+	WindowStartUTC  string `json:"window_start_utc"`
+	WindowEndUTC    string `json:"window_end_utc"`
+	RowCount        int    `json:"row_count"`
+	SHA256          string `json:"sha256"`
+	Rows            []Row  `json:"rows"`
+}
+
 type FreezeClient struct {
 	baseURL         string
 	token           string
@@ -159,19 +172,27 @@ func (c *FreezeClient) authURL(path string) string {
 }
 
 func (c *FreezeClient) do(ctx context.Context, method, path string, payload interface{}, out interface{}) (int, error) {
-	var body io.Reader
+	var body []byte
 	if payload != nil {
-		b, err := json.Marshal(payload)
+		var err error
+		body, err = json.Marshal(payload)
 		if err != nil {
 			return 0, err
 		}
-		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.authURL(path), body)
+	return c.doRaw(ctx, method, path, body, payload != nil, out)
+}
+
+func (c *FreezeClient) doRaw(ctx context.Context, method, path string, body []byte, hasBody bool, out interface{}) (int, error) {
+	var requestBody io.Reader
+	if hasBody {
+		requestBody = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.authURL(path), requestBody)
 	if err != nil {
 		return 0, err
 	}
-	if payload != nil {
+	if hasBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	c.mu.Lock()
@@ -255,35 +276,35 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 		return nil
 	}
 
-	rows, err := c.ring.ReadSlice(cmd.UserIDs, start, end)
-	if err != nil {
-		return finish(map[string]interface{}{"status": "failed", "detail": err.Error()})
-	}
-	if rows == nil {
-		rows = make([]Row, 0)
-	}
-	payload := struct {
-		CommandID       int    `json:"command_id"`
-		MachineID       int    `json:"machine_id"`
-		NodeID          int    `json:"node_id"`
-		AgentGeneration int    `json:"agent_generation"`
-		EntryMappingID  int    `json:"entry_mapping_id"`
-		WindowStartUTC  string `json:"window_start_utc"`
-		WindowEndUTC    string `json:"window_end_utc"`
-		RowCount        int    `json:"row_count"`
-		SHA256          string `json:"sha256"`
-		Rows            []Row  `json:"rows"`
-	}{
-		CommandID: cmd.CommandID, MachineID: c.machineID, NodeID: c.nodeID, AgentGeneration: c.agentGeneration,
-		EntryMappingID: cmd.EntryMappingID, WindowStartUTC: cmd.WindowStartUTC, WindowEndUTC: cmd.WindowEndUTC,
-		RowCount: len(rows), Rows: rows, SHA256: CanonicalHash(rows),
+	payloadBytes, hasPayload := c.ring.PinPayload(commandKey, start, end)
+	if !hasPayload {
+		rows, err := c.ring.ReadSlice(cmd.UserIDs, start, end)
+		if err != nil {
+			return finish(map[string]interface{}{"status": "failed", "detail": err.Error()})
+		}
+		if rows == nil {
+			rows = make([]Row, 0)
+		}
+		payload := freezeSlicePayload{
+			CommandID: cmd.CommandID, MachineID: c.machineID, NodeID: c.nodeID, AgentGeneration: c.agentGeneration,
+			EntryMappingID: cmd.EntryMappingID, WindowStartUTC: cmd.WindowStartUTC, WindowEndUTC: cmd.WindowEndUTC,
+			RowCount: len(rows), Rows: rows, SHA256: CanonicalHash(rows),
+		}
+		payloadBytes, err = json.Marshal(payload)
+		if err != nil {
+			return finish(map[string]interface{}{"status": "failed", "detail": err.Error()})
+		}
+		payloadBytes, err = c.ring.StorePinPayload(commandKey, start, end, payloadBytes)
+		if err != nil {
+			return finish(map[string]interface{}{"status": "failed", "detail": err.Error()})
+		}
 	}
 	var reply SliceReply
 	var finalErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		reply = SliceReply{}
-		status, err := c.do(ctx, http.MethodPost, "/api/v2/diagnostics/destlog/slices", payload, &reply)
-		if err == nil && status >= 200 && status < 300 && reply.ExistingSlice && reply.SliceID != 0 {
+		status, err := c.doRaw(ctx, http.MethodPost, "/api/v2/diagnostics/destlog/slices", payloadBytes, true, &reply)
+		if err == nil && status >= 200 && status < 300 && reply.ExistingSlice && reply.SliceID != 0 && reply.HashOK {
 			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
 		}
 		if err == nil && status >= 200 && status < 300 && !reply.ExistingSlice && reply.HashOK {
@@ -304,7 +325,6 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 			}
 		}
 	}
-	c.ring.Unpin(commandKey)
 	detail := "upload failed"
 	if finalErr != nil {
 		detail = finalErr.Error()

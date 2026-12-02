@@ -160,6 +160,7 @@ type pinSpec struct {
 	end        time.Time
 	users      map[int]bool
 	until      time.Time
+	payload    []byte
 }
 
 type persistedPin struct {
@@ -170,6 +171,7 @@ type persistedPin struct {
 	Start      time.Time `json:"window_start"`
 	End        time.Time `json:"window_end"`
 	Until      time.Time `json:"until"`
+	Payload    []byte    `json:"payload,omitempty"`
 }
 
 type persistedPins struct {
@@ -244,14 +246,54 @@ func (r *Ring) Append(row Row) error {
 			return ErrRingFull
 		}
 	}
-	path := filepath.Join(r.dir, name)
-	if err := os.WriteFile(path, ciphertext, 0600); err != nil {
-		if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return errors.Join(err, removeErr)
-		}
+	tmp, err := os.CreateTemp(r.dir, ".append-*.tmp")
+	if err != nil {
 		return err
 	}
-	r.currentBytes += recordSize
+	tmpName := tmp.Name()
+	removeTemp := true
+	fail := func(cause error) error {
+		var cleanupErr error
+		if tmp != nil {
+			cleanupErr = errors.Join(cleanupErr, tmp.Close())
+			tmp = nil
+		}
+		if removeTemp {
+			if err := os.Remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
+				cleanupErr = errors.Join(cleanupErr, err)
+			}
+			removeTemp = false
+		}
+		return errors.Join(cause, cleanupErr)
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		return fail(err)
+	}
+	n, err := tmp.Write(ciphertext)
+	if err != nil {
+		return fail(err)
+	}
+	if n != len(ciphertext) {
+		return fail(io.ErrShortWrite)
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	actualSize := info.Size()
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		tmp = nil
+		return fail(err)
+	}
+	tmp = nil
+	if err := os.Rename(tmpName, filepath.Join(r.dir, name)); err != nil {
+		return fail(err)
+	}
+	removeTemp = false
+	r.currentBytes += actualSize
 	r.appendCount++
 	return nil
 }
@@ -395,7 +437,13 @@ func (r *Ring) Pin(commandID, userSetKey string, start, end time.Time) error {
 func (r *Ring) PinSlice(commandID string, userIDs []int, start, end time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	key := fmt.Sprintf("%s|%d|%d", commandID, start.Unix(), end.Unix())
+	// Coverage invariant: a pin cannot promise data older than Retention; its
+	// protection lasts at most PinTTL, while isPinnedLocked conservatively uses
+	// Retention+PinTTL file mtime for records that cannot be decrypted.
+	if start.Before(time.Now().UTC().Add(-Retention)) {
+		return fmt.Errorf("slice window starts before ring retention coverage")
+	}
+	key := r.pinKey(commandID, start, end)
 	if _, exists := r.pinSpecs[key]; exists {
 		return nil
 	}
@@ -438,6 +486,39 @@ func (r *Ring) Unpin(commandID string) error {
 		return err
 	}
 	return nil
+}
+
+func (r *Ring) pinKey(commandID string, start, end time.Time) string {
+	return fmt.Sprintf("%s|%d|%d", commandID, start.Unix(), end.Unix())
+}
+
+func (r *Ring) PinPayload(commandID string, start, end time.Time) ([]byte, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pin := r.pinSpecs[r.pinKey(commandID, start, end)]
+	if pin == nil || pin.payload == nil {
+		return nil, false
+	}
+	return append([]byte(nil), pin.payload...), true
+}
+
+func (r *Ring) StorePinPayload(commandID string, start, end time.Time, payload []byte) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pinKey := r.pinKey(commandID, start, end)
+	pin := r.pinSpecs[pinKey]
+	if pin == nil {
+		return nil, fmt.Errorf("log3 pin not found for command %q", commandID)
+	}
+	if pin.payload != nil {
+		return append([]byte(nil), pin.payload...), nil
+	}
+	pin.payload = append([]byte(nil), payload...)
+	if err := r.savePinsLocked(); err != nil {
+		pin.payload = nil
+		return nil, err
+	}
+	return append([]byte(nil), pin.payload...), nil
 }
 
 func (r *Ring) ReleaseExpiredLocked(now time.Time) error {
@@ -504,6 +585,7 @@ func (r *Ring) loadPinsLocked(now time.Time) error {
 		r.pinSpecs[entry.Key] = &pinSpec{
 			commandID: entry.CommandID, userSetKey: entry.UserSetKey,
 			start: entry.Start, end: entry.End, users: users, until: entry.Until,
+			payload: append([]byte(nil), entry.Payload...),
 		}
 	}
 	if expired {
@@ -528,7 +610,7 @@ func (r *Ring) savePinsLocked() error {
 		sort.Ints(users)
 		persisted.Pins = append(persisted.Pins, persistedPin{
 			Key: key, CommandID: pin.commandID, UserSetKey: pin.userSetKey, UserIDs: users,
-			Start: pin.start, End: pin.end, Until: pin.until,
+			Start: pin.start, End: pin.end, Until: pin.until, Payload: append([]byte(nil), pin.payload...),
 		})
 	}
 	plaintext, err := json.Marshal(persisted)
@@ -712,11 +794,12 @@ type groupKey struct {
 }
 
 type Aggregator struct {
-	mu           sync.Mutex
-	ring         *Ring
-	rows         map[key]*Row
-	overflowRows map[groupKey]*Row
-	foldedKeys   map[groupKey]map[key]struct{}
+	mu                  sync.Mutex
+	ring                *Ring
+	rows                map[key]*Row
+	overflowRows        map[groupKey]*Row
+	foldedKeys          map[groupKey]map[key]struct{}
+	unregisteredOmitted map[groupKey]int64
 	// Every stored row, overflow accumulator, and folded key is charged exactly once
 	// from Record until its successful Append or final drop.
 	memoryBytes     int
@@ -727,7 +810,8 @@ type Aggregator struct {
 func NewAggregator(ring *Ring, nodeID, agentGeneration int) *Aggregator {
 	return &Aggregator{
 		ring: ring, rows: make(map[key]*Row), overflowRows: make(map[groupKey]*Row),
-		foldedKeys: make(map[groupKey]map[key]struct{}), nodeID: nodeID, agentGeneration: agentGeneration,
+		foldedKeys: make(map[groupKey]map[key]struct{}), unregisteredOmitted: make(map[groupKey]int64),
+		nodeID: nodeID, agentGeneration: agentGeneration,
 	}
 }
 
@@ -794,7 +878,7 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
 	o := a.overflowRows[g]
 	folded := a.foldedKeys[g]
 	_, seen := folded[k]
-	if o == nil {
+	if o == nil && a.memoryBytes+rowMemoryCost <= MemoryBudget {
 		o = &Row{
 			WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
 			AgentGeneration: g.AgentGeneration, EntryMappingID: g.EntryMappingID,
@@ -803,15 +887,22 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
 		a.overflowRows[g] = o
 		a.memoryBytes += rowMemoryCost
 	}
-	if folded == nil {
-		folded = make(map[key]struct{})
-		a.foldedKeys[g] = folded
-	}
 	if !seen {
-		folded[k] = struct{}{}
-		a.memoryBytes += rowMemoryCost
+		if a.memoryBytes+rowMemoryCost <= MemoryBudget {
+			if folded == nil {
+				folded = make(map[key]struct{})
+				a.foldedKeys[g] = folded
+			}
+			folded[k] = struct{}{}
+			a.memoryBytes += rowMemoryCost
+		} else {
+			a.unregisteredOmitted[g]++
+		}
 	}
-	o.OmittedCount = int64(len(folded))
+	if o == nil {
+		return
+	}
+	o.OmittedCount = int64(len(folded)) + a.unregisteredOmitted[g]
 	if obs.EvidenceQuality < o.EvidenceQuality {
 		o.EvidenceQuality = obs.EvidenceQuality
 	}
@@ -843,9 +934,11 @@ func (a *Aggregator) Flush() error {
 	rows := a.rows
 	overflowRows := a.overflowRows
 	foldedKeys := a.foldedKeys
+	unregisteredOmitted := a.unregisteredOmitted
 	a.rows = make(map[key]*Row)
 	a.overflowRows = make(map[groupKey]*Row)
 	a.foldedKeys = make(map[groupKey]map[key]struct{})
+	a.unregisteredOmitted = make(map[groupKey]int64)
 	a.mu.Unlock()
 
 	groups := make(map[groupKey][]*Row)
@@ -861,11 +954,17 @@ func (a *Aggregator) Flush() error {
 			groups[g] = nil
 		}
 	}
+	for g := range unregisteredOmitted {
+		if _, ok := groups[g]; !ok {
+			groups[g] = nil
+		}
+	}
 	type appendItem struct {
-		row             Row
-		retryRows       []*Row
-		retryOverflow   *Row
-		retryFoldedKeys map[key]struct{}
+		row               Row
+		retryRows         []*Row
+		retryOverflow     *Row
+		retryFoldedKeys   map[key]struct{}
+		retryUnregistered int64
 	}
 	var appends []appendItem
 	for g, rs := range groups {
@@ -880,14 +979,17 @@ func (a *Aggregator) Flush() error {
 			appends = append(appends, appendItem{row: *r, retryRows: []*Row{r}})
 		}
 		budgetOverflow := overflowRows[g]
-		if len(omittedRows) > 0 || budgetOverflow != nil {
+		if len(omittedRows) > 0 || budgetOverflow != nil || len(foldedKeys[g]) > 0 || unregisteredOmitted[g] > 0 {
 			base := (*Row)(nil)
 			if len(kept) > 0 {
 				base = kept[0]
 			} else {
 				base = budgetOverflow
 			}
-			o := *base
+			o := Row{WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User, EntryMappingID: g.EntryMappingID, EntryMappingVer: g.EntryMappingVer, AgentGeneration: g.AgentGeneration, Overflow: true}
+			if base != nil {
+				o = *base
+			}
 			o.EvidenceQuality = int(^uint(0) >> 1)
 			o.DestDomain, o.DestIP, o.DestPort = "", "", 0
 			o.FactSource = "requested_ip"
@@ -926,10 +1028,10 @@ func (a *Aggregator) Flush() error {
 					Entry: row.EntryMappingID, EntryVer: row.EntryMappingVer, AgentGeneration: row.AgentGeneration,
 				}] = struct{}{}
 			}
-			o.OmittedCount = int64(len(omittedKeys))
+			o.OmittedCount = int64(len(omittedKeys)) + unregisteredOmitted[g]
 			appends = append(appends, appendItem{
 				row: o, retryRows: omittedRows, retryOverflow: budgetOverflow,
-				retryFoldedKeys: foldedKeys[g],
+				retryFoldedKeys: foldedKeys[g], retryUnregistered: unregisteredOmitted[g],
 			})
 		}
 	}
@@ -965,7 +1067,18 @@ func (a *Aggregator) Flush() error {
 							}
 						}
 					}
-					a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g]))
+					a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g])) + a.unregisteredOmitted[g]
+				}
+				if pending.retryUnregistered > 0 {
+					g := groupKey{
+						Node: pending.row.NodeID, User: pending.row.UserID, Hour: pending.row.WindowStartUTC,
+						EntryMappingID: pending.row.EntryMappingID, EntryMappingVer: pending.row.EntryMappingVer,
+						AgentGeneration: pending.row.AgentGeneration,
+					}
+					a.unregisteredOmitted[g] += pending.retryUnregistered
+					if o := a.overflowRows[g]; o != nil {
+						o.OmittedCount = int64(len(a.foldedKeys[g])) + a.unregisteredOmitted[g]
+					}
 				}
 			}
 			a.mu.Unlock()
@@ -1005,12 +1118,19 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 	o := a.overflowRows[g]
 	folded := a.foldedKeys[g]
 	if _, exists := folded[k]; exists {
-		addRowStats(o, row)
-		o.OmittedCount = int64(len(folded))
+		if o != nil {
+			addRowStats(o, row)
+			o.OmittedCount = int64(len(folded)) + a.unregisteredOmitted[g]
+		}
 		a.memoryBytes -= rowMemoryCost
 		return
 	}
 	if o == nil {
+		if a.memoryBytes+rowMemoryCost > MemoryBudget {
+			a.unregisteredOmitted[g]++
+			a.memoryBytes -= rowMemoryCost
+			return
+		}
 		o = &Row{
 			WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
 			AgentGeneration: g.AgentGeneration, EntryMappingID: g.EntryMappingID,
@@ -1019,13 +1139,18 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 		a.overflowRows[g] = o
 		a.memoryBytes += rowMemoryCost
 	}
-	if folded == nil {
-		folded = make(map[key]struct{})
-		a.foldedKeys[g] = folded
+	if a.memoryBytes+rowMemoryCost <= MemoryBudget {
+		if folded == nil {
+			folded = make(map[key]struct{})
+			a.foldedKeys[g] = folded
+		}
+		folded[k] = struct{}{}
+	} else {
+		a.unregisteredOmitted[g]++
+		a.memoryBytes -= rowMemoryCost
 	}
-	folded[k] = struct{}{}
 	addRowStats(o, row)
-	o.OmittedCount = int64(len(folded))
+	o.OmittedCount = int64(len(folded)) + a.unregisteredOmitted[g]
 }
 
 func mustParseHour(s string) time.Time {
