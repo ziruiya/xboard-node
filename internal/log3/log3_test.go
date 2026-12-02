@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1011,6 +1012,187 @@ func TestRingEvictionResyncsByteAccountingBeforeCapacityCheck(t *testing.T) {
 	}
 }
 
+func TestPinPayloadWriteRefusedAtFullRing(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := HourStart(time.Now())
+	if err := r.PinSlice("full-payload", []int{1}, start, start.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	fillerSize := Capacity - r.DiskBytes()
+	fillerPath := filepath.Join(dir, ".folded-capacity.log")
+	if err := os.WriteFile(fillerPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(fillerPath, fillerSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Evict(time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.DiskBytes(); got != Capacity {
+		t.Fatalf("ring bytes=%d, want full capacity %d", got, Capacity)
+	}
+	if _, err := r.StorePinPayload("full-payload", start, start.Add(time.Hour), []byte("payload")); !errors.Is(err, ErrRingFull) {
+		t.Fatalf("StorePinPayload error=%v, want ErrRingFull", err)
+	}
+	if _, ok := r.PinPayload("full-payload", start, start.Add(time.Hour)); ok {
+		t.Fatal("refused payload was retained in pin state")
+	}
+	if got := r.DiskBytes(); got != Capacity {
+		t.Fatalf("ring byte accounting after refused payload=%d, want %d", got, Capacity)
+	}
+	if got := regularDirectoryBytes(t, dir); got != Capacity {
+		t.Fatalf("directory bytes after refused payload=%d, want %d", got, Capacity)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".pins-") {
+			t.Fatalf("refused pin write left temporary file %q", entry.Name())
+		}
+	}
+}
+
+func TestPinStateReplacementAdmissionCountsOldAndTemporaryFiles(t *testing.T) {
+	start := HourStart(time.Now())
+	end := start.Add(time.Hour)
+	shadow, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shadow.PinSlice("first-pin", []int{1}, start, end); err != nil {
+		t.Fatal(err)
+	}
+	if err := shadow.PinSlice("second-pin", []int{1}, start, end); err != nil {
+		t.Fatal(err)
+	}
+	newSize := shadow.DiskBytes()
+
+	dir := t.TempDir()
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("first-pin", []int{1}, start, end); err != nil {
+		t.Fatal(err)
+	}
+	oldSize := r.DiskBytes()
+	freeBytes := newSize - oldSize + 1
+	if newSize <= freeBytes {
+		t.Fatalf("fixture cannot distinguish replacement overlap: old=%d new=%d free=%d", oldSize, newSize, freeBytes)
+	}
+	fillerSize := Capacity - oldSize - freeBytes
+	fillerPath := filepath.Join(dir, ".folded-capacity.log")
+	if err := os.WriteFile(fillerPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(fillerPath, fillerSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Evict(time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("second-pin", []int{1}, start, end); !errors.Is(err, ErrRingFull) {
+		t.Fatalf("PinSlice replacement error=%v, want ErrRingFull", err)
+	}
+	if _, exists := r.pinSpecs[r.pinKey("second-pin", start, end)]; exists {
+		t.Fatal("refused pin was retained in memory")
+	}
+	wantBytes := oldSize + fillerSize
+	if got := r.DiskBytes(); got != wantBytes || got > Capacity {
+		t.Fatalf("ring bytes after refused replacement=%d, want %d and <= capacity", got, wantBytes)
+	}
+	if got := regularDirectoryBytes(t, dir); got != wantBytes {
+		t.Fatalf("directory bytes after refused replacement=%d, want %d", got, wantBytes)
+	}
+}
+
+func TestReadFoldedHashesCountsLargeLogWithBoundedRuns(t *testing.T) {
+	dir := t.TempDir()
+	g := groupKey{Node: 1, User: 2, Hour: HourStart(time.Now()).Format(time.RFC3339)}
+	logPath := filepath.Join(dir, foldedLogName(g))
+	f, err := os.Create(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096*foldedHashSize)
+	const entries, unique = 200_000, 50_000
+	for base := 0; base < entries; {
+		n := len(buf) / foldedHashSize
+		if entries-base < n {
+			n = entries - base
+		}
+		for i := 0; i < n; i++ {
+			value := uint32((base + i) % unique)
+			offset := i * foldedHashSize
+			buf[offset] = byte(value)
+			buf[offset+1] = byte(value >> 8)
+			buf[offset+2] = byte(value >> 16)
+			buf[offset+3] = byte(value >> 24)
+		}
+		if _, err := f.Write(buf[:n*foldedHashSize]); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		base += n
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, err := r.foldedLogSize(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.readFoldedHashes(g, size, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != unique {
+		t.Fatalf("distinct hash count=%d, want %d", got, unique)
+	}
+	if gotBytes := r.DiskBytes(); gotBytes != size {
+		t.Fatalf("ring bytes after temporary runs=%d, want source log size %d", gotBytes, size)
+	}
+	entriesOnDisk, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entriesOnDisk {
+		if strings.HasPrefix(entry.Name(), ".folded-run-") {
+			t.Fatalf("temporary sorted run remains after count: %s", entry.Name())
+		}
+	}
+}
+
+func regularDirectoryBytes(t *testing.T, dir string) int64 {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
 func TestEvidenceQualityMergesByMinimum(t *testing.T) {
 	r, _ := NewRing(t.TempDir(), 1, "token")
 	a := NewAggregator(r, 1, 1)
@@ -1248,6 +1430,9 @@ func TestAggregatorFoldedHashLogDeduplicatesAndSurvivesFlushRetry(t *testing.T) 
 	if len(a.foldedKeys[g]) != 0 || len(a.foldedLogGroups) != 1 {
 		t.Fatalf("folded keys should be disk-backed at the memory cap: set=%d logs=%d", len(a.foldedKeys[g]), len(a.foldedLogGroups))
 	}
+	if a.memoryBytes != MemoryBudget+rowMemoryCost {
+		t.Fatalf("foldedLogGroups charge reflected as memoryBytes=%d, want %d", a.memoryBytes, MemoryBudget+rowMemoryCost)
+	}
 	logPath := filepath.Join(dir, foldedLogName(g))
 	info, err := os.Stat(logPath)
 	if err != nil {
@@ -1287,6 +1472,37 @@ func TestAggregatorFoldedHashLogDeduplicatesAndSurvivesFlushRetry(t *testing.T) 
 	}
 }
 
+func TestFoldedLogTruncationIsReportedAndMarked(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.foldedLogLimit = 2
+	a := NewAggregator(r, 1, 1)
+	a.memoryBytes = MemoryBudget
+	h := HourStart(time.Now())
+	for _, domain := range []string{"truncate-a.example", "truncate-b.example", "truncate-c.example"} {
+		a.Record(Observation{Window: h, UserID: 1, DestDomain: domain, FactSource: "requested_domain"})
+	}
+	if _, err := r.appendFoldedHash(groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), AgentGeneration: 1}, canonicalHash16("beyond-bound")); !errors.Is(err, ErrFoldedLogTruncated) {
+		t.Fatalf("append beyond folded-log bound error=%v, want ErrFoldedLogTruncated", err)
+	}
+	stats := a.Stats()
+	if len(stats.TruncatedGroups) != 1 || stats.TruncatedGroups[0].NodeID != 1 || stats.TruncatedGroups[0].UserID != 1 {
+		t.Fatalf("truncated groups in Stats=%+v", stats.TruncatedGroups)
+	}
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.ReadSlice([]int{1}, h, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || !rows[0].Overflow || !rows[0].Truncated || rows[0].OmittedCount != 2 {
+		t.Fatalf("truncated overflow row=%+v, want truncated=true and lower-bound omitted_count=2", rows)
+	}
+}
+
 func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 	dir := t.TempDir()
 	h := HourStart(time.Now())
@@ -1294,18 +1510,21 @@ func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1", Sessions: 1}
 	encoded, _ := json.Marshal(row)
 	frameSize := int64(len(encoded) + 12 + 16)
-	fillerSize := Capacity - frameSize/2
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("flush-failure", []int{1}, h, h.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	fillerSize := Capacity - frameSize + 1 - r.DiskBytes()
 	if err := os.WriteFile(filepath.Join(dir, fillerName), []byte{}, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Truncate(filepath.Join(dir, fillerName), fillerSize); err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewRing(dir, 1, "token")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := r.PinSlice("flush-failure", []int{1}, h, h.Add(time.Hour)); err != nil {
+	if err := r.Evict(time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	a := NewAggregator(r, 1, 1)

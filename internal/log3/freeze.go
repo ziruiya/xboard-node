@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -263,7 +264,7 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	}
 	commandKey := strconv.Itoa(cmd.CommandID)
 	if err := c.ring.PinSlice(commandKey, cmd.UserIDs, start, end); err != nil {
-		return c.failAck(ctx, cmd, err.Error())
+		return errors.Join(fmt.Errorf("pin freeze slice: %w", err), c.failAck(ctx, cmd, err.Error()))
 	}
 	finish := func(payload interface{}) error {
 		if err := c.ackTerminal(ctx, cmd, payload); err != nil {
@@ -296,7 +297,7 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 		}
 		payloadBytes, err = c.ring.StorePinPayload(commandKey, start, end, payloadBytes)
 		if err != nil {
-			return finish(map[string]interface{}{"status": "failed", "detail": err.Error()})
+			return errors.Join(fmt.Errorf("persist freeze payload: %w", err), finish(map[string]interface{}{"status": "failed", "detail": err.Error()}))
 		}
 	}
 	var reply SliceReply
