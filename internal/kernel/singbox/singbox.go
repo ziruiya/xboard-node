@@ -26,6 +26,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/diagnostics"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/log3"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -41,6 +42,8 @@ const drainTimeout = 5 * time.Second
 // restarting listeners — zero connection disruption.
 type SingBox struct {
 	diagnostics *diagnostics.Collector
+	destlog     *log3.Aggregator
+	destRing    *log3.Ring
 	cfg         config.KernelConfig
 	outbounds   []byte // serialized outbound configuration of the running instance
 	routes      []byte
@@ -110,6 +113,27 @@ func (s *SingBox) Protocols() []string {
 func (s *SingBox) SetDiagnostics(collector *diagnostics.Collector) {
 	s.diagnostics = collector
 }
+
+func (s *SingBox) ConfigureLog3(disabled bool, dataDir string, machineID int, token string, nodeID int) {
+	if disabled {
+		s.destRing = log3.DisabledRing()
+		s.destlog = log3.NewAggregator(s.destRing, nodeID, 1)
+		return
+	}
+	if dataDir == "" {
+		dataDir = filepath.Join(s.cfg.ConfigDir, "log3-ring")
+	}
+	ring, err := log3.NewRing(dataDir, machineID, token)
+	if err != nil {
+		nlog.Core().Warn("could not initialize LOG-3 ring", "error", err)
+		s.destRing = log3.DisabledRing()
+	} else {
+		s.destRing = ring
+	}
+	s.destlog = log3.NewAggregator(s.destRing, nodeID, 1)
+}
+
+func (s *SingBox) Destlog() (*log3.Aggregator, *log3.Ring) { return s.destlog, s.destRing }
 
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.lifecycleMu.Lock()
@@ -183,6 +207,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	tracker := NewConnTracker(0)
 	tracker.traffic = &s.traffic
 	tracker.diagnostics = s.diagnostics
+	tracker.destlog = s.destlog
 	tracker.SetUserMap(buildUserMap(users))
 	if oldTracker != nil {
 		oldTracker.globalMu.RLock()

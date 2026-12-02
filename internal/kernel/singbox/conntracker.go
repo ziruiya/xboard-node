@@ -5,7 +5,9 @@ import (
 	"io"
 	"maps"
 	"net"
+	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/cedar2025/xboard-node/internal/diagnostics"
+	"github.com/cedar2025/xboard-node/internal/log3"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -152,6 +155,7 @@ func (u *userStats) aliveIPList() map[string]bool {
 //   - Per-connection rate limit token accumulation (amortized WaitN)
 type ConnTracker struct {
 	diagnostics *diagnostics.Collector
+	destlog     *log3.Aggregator
 	traffic     *trafficCounters
 	usersMu     sync.RWMutex
 	users       map[int]*userStats // userID → stats
@@ -271,6 +275,105 @@ func (t *ConnTracker) ClearGlobalDevices() {
 
 // RoutedConnection wraps a TCP conn to count bytes per-user, track IPs,
 // and optionally rate-limit. Gate-keeps device limits at connection time.
+func reflectionString(v reflect.Value, names ...string) string {
+	if !v.IsValid() {
+		return ""
+	}
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return ""
+	}
+	for _, name := range names {
+		f := v.FieldByName(name)
+		if f.IsValid() && f.Kind() == reflect.String {
+			return f.String()
+		}
+	}
+	return ""
+}
+
+func metadataDomain(metadata adapter.InboundContext) string {
+	v := reflect.ValueOf(metadata)
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+	f := v.FieldByName("Domain")
+	if f.IsValid() && f.Kind() == reflect.String {
+		return strings.TrimSuffix(strings.ToLower(f.String()), ".")
+	}
+	return ""
+}
+
+func metadataProtocol(metadata adapter.InboundContext) string {
+	v := reflect.ValueOf(metadata)
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+	f := v.FieldByName("Protocol")
+	if f.IsValid() && f.Kind() == reflect.String {
+		return strings.ToLower(f.String())
+	}
+	return ""
+}
+
+func (t *ConnTracker) registerDestlog(uid int, metadata adapter.InboundContext) log3.Observation {
+	if t.destlog == nil {
+		return log3.Observation{}
+	}
+	destDomain := ""
+	destIP := ""
+	port := 0
+	dest := metadata.Destination
+	fqdn := reflectionString(reflect.ValueOf(dest), "Fqdn", "FQDN", "Domain")
+	if fqdn != "" {
+		destDomain = strings.ToLower(strings.TrimSuffix(fqdn, "."))
+	}
+	if metadata.Destination.Addr.IsValid() {
+		destIP = metadata.Destination.Addr.String()
+		port = int(metadata.Destination.Port)
+	}
+	port = int(metadata.Destination.Port)
+	obs := log3.Observation{Window: time.Now(), UserID: uid, DestDomain: destDomain, DestIP: destIP, DestPort: port, Sessions: 1, EvidenceQuality: 1}
+	if destDomain != "" {
+		obs.FactSource = "requested_domain"
+		var ips []string
+		for _, addr := range metadata.DestinationAddresses {
+			if addr.IsValid() {
+				s := addr.String()
+				ips = append(ips, s)
+			}
+		}
+		obs.ResolvedIPs = ips
+	} else if destIP != "" {
+		obs.FactSource = "requested_ip"
+		domain := metadataDomain(metadata)
+		if domain != "" {
+			proto := metadataProtocol(metadata)
+			if strings.Contains(proto, "dns") {
+				obs.FactSource = "dns_query"
+				obs.DestDomain = domain
+				obs.DestIP = ""
+			} else {
+				obs.FactSource = "sni_observed"
+				obs.DestDomain = domain
+			}
+		}
+	}
+	t.destlog.Record(obs)
+	return obs
+}
+
 func (t *ConnTracker) RoutedConnection(
 	ctx context.Context, conn net.Conn,
 	metadata adapter.InboundContext,
@@ -289,6 +392,7 @@ func (t *ConnTracker) RoutedConnection(
 		target = metadata.DestinationAddresses[0]
 	}
 	diagnostic := t.diagnostics.Open(uid, metadata.Source.Addr, target, false)
+	log3Obs := t.registerDestlog(uid, metadata)
 
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
@@ -322,6 +426,7 @@ func (t *ConnTracker) RoutedConnection(
 		sourceIP:   sourceIP,
 		ctx:        ctx,
 		diagnostic: diagnostic,
+		log3Obs:    log3Obs,
 	}
 	if !t.registerConn(uuid, uid, connID, tracked) {
 		tracked.Close()
@@ -348,6 +453,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		target = metadata.DestinationAddresses[0]
 	}
 	diagnostic := t.diagnostics.Open(uid, metadata.Source.Addr, target, true)
+	log3Obs := t.registerDestlog(uid, metadata)
 
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
@@ -380,6 +486,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		sourceIP:   sourceIP,
 		ctx:        ctx,
 		diagnostic: diagnostic,
+		log3Obs:    log3Obs,
 	}
 	if !t.registerConn(uuid, uid, connID, tracked) {
 		tracked.Close()
@@ -717,6 +824,7 @@ type trackedConn struct {
 	diagnostic *diagnostics.Session
 	net.Conn
 	tracker   *ConnTracker
+	log3Obs   log3.Observation
 	us        *userStats // per-user stats (upload/download atomics + IP tracking)
 	userID    int        // user ID for device tracking
 	uuid      string     // user UUID for per-operation limiter resolution (P0-01)
@@ -753,6 +861,9 @@ var (
 // not silently truncate an inner connection's handshake handling.
 func (c *trackedConn) HandshakeFailure(err error) error {
 	c.setupFailed.Store(true)
+	if c.tracker != nil && c.tracker.destlog != nil {
+		c.tracker.destlog.DialFailure(c.log3Obs)
+	}
 	if inner, ok := c.Conn.(N.HandshakeFailure); ok {
 		return inner.HandshakeFailure(err)
 	}
@@ -765,6 +876,9 @@ func (c *trackedConn) HandshakeFailure(err error) error {
 // wrapped connection when it implements the callback (M-03).
 func (c *trackedConn) HandshakeSuccess() error {
 	c.setupFailed.Store(false)
+	if c.tracker != nil && c.tracker.destlog != nil {
+		c.tracker.destlog.Established(c.log3Obs)
+	}
 	if inner, ok := c.Conn.(N.HandshakeSuccess); ok {
 		return inner.HandshakeSuccess()
 	}
@@ -790,6 +904,9 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	if n > 0 {
 		c.diagnostic.Bytes(int64(n), true)
+		if c.tracker != nil && c.tracker.destlog != nil {
+			c.tracker.destlog.AddBytes(c.log3Obs, int64(n), 0)
+		}
 		if c.us != nil {
 			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
 		}
@@ -823,6 +940,9 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 		if n > 0 {
 			written += n
 			c.diagnostic.Bytes(int64(n), false)
+			if c.tracker != nil && c.tracker.destlog != nil {
+				c.tracker.destlog.AddBytes(c.log3Obs, 0, int64(n))
+			}
 			if c.us != nil {
 				c.us.download.Add(int64(n)) // 向入站写入 = 用户下载
 			}
@@ -862,6 +982,20 @@ func (c *trackedConn) Close() error {
 func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
 	return func(n int64) {
 		counter.Add(n)
+		if c.tracker != nil && c.tracker.destlog != nil {
+			if upload {
+				c.tracker.destlog.AddBytes(c.log3Obs, n, 0)
+			} else {
+				c.tracker.destlog.AddBytes(c.log3Obs, 0, n)
+			}
+		}
+		if c.tracker != nil && c.tracker.destlog != nil {
+			if upload {
+				c.tracker.destlog.AddBytes(c.log3Obs, n, 0)
+			} else {
+				c.tracker.destlog.AddBytes(c.log3Obs, 0, n)
+			}
+		}
 		if c.diagnostic != nil {
 			c.diagnostic.Bytes(n, upload)
 		}
@@ -895,6 +1029,7 @@ type trackedPacketConn struct {
 	diagnostic *diagnostics.Session
 	N.PacketConn
 	tracker   *ConnTracker
+	log3Obs   log3.Observation
 	us        *userStats
 	userID    int
 	uuid      string // user UUID for per-operation limiter resolution (P0-01)
@@ -915,6 +1050,9 @@ type trackedPacketConn struct {
 // semantics and return value (LOG-1-R1 M-03).
 func (c *trackedPacketConn) HandshakeFailure(err error) error {
 	c.setupFailed.Store(true)
+	if c.tracker != nil && c.tracker.destlog != nil {
+		c.tracker.destlog.DialFailure(c.log3Obs)
+	}
 	if inner, ok := c.PacketConn.(N.HandshakeFailure); ok {
 		return inner.HandshakeFailure(err)
 	}
@@ -926,6 +1064,9 @@ func (c *trackedPacketConn) HandshakeFailure(err error) error {
 // packet connection when it implements the callback (M-03).
 func (c *trackedPacketConn) HandshakeSuccess() error {
 	c.setupFailed.Store(false)
+	if c.tracker != nil && c.tracker.destlog != nil {
+		c.tracker.destlog.Established(c.log3Obs)
+	}
 	if inner, ok := c.PacketConn.(N.HandshakeSuccess); ok {
 		return inner.HandshakeSuccess()
 	}
@@ -946,6 +1087,9 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 	if err == nil {
 		n := int64(buffer.Len())
 		c.diagnostic.Bytes(n, true)
+		if c.tracker != nil && c.tracker.destlog != nil {
+			c.tracker.destlog.AddBytes(c.log3Obs, n, 0)
+		}
 		if c.us != nil {
 			c.us.upload.Add(n) // 从入站读取 = 用户上传
 		}
@@ -971,6 +1115,9 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 	err := c.PacketConn.WritePacket(buffer, dest)
 	if err == nil {
 		c.diagnostic.Bytes(n, false)
+		if c.tracker != nil && c.tracker.destlog != nil {
+			c.tracker.destlog.AddBytes(c.log3Obs, 0, n)
+		}
 		if c.us != nil {
 			c.us.download.Add(n) // 向入站写入 = 用户下载
 		}

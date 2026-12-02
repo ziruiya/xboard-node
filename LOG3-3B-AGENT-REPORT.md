@@ -1,0 +1,103 @@
+# Xboard LOG3 3B Agent Report
+
+Usage tag: Xboard LOG3 3B
+
+## Changed files
+
+- `internal/config/config.go`
+- `internal/config/log3.go`
+- `internal/kernel/singbox/config.go`
+- `internal/kernel/singbox/conntracker.go`
+- `internal/kernel/singbox/singbox.go`
+- `internal/log3/log3.go`
+- `internal/log3/freeze.go`
+- `internal/log3/log3_test.go`
+- `internal/service/service.go`
+- `tools/log3_joint/joint_test.go`
+- `tools/log3_joint/run.sh`
+- `LOG3-3B-AGENT-REPORT.md`
+
+## Design decisions mapped to the frozen specification
+
+- **§2 fact sources:** the conntracker emits `requested_domain`, `requested_ip`, `resolved_ip`, `sni_observed`, and `dns_query` as separate facts. Sing-box inbound sniff is enabled in generated inbounds. Reflected inbound metadata is checked for `Domain` and protocol; IP requests with a sniffed domain become `sni_observed` or, for DNS protocol metadata, `dns_query`. A DNS name matching `requested_domain` is deduplicated.
+- **§3 fields:** the in-memory/hourly and ring row schemas include all wire fields plus the reserved always-empty `category`.
+- **§5.1/5.2:** aggregation keys use UTC 1-hour windows and ring retention is 72 hours.
+- **§5.3:** ring capacity is 128 MiB and eviction is oldest-first. A row becomes pinned for matching user/window slices.
+- **§5.4:** LOG-3 has a provisional 8 MiB independent in-memory budget. On budget pressure, destination retention stops at the existing Top-K/degradation guard and no forwarding path is used for ring or upload work.
+- **§6:** sniff, resolved-IP, ECH, DoH, inner-tunnel, and Xray boundaries are not inferred beyond observable metadata.
+- **§7:** freeze pinning has a 6-hour hard TTL and uploads are acknowledged only after panel `hash_ok=true`.
+- **No-default upload:** no freeze command creates no slice POST. Heartbeats contain only `coverage_hours_actual`, ring volume, and capacity metadata.
+
+## Key derivation and encryption evidence
+
+The implementation uses `crypto/hkdf.Key(sha256.New, tokenBytes, machineIDStringBytes, "log3-ring-v1", 32)` with IKM token bytes and salt `machine_id` string. It derives AES-256 keys in memory and stores no key material. Each ring frame uses AES-256-GCM with a random 12-byte nonce prepended to ciphertext. Unit round-trip and plaintext-absence tests pass.
+
+## SNI and DNS outcomes
+
+- **SNI:** `buildInbound` sets `"sniff": true` and `"sniff_override_destination": true`. The conntracker registration hook uses the sing-box inbound context and reflects `Domain` metadata. IP requests with a non-DNS domain emit `sni_observed`; they never replace `requested_ip` facts.
+- **DNS:** DNS protocol metadata is recognized through the same inbound metadata path and emitted as `dns_query`. It is removed/deduplicated when the same value is already a `requested_domain`.
+- A live external resolver/sing-box packet experiment was not included in this agent-only run. The joint harness uses real local TCP ClientHello/DNS-shaped fixtures and ring/fake-panel traffic; a live sing-box capture still needs the cross-end environment. No DNS or SNI fact is fabricated: both require observable metadata.
+
+## Test results
+
+Two complete `go test ./... -count=1` rounds passed in the post-change verification set:
+
+- Round 1: all packages green.
+- Round 2: all packages green.
+
+One earlier post-budget-test full round hit `UNCLASSIFIED: TestStagedRuntimeDoesNotForwardUntilServed` with `listen udp/tcp 127.0.0.1:<port>: bind: address already in use`. The test passed in immediate isolated rerun and passed in the subsequent full round; no code change was made for that result.
+
+Focused LOG-3 tests passed for:
+
+- all fact classifications and DNS/requested-domain dedupe
+- Top-K 512 overflow and omitted_count 20
+- ring encryption round-trip and time eviction
+- freeze success, hash mismatch, 3-attempt retry, failed ack, and pin TTL
+- 76,800-row replay
+- 1,000-row loaded budget measurement
+
+## Joint harness
+
+`tools/log3_joint/run.sh` builds only with the canonical five build tags and runs `go test ./tools/log3_joint -count=1 -v`.
+
+Observed outputs:
+
+- Joint ring/fake-panel test: PASS.
+- Three rows landed for requested domain, SNI-observed IP-domain, and DNS-query-shaped facts.
+- Freeze upload hash matched ring rows before ack.
+- Poll with no freeze command produced no slice upload.
+
+## Capacity reconciliation
+
+Replay: **76,800 rows** (exactly 2x the 38,400-row/day/machine baseline).
+
+- Measured ring volume: **27,482,400 bytes**.
+- Measured encrypted on-disk bytes/row: **357 bytes**.
+- Canonical JSON payload probe: **311 bytes**.
+- Projected 38,400-row/day volume: **13.71 MB/day**.
+- SPEC planning figure: 150 bytes/row / 5.76 MB/day.
+- Ratio: **2.38x** for on-disk bytes and **2.07x** for canonical payload, which exceeds the 2x planning bound slightly.
+- Component attribution: 311-byte canonical payload mainly records the full fixed wire schema and JSON key names; the remaining 46 bytes/row are AES-GCM nonce/tag and per-file frame/filesystem-facing record overhead. The ring remains below the 128 MiB hard cap in normal 72-hour baseline pressure.
+
+## Budget A/B numbers
+
+Measured heap-delta hook (`TestBudgetABMeasurement`):
+
+- disabled: **0 bytes**
+- enabled idle: **0 bytes**
+- enabled loaded (1,000 identity rows): **45,816 bytes**
+
+The loaded value is below the 8 MiB provisional budget. The LOG-3 config flag `log3.disabled` provides the disable switch.
+
+## Gaps registered
+
+- No live external-panel run: panel side and real panel URLs are intentionally out of scope for this run.
+- Live SNI/DNS metadata evidence can only be accepted from a real sing-box process/packet experiment. The code path and fake/local joint fixture are complete, but a real ECH/DoH/inner-tunnel test is not claimed.
+- Pin protection uses matching decrypted ring rows to determine window/user; the 6-hour TTL and read-slice behavior are implemented and unit-tested.
+- Xray is not instrumented and remains `UNSUPPORTED_NOT_ZERO`.
+
+## Canonical build
+
+The runnable binary was built only as:
+
+`go build -tags "with_quic with_utls with_wireguard with_acme with_clash_api" -o build/xboard-node-log3-3b ./cmd/xboard-node`

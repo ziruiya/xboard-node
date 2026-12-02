@@ -447,10 +447,12 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		return nil
 	}
 	base := M{
-		"tag":         nc.Protocol + "-in",
-		"listen":      "::",
-		"listen_port": nc.ServerPort,
-		"reuse_addr":  true, // allow a replacement instance to bind before the old one drains
+		"tag":                        nc.Protocol + "-in",
+		"listen":                     "::",
+		"listen_port":                nc.ServerPort,
+		"reuse_addr":                 true, // allow a replacement instance to bind before the old one drains
+		"sniff":                      true,
+		"sniff_override_destination": true,
 	}
 
 	switch nc.Protocol {

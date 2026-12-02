@@ -1,0 +1,256 @@
+package log3
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/cedar2025/xboard-node/internal/nlog"
+)
+
+type FreezeCommand struct {
+	CommandID      string `json:"command_id"`
+	EventRef       string `json:"event_ref"`
+	EntryMappingID int    `json:"entry_mapping_id"`
+	UserIDs        []int  `json:"user_ids"`
+	WindowStartUTC string `json:"window_start_utc"`
+	WindowEndUTC   string `json:"window_end_utc"`
+	Reason         string `json:"reason"`
+	IssuedBy       string `json:"issued_by"`
+	IssuedAt       string `json:"issued_at"`
+}
+
+type FreezePoll struct {
+	Commands []FreezeCommand `json:"commands"`
+}
+
+type SliceReply struct {
+	SliceID      string `json:"slice_id"`
+	ReceivedRows int    `json:"received_rows"`
+	HashOK       bool   `json:"hash_ok"`
+}
+
+type FreezeClient struct {
+	baseURL         string
+	token           string
+	machineID       int
+	nodeID          int
+	agentGeneration int
+	ring            *Ring
+	httpClient      *http.Client
+	mu              sync.Mutex
+	pollEvery       time.Duration
+	closed          chan struct{}
+	closeOnce       sync.Once
+}
+
+func NewFreezeClient(baseURL, token string, machineID, nodeID, agentGeneration int, ring *Ring) *FreezeClient {
+	return &FreezeClient{
+		baseURL: stringsTrim(baseURL), token: token, machineID: machineID, nodeID: nodeID,
+		agentGeneration: agentGeneration, ring: ring,
+		httpClient: &http.Client{Timeout: 10 * time.Second},
+		pollEvery:  30 * time.Second, closed: make(chan struct{}),
+	}
+}
+
+func stringsTrim(s string) string {
+	for len(s) > 0 && s[len(s)-1] == '/' {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+func (c *FreezeClient) SetPollInterval(d time.Duration) { c.mu.Lock(); c.pollEvery = d; c.mu.Unlock() }
+func (c *FreezeClient) SetHTTPClient(h *http.Client)    { c.mu.Lock(); c.httpClient = h; c.mu.Unlock() }
+func (c *FreezeClient) Stop()                           { c.closeOnce.Do(func() { close(c.closed) }) }
+
+func (c *FreezeClient) Start(ctx context.Context) {
+	go func() {
+		t := time.NewTicker(c.PollInterval())
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.closed:
+				return
+			case <-t.C:
+				c.PollOnce(ctx)
+				c.ReleaseExpired()
+			}
+		}
+	}()
+}
+
+func (c *FreezeClient) PollInterval() time.Duration {
+	c.mu.Lock()
+	d := c.pollEvery
+	c.mu.Unlock()
+	if d <= 0 {
+		return 30 * time.Second
+	}
+	return d
+}
+
+func (c *FreezeClient) ReleaseExpired() {
+	if c.ring != nil {
+		c.ring.ReleaseExpired(time.Now().UTC())
+	}
+}
+
+func (c *FreezeClient) authURL(path string) string {
+	u, err := url.Parse(c.baseURL + path)
+	if err != nil {
+		return c.baseURL + path
+	}
+	q := u.Query()
+	q.Set("machine_id", strconv.Itoa(c.machineID))
+	q.Set("token", c.token)
+	q.Set("node_id", strconv.Itoa(c.nodeID))
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func (c *FreezeClient) do(ctx context.Context, method, path string, payload interface{}, out interface{}) (int, error) {
+	var body io.Reader
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return 0, err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.authURL(path), body)
+	if err != nil {
+		return 0, err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	c.mu.Lock()
+	hc := c.httpClient
+	c.mu.Unlock()
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if out != nil {
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.StatusCode, fmt.Errorf("http status %d", resp.StatusCode)
+	}
+	return resp.StatusCode, nil
+}
+
+func (c *FreezeClient) PollOnce(ctx context.Context) error {
+	var pol FreezePoll
+	status, err := c.do(ctx, http.MethodGet, "/api/v2/diagnostics/destlog/commands", nil, &pol)
+	if err != nil {
+		return fmt.Errorf("poll status %d: %w", status, err)
+	}
+	for _, cmd := range pol.Commands {
+		c.process(ctx, cmd)
+	}
+	return nil
+}
+
+func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) {
+	start, err := time.Parse(time.RFC3339, cmd.WindowStartUTC)
+	if err != nil {
+		c.failAck(ctx, cmd, "invalid window_start_utc")
+		return
+	}
+	end, err := time.Parse(time.RFC3339, cmd.WindowEndUTC)
+	if err != nil {
+		c.failAck(ctx, cmd, "invalid window_end_utc")
+		return
+	}
+	if c.ring == nil {
+		c.failAck(ctx, cmd, "ring unavailable")
+		return
+	}
+	if err := c.ring.PinSlice(cmd.CommandID, cmd.UserIDs, start, end); err != nil {
+		c.failAck(ctx, cmd, err.Error())
+		return
+	}
+
+	rows, err := c.ring.ReadSlice(cmd.UserIDs, start, end)
+	if err != nil {
+		c.ring.Unpin(cmd.CommandID)
+		c.failAck(ctx, cmd, err.Error())
+		return
+	}
+	payload := struct {
+		CommandID       string `json:"command_id"`
+		MachineID       int    `json:"machine_id"`
+		NodeID          int    `json:"node_id"`
+		AgentGeneration int    `json:"agent_generation"`
+		EntryMappingID  int    `json:"entry_mapping_id"`
+		WindowStartUTC  string `json:"window_start_utc"`
+		WindowEndUTC    string `json:"window_end_utc"`
+		RowCount        int    `json:"row_count"`
+		SHA256          string `json:"sha256"`
+		Rows            []Row  `json:"rows"`
+	}{
+		CommandID: cmd.CommandID, MachineID: c.machineID, NodeID: c.nodeID, AgentGeneration: c.agentGeneration,
+		EntryMappingID: cmd.EntryMappingID, WindowStartUTC: cmd.WindowStartUTC, WindowEndUTC: cmd.WindowEndUTC,
+		RowCount: len(rows), Rows: rows, SHA256: CanonicalHash(rows),
+	}
+	var reply SliceReply
+	var finalErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		status, err := c.do(ctx, http.MethodPost, "/api/v2/diagnostics/destlog/slices", payload, &reply)
+		if err == nil && status >= 200 && status < 300 && reply.HashOK {
+			c.ring.Unpin(cmd.CommandID)
+			payloadAck := map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID}
+			c.ack(ctx, cmd, payloadAck)
+			return
+		}
+		if err != nil {
+			finalErr = err
+		} else if !reply.HashOK {
+			finalErr = fmt.Errorf("panel hash mismatch")
+		}
+		reply = SliceReply{}
+		if attempt < 2 {
+			timer := time.NewTimer(time.Duration(1<<attempt) * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				c.ring.Unpin(cmd.CommandID)
+				c.failAck(ctx, cmd, "context cancelled")
+				return
+			case <-timer.C:
+			}
+		}
+	}
+	c.ring.Unpin(cmd.CommandID)
+	detail := "upload failed"
+	if finalErr != nil {
+		detail = finalErr.Error()
+	}
+	c.failAck(ctx, cmd, detail)
+}
+
+func (c *FreezeClient) ack(ctx context.Context, cmd FreezeCommand, payload interface{}) {
+	path := fmt.Sprintf("/api/v2/diagnostics/destlog/commands/%s/ack", url.PathEscape(cmd.CommandID))
+	status, err := c.do(ctx, http.MethodPost, path, payload, nil)
+	if err != nil {
+		nlog.Core().Warn("destlog ack failed", "command_id", cmd.CommandID, "status", status, "err", err)
+	}
+}
+
+func (c *FreezeClient) failAck(ctx context.Context, cmd FreezeCommand, detail string) {
+	c.ack(ctx, cmd, map[string]interface{}{"status": "failed", "detail": detail})
+}
