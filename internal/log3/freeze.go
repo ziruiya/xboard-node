@@ -34,9 +34,10 @@ type FreezePoll struct {
 }
 
 type SliceReply struct {
-	SliceID      int  `json:"slice_id"`
-	ReceivedRows int  `json:"received_rows"`
-	HashOK       bool `json:"hash_ok"`
+	SliceID       int  `json:"slice_id"`
+	ReceivedRows  int  `json:"received_rows"`
+	HashOK        bool `json:"hash_ok"`
+	ExistingSlice bool `json:"existing_slice"`
 }
 
 type FreezeClient struct {
@@ -51,6 +52,8 @@ type FreezeClient struct {
 	pollEvery       time.Duration
 	closed          chan struct{}
 	closeOnce       sync.Once
+	stopped         bool
+	inFlight        sync.WaitGroup
 	polling         atomic.Bool
 }
 
@@ -72,7 +75,29 @@ func stringsTrim(s string) string {
 
 func (c *FreezeClient) SetPollInterval(d time.Duration) { c.mu.Lock(); c.pollEvery = d; c.mu.Unlock() }
 func (c *FreezeClient) SetHTTPClient(h *http.Client)    { c.mu.Lock(); c.httpClient = h; c.mu.Unlock() }
-func (c *FreezeClient) Stop()                           { c.closeOnce.Do(func() { close(c.closed) }) }
+func (c *FreezeClient) Stop() {
+	c.mu.Lock()
+	c.stopped = true
+	c.closeOnce.Do(func() { close(c.closed) })
+	c.mu.Unlock()
+	c.inFlight.Wait()
+}
+
+func (c *FreezeClient) begin() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped {
+		return false
+	}
+	select {
+	case <-c.closed:
+		c.stopped = true
+		return false
+	default:
+	}
+	c.inFlight.Add(1)
+	return true
+}
 
 func (c *FreezeClient) Start(ctx context.Context) {
 	if c.ring != nil {
@@ -169,6 +194,10 @@ func (c *FreezeClient) do(ctx context.Context, method, path string, payload inte
 }
 
 func (c *FreezeClient) PollOnce(ctx context.Context) error {
+	if !c.begin() {
+		return nil
+	}
+	defer c.inFlight.Done()
 	if !c.polling.CompareAndSwap(false, true) {
 		return nil
 	}
@@ -180,6 +209,11 @@ func (c *FreezeClient) PollOnce(ctx context.Context) error {
 	}
 	var processErr error
 	for _, cmd := range pol.Commands {
+		select {
+		case <-c.closed:
+			return processErr
+		default:
+		}
 		if err := c.process(ctx, cmd); err != nil && processErr == nil {
 			processErr = err
 		}
@@ -188,6 +222,10 @@ func (c *FreezeClient) PollOnce(ctx context.Context) error {
 }
 
 func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
+	if !c.begin() {
+		return nil
+	}
+	defer c.inFlight.Done()
 	if cmd.NodeID != 0 && cmd.NodeID != c.nodeID {
 		return nil
 	}
@@ -245,10 +283,10 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	for attempt := 0; attempt < 3; attempt++ {
 		reply = SliceReply{}
 		status, err := c.do(ctx, http.MethodPost, "/api/v2/diagnostics/destlog/slices", payload, &reply)
-		if reply.SliceID != 0 {
+		if err == nil && status >= 200 && status < 300 && reply.ExistingSlice && reply.SliceID != 0 {
 			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
 		}
-		if err == nil && status >= 200 && status < 300 && reply.HashOK {
+		if err == nil && status >= 200 && status < 300 && !reply.ExistingSlice && reply.HashOK {
 			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
 		}
 		if err != nil {

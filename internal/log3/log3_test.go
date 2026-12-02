@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -480,7 +481,7 @@ func TestFreezeExistingSliceReplyIsUploadedRegardlessOfHash(t *testing.T) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/destlog/slices":
 			attempts++
-			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 77, HashOK: false})
+			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 77, ExistingSlice: true, HashOK: false})
 		default:
 			acks++
 			_ = json.NewDecoder(rq.Body).Decode(&ackBody)
@@ -506,6 +507,35 @@ func TestFreezeExistingSliceReplyIsUploadedRegardlessOfHash(t *testing.T) {
 	}
 	if len(restarted.pinSpecs) != 0 {
 		t.Fatalf("unpin was not persisted: %+v", restarted.pinSpecs)
+	}
+}
+
+func TestFreezeSliceIDWithoutExistingSliceOrHashIsRejected(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HourStart(time.Now())
+	attempts, failedAcks := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		switch rq.URL.Path {
+		case "/api/v2/diagnostics/destlog/slices":
+			attempts++
+			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 91, HashOK: false})
+		default:
+			failedAcks++
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 1, 1, r)
+	c.SetHTTPClient(server.Client())
+	cmd := FreezeCommand{CommandID: 39, UserIDs: []int{2}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}
+	if err := c.process(t.Context(), cmd); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 3 || failedAcks != 1 {
+		t.Fatalf("unverified slice handling: attempts=%d failed_acks=%d, want 3 and 1", attempts, failedAcks)
 	}
 }
 
@@ -736,6 +766,80 @@ func TestFreezePollOnceConcurrentCallReturnsImmediately(t *testing.T) {
 	}
 }
 
+func TestFreezeStopWaitsForInFlightUploadAndAck(t *testing.T) {
+	enteredUpload := make(chan struct{})
+	releaseUpload := make(chan struct{})
+	ackFinished := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		switch rq.URL.Path {
+		case "/api/v2/diagnostics/destlog/commands":
+			h := HourStart(time.Now())
+			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{
+				CommandID: 61, UserIDs: []int{2}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339),
+			}}})
+		case "/api/v2/diagnostics/destlog/slices":
+			close(enteredUpload)
+			<-releaseUpload
+			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 61, HashOK: true})
+		default:
+			close(ackFinished)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewFreezeClient(server.URL, "token", 1, 1, 1, r)
+	c.SetHTTPClient(server.Client())
+	pollFinished := make(chan error, 1)
+	go func() { pollFinished <- c.PollOnce(t.Context()) }()
+	<-enteredUpload
+	stopFinished := make(chan struct{})
+	go func() {
+		c.Stop()
+		close(stopFinished)
+	}()
+	select {
+	case <-stopFinished:
+		t.Fatal("Stop returned before the in-flight upload resolved")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(releaseUpload)
+	select {
+	case <-ackFinished:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight command did not finish its ack")
+	}
+	select {
+	case <-stopFinished:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not return after the in-flight ack")
+	}
+	if err := <-pollFinished; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFreezePollOnceAfterStopDoesNothing(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		calls.Add(1)
+		_ = json.NewEncoder(w).Encode(FreezePoll{})
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 1, 1, DisabledRing())
+	c.SetHTTPClient(server.Client())
+	c.Stop()
+	if err := c.PollOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("PollOnce after Stop made %d HTTP requests", calls.Load())
+	}
+}
+
 func TestFreezeStartEvictsRetentionWithoutWrites(t *testing.T) {
 	r, _ := NewRing(t.TempDir(), 1, "token")
 	old := HourStart(time.Now().Add(-Retention - time.Hour))
@@ -826,6 +930,149 @@ func TestAggregatorBudgetCapFoldsStatsAndOverflow(t *testing.T) {
 	}
 }
 
+func TestAggregatorFlushInFlightBudgetAndRetryOverflowUnion(t *testing.T) {
+	dir := t.TempDir()
+	h := HourStart(time.Now())
+	probe := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, DestDomain: "top-000.example", FactSource: "requested_domain", EvidenceQuality: 1}
+	encoded, err := json.Marshal(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frameSize := int64(len(encoded) + 12 + 16)
+	fillerSize := Capacity - frameSize - frameSize/2
+	fillerName := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", h.Unix(), 1, 1, time.Now().UnixNano())
+	if err := os.WriteFile(filepath.Join(dir, fillerName), []byte{}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(dir, fillerName), fillerSize); err != nil {
+		t.Fatal(err)
+	}
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("overflow-retry", []int{1}, h, h.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	a := NewAggregator(r, 1, 1)
+	g := groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), AgentGeneration: 1}
+	for i := 0; i < TopK+1; i++ {
+		domain := fmt.Sprintf("top-%03d.example", i)
+		k := key{Node: 1, User: 1, Hour: h, Domain: domain, Fact: "requested_domain", AgentGeneration: 1}
+		a.rows[k] = &Row{
+			WindowStartUTC: g.Hour, NodeID: 1, UserID: 1, AgentGeneration: 1,
+			DestDomain: domain, FactSource: "requested_domain", EvidenceQuality: 1,
+		}
+	}
+	foldedCount := MemoryBudget/rowMemoryCost - len(a.rows) - 1
+	a.foldedKeys[g] = make(map[key]struct{}, foldedCount)
+	firstFolded := key{Node: 1, User: 1, Hour: h, Domain: "budget-start.example", Fact: "requested_domain", AgentGeneration: 1}
+	a.foldedKeys[g][firstFolded] = struct{}{}
+	for i := 0; len(a.foldedKeys[g]) < foldedCount; i++ {
+		k := key{Node: 1, User: 1, Hour: h, Domain: fmt.Sprintf("budget-seed-%05d.example", i), Fact: "requested_domain", AgentGeneration: 1}
+		a.foldedKeys[g][k] = struct{}{}
+	}
+	a.overflowRows[g] = &Row{
+		WindowStartUTC: g.Hour, NodeID: 1, UserID: 1, AgentGeneration: 1,
+		EvidenceQuality: 1, Overflow: true, OmittedCount: int64(foldedCount),
+	}
+	a.memoryBytes = (len(a.rows) + len(a.foldedKeys[g]) + 1) * rowMemoryCost
+	if a.memoryBytes != MemoryBudget {
+		t.Fatalf("initial memory charge=%d want budget=%d", a.memoryBytes, MemoryBudget)
+	}
+
+	r.mu.Lock()
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- a.Flush() }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		a.mu.Lock()
+		snapshotTaken := len(a.rows) == 0 && len(a.overflowRows) == 0
+		charged := a.memoryBytes
+		a.mu.Unlock()
+		if snapshotTaken {
+			if charged != MemoryBudget {
+				t.Fatalf("snapshot reset or changed charges: got=%d want=%d", charged, MemoryBudget)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			r.mu.Unlock()
+			t.Fatal("Flush did not take its snapshot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	a.Record(Observation{
+		Window: h, UserID: 1, DestDomain: "concurrent-budget.example",
+		FactSource: "requested_domain", EvidenceQuality: 0,
+	})
+	a.mu.Lock()
+	if len(a.rows) != 0 || a.overflowRows[g] == nil {
+		a.mu.Unlock()
+		r.mu.Unlock()
+		t.Fatal("new key was admitted as a live row while snapshot charges were at the cap")
+	}
+	if a.memoryBytes != MemoryBudget+2*rowMemoryCost {
+		got := a.memoryBytes
+		a.mu.Unlock()
+		r.mu.Unlock()
+		t.Fatalf("concurrent fold charge=%d, want %d", got, MemoryBudget+2*rowMemoryCost)
+	}
+	a.mu.Unlock()
+	r.mu.Unlock()
+
+	if err := <-flushDone; !errors.Is(err, ErrRingFull) {
+		t.Fatalf("first flush error=%v want ErrRingFull", err)
+	}
+	a.mu.Lock()
+	if got := a.memoryBytes; got != MemoryBudget {
+		a.mu.Unlock()
+		t.Fatalf("charge after retry re-merge=%d, want %d", got, MemoryBudget)
+	}
+	if got := a.overflowRows[g].OmittedCount; got != int64(foldedCount+TopK+1) {
+		a.mu.Unlock()
+		t.Fatalf("retry omitted_count=%d want %d", got, foldedCount+TopK+1)
+	}
+	if got := a.overflowRows[g].EvidenceQuality; got != 0 {
+		a.mu.Unlock()
+		t.Fatalf("retry evidence quality=%d want minimum 0", got)
+	}
+	a.mu.Unlock()
+
+	if err := r.Unpin("overflow-retry"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, fillerName)); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.currentBytes -= fillerSize
+	r.mu.Unlock()
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.ReadSlice([]int{1}, h, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var overflow *Row
+	for i := range rows {
+		if rows[i].Overflow {
+			overflow = &rows[i]
+			break
+		}
+	}
+	wantOmitted := int64(foldedCount + TopK + 1)
+	if overflow == nil || overflow.OmittedCount != wantOmitted || overflow.EvidenceQuality != 0 {
+		t.Fatalf("retried overflow=%+v, want omitted_count=%d and quality=0", overflow, wantOmitted)
+	}
+	if a.memoryBytes != 0 {
+		t.Fatalf("memory charge after successful appends=%d, want 0", a.memoryBytes)
+	}
+}
+
 func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 	dir := t.TempDir()
 	h := HourStart(time.Now())
@@ -833,7 +1080,7 @@ func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1", Sessions: 1}
 	encoded, _ := json.Marshal(row)
 	frameSize := int64(len(encoded) + 12 + 16)
-	fillerSize := Capacity - frameSize - frameSize/2
+	fillerSize := Capacity - frameSize/2
 	if err := os.WriteFile(filepath.Join(dir, fillerName), []byte{}, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -850,8 +1097,12 @@ func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 	a := NewAggregator(r, 1, 1)
 	a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1", Sessions: 1})
 	a.Record(Observation{Window: h, UserID: 1, FactSource: "requested_ip", DestIP: "2.2.2.2", Sessions: 1})
+	beforeFlush := a.memoryBytes
 	if err := a.Flush(); !errors.Is(err, ErrRingFull) {
 		t.Fatalf("first flush error=%v want ErrRingFull", err)
+	}
+	if a.memoryBytes != beforeFlush {
+		t.Fatalf("memory charge after failed flush=%d, want unchanged %d", a.memoryBytes, beforeFlush)
 	}
 	if err := os.Remove(filepath.Join(dir, fillerName)); err != nil {
 		t.Fatal(err)

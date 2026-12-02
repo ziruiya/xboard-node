@@ -712,11 +712,13 @@ type groupKey struct {
 }
 
 type Aggregator struct {
-	mu              sync.Mutex
-	ring            *Ring
-	rows            map[key]*Row
-	overflowRows    map[groupKey]*Row
-	foldedKeys      map[groupKey]map[key]struct{}
+	mu           sync.Mutex
+	ring         *Ring
+	rows         map[key]*Row
+	overflowRows map[groupKey]*Row
+	foldedKeys   map[groupKey]map[key]struct{}
+	// Every stored row, overflow accumulator, and folded key is charged exactly once
+	// from Record until its successful Append or final drop.
 	memoryBytes     int
 	nodeID          int
 	agentGeneration int
@@ -792,16 +794,6 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
 	o := a.overflowRows[g]
 	folded := a.foldedKeys[g]
 	_, seen := folded[k]
-	cost := 0
-	if o == nil {
-		cost += rowMemoryCost
-	}
-	if !seen {
-		cost += rowMemoryCost
-	}
-	if a.memoryBytes+cost > MemoryBudget {
-		return
-	}
 	if o == nil {
 		o = &Row{
 			WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
@@ -817,9 +809,9 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
 	}
 	if !seen {
 		folded[k] = struct{}{}
-		o.OmittedCount++
 		a.memoryBytes += rowMemoryCost
 	}
+	o.OmittedCount = int64(len(folded))
 	if obs.EvidenceQuality < o.EvidenceQuality {
 		o.EvidenceQuality = obs.EvidenceQuality
 	}
@@ -854,7 +846,6 @@ func (a *Aggregator) Flush() error {
 	a.rows = make(map[key]*Row)
 	a.overflowRows = make(map[groupKey]*Row)
 	a.foldedKeys = make(map[groupKey]map[key]struct{})
-	a.memoryBytes = 0
 	a.mu.Unlock()
 
 	groups := make(map[groupKey][]*Row)
@@ -918,13 +909,24 @@ func (a *Aggregator) Flush() error {
 				if budgetOverflow.EvidenceQuality < o.EvidenceQuality {
 					o.EvidenceQuality = budgetOverflow.EvidenceQuality
 				}
-				o.OmittedCount += budgetOverflow.OmittedCount
 				o.Sessions += budgetOverflow.Sessions
 				o.Established += budgetOverflow.Established
 				o.DialFail += budgetOverflow.DialFail
 				o.BytesUp += budgetOverflow.BytesUp
 				o.BytesDown += budgetOverflow.BytesDown
 			}
+			omittedKeys := make(map[key]struct{}, len(omittedRows)+len(foldedKeys[g]))
+			for foldedKey := range foldedKeys[g] {
+				omittedKeys[foldedKey] = struct{}{}
+			}
+			for _, row := range omittedRows {
+				omittedKeys[key{
+					Node: row.NodeID, User: row.UserID, Hour: mustParseHour(row.WindowStartUTC),
+					Domain: row.DestDomain, IP: row.DestIP, Port: row.DestPort, Fact: row.FactSource,
+					Entry: row.EntryMappingID, EntryVer: row.EntryMappingVer, AgentGeneration: row.AgentGeneration,
+				}] = struct{}{}
+			}
+			o.OmittedCount = int64(len(omittedKeys))
 			appends = append(appends, appendItem{
 				row: o, retryRows: omittedRows, retryOverflow: budgetOverflow,
 				retryFoldedKeys: foldedKeys[g],
@@ -946,27 +948,36 @@ func (a *Aggregator) Flush() error {
 					}
 					if existing := a.overflowRows[g]; existing != nil {
 						addRowStats(existing, pending.retryOverflow)
+						a.memoryBytes -= rowMemoryCost
 					} else {
 						copy := *pending.retryOverflow
 						a.overflowRows[g] = &copy
-						a.memoryBytes += rowMemoryCost
 					}
 					if len(pending.retryFoldedKeys) > 0 {
 						if a.foldedKeys[g] == nil {
 							a.foldedKeys[g] = make(map[key]struct{}, len(pending.retryFoldedKeys))
 						}
 						for foldedKey := range pending.retryFoldedKeys {
-							if _, exists := a.foldedKeys[g][foldedKey]; !exists {
+							if _, exists := a.foldedKeys[g][foldedKey]; exists {
+								a.memoryBytes -= rowMemoryCost
+							} else {
 								a.foldedKeys[g][foldedKey] = struct{}{}
-								a.memoryBytes += rowMemoryCost
 							}
 						}
 					}
+					a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g]))
 				}
 			}
 			a.mu.Unlock()
 			return err
 		}
+		a.mu.Lock()
+		charges := len(item.retryRows) + len(item.retryFoldedKeys)
+		if item.retryOverflow != nil {
+			charges++
+		}
+		a.memoryBytes -= charges * rowMemoryCost
+		a.mu.Unlock()
 	}
 	return nil
 }
@@ -975,25 +986,46 @@ func (a *Aggregator) mergeRowLocked(row *Row) {
 	k := key{Node: row.NodeID, User: row.UserID, Hour: mustParseHour(row.WindowStartUTC), Domain: row.DestDomain, IP: row.DestIP, Port: row.DestPort, Fact: row.FactSource, Entry: row.EntryMappingID, EntryVer: row.EntryMappingVer, AgentGeneration: row.AgentGeneration}
 	if existing := a.rows[k]; existing != nil {
 		addRowStats(existing, row)
-		if row.EvidenceQuality < existing.EvidenceQuality {
-			existing.EvidenceQuality = row.EvidenceQuality
-		}
+		a.memoryBytes -= rowMemoryCost
 		return
 	}
-	if len(a.rows) >= MemoryBudget/512 {
+	if a.memoryBytes+rowMemoryCost > MemoryBudget-overflowReserve {
 		g := groupKey{
 			Node: row.NodeID, User: row.UserID, Hour: row.WindowStartUTC,
 			EntryMappingID: row.EntryMappingID, EntryMappingVer: row.EntryMappingVer, AgentGeneration: row.AgentGeneration,
 		}
-		a.foldLocked(g, k, Observation{
-			EvidenceQuality: row.EvidenceQuality, Sessions: row.Sessions, Established: row.Established,
-			DialFail: row.DialFail, BytesUp: row.BytesUp, BytesDown: row.BytesDown,
-		})
+		a.mergeRetryRowIntoOverflowLocked(g, k, row)
 		return
 	}
 	copy := *row
 	a.rows[k] = &copy
-	a.memoryBytes += rowMemoryCost
+}
+
+func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row) {
+	o := a.overflowRows[g]
+	folded := a.foldedKeys[g]
+	if _, exists := folded[k]; exists {
+		addRowStats(o, row)
+		o.OmittedCount = int64(len(folded))
+		a.memoryBytes -= rowMemoryCost
+		return
+	}
+	if o == nil {
+		o = &Row{
+			WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
+			AgentGeneration: g.AgentGeneration, EntryMappingID: g.EntryMappingID,
+			EntryMappingVer: g.EntryMappingVer, EvidenceQuality: row.EvidenceQuality, Overflow: true,
+		}
+		a.overflowRows[g] = o
+		a.memoryBytes += rowMemoryCost
+	}
+	if folded == nil {
+		folded = make(map[key]struct{})
+		a.foldedKeys[g] = folded
+	}
+	folded[k] = struct{}{}
+	addRowStats(o, row)
+	o.OmittedCount = int64(len(folded))
 }
 
 func mustParseHour(s string) time.Time {
@@ -1007,7 +1039,9 @@ func addRowStats(dst, src *Row) {
 	dst.DialFail += src.DialFail
 	dst.BytesUp += src.BytesUp
 	dst.BytesDown += src.BytesDown
-	dst.OmittedCount += src.OmittedCount
+	if src.EvidenceQuality < dst.EvidenceQuality {
+		dst.EvidenceQuality = src.EvidenceQuality
+	}
 }
 
 func CanonicalRows(rows []Row) ([]byte, error) {
