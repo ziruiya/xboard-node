@@ -51,6 +51,7 @@ const (
 )
 
 type Collector struct {
+	afterWindowSeal                   func() // optional test observer, called under mu
 	mu                                sync.Mutex
 	table                             *ASNTable
 	channel                           *Channel
@@ -184,12 +185,14 @@ func (c *Collector) Run(ctx context.Context) {
 		case <-ctx.Done():
 			c.mu.Lock()
 			if c.enabled {
+				c.forensicEnabled = false
 				c.advance(time.Now().UTC())
 				if c.observed != 0 || len(c.users) != 0 || len(c.auth) != 0 {
 					c.channel.drop()
 				}
 			}
 			c.enabled = false
+			c.windowState = WindowAbandoned
 			c.releaseForensicUsers()
 			c.releaseForensicSessions()
 			clear(c.active)
@@ -210,6 +213,9 @@ func (c *Collector) advance(now time.Time) {
 	for !now.Before(c.start.Add(windowSize)) {
 		end := c.start.Add(windowSize)
 		c.seal(end)
+		if c.afterWindowSeal != nil {
+			c.afterWindowSeal()
+		}
 		c.reset(end, end)
 	}
 	if now.After(c.last) {

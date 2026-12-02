@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,32 +14,35 @@ import (
 func boolPtr(v bool) *bool { return &v }
 
 func TestPERS_T1BlockedWriteMidFlightCancel(t *testing.T) {
-	dir := t.TempDir()
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 91)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch.AuthorizeFirstInitialization()
+	_, baseline := agentForensicBudget.snapshot()
+	ch := rd2ActiveChannel(t, t.TempDir(), 91)
+	entered, gate := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
 	var calls atomic.Int32
 	ch.forensicPersistFn = func() error {
-		calls.Add(1)
-		time.Sleep(5 * time.Second)
+		if calls.Add(1) == 1 {
+			close(entered)
+		}
+		<-gate
 		return nil
 	}
 	ch.forensicExitBudget = 150 * time.Millisecond
-	done := make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { ch.Run(ctx); close(done) }()
-	time.Sleep(20 * time.Millisecond)
+	cancel, done := rdRunChannel(t, ch)
+	t.Cleanup(cancel)
+	ch.dropForensic()
+	rd2Await(t, entered, time.Second, "blocked owner write")
 	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("Run did not return within exit budget")
+	rd2Await(t, done, time.Second, "bounded Run return")
+	if calls.Load() != 1 {
+		t.Fatalf("persistence calls while blocked=%d, want 1", calls.Load())
 	}
-	if calls.Load() < 1 {
-		t.Fatal("persistence owner did not start")
-	}
+	release()
+	rd2Await(t, ch.ownerExited, time.Second, "owner join after releasing writer")
+	rdWaitFor(t, "owner charges released before suite ledger reset", func() bool {
+		_, current := agentForensicBudget.snapshot()
+		return current[forensicBufferClass] == baseline[forensicBufferClass]
+	})
 }
 
 func TestPERS_T2CleanRestartAndAbnormalMarker(t *testing.T) {

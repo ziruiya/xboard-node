@@ -171,8 +171,9 @@ func (o *Orchestrator) RunWithGeneration(ctx context.Context, relayMgr *relay.Ma
 		// no lineage state file exists.
 		statePath := filepath.Join(o.cfg.Kernel.ConfigDir, "diag-forensic-dropped-"+strconv.Itoa(o.cfg.Machine.MachineID))
 		if _, statErr := os.Stat(statePath); os.IsNotExist(statErr) {
-			if _, authErr := os.Stat(filepath.Join(o.cfg.Kernel.ConfigDir, "diag-forensic-first-init.authorized")); authErr == nil {
-				channel.AuthorizeFirstInitialization()
+			marker := filepath.Join(o.cfg.Kernel.ConfigDir, diagnostics.FirstInitMarkerName)
+			if _, authErr := os.Stat(marker); authErr == nil {
+				channel.AuthorizeFirstInitialization(marker)
 			}
 		}
 		if table, err := diagnostics.LoadASNTable(o.cfg.Machine.DiagnosticsASNTable); err == nil {

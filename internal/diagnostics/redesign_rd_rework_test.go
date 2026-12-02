@@ -9,8 +9,13 @@ package diagnostics
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,57 +44,59 @@ func rdRunChannel(t *testing.T, ch *Channel) (context.CancelFunc, chan struct{})
 
 // PERS-T1: blocked persist, concurrent peak == 1, unfinished seq never ACKed.
 func TestRDRework_PERS_T1_OwnerSerializesAndUnfinishedNeverACKs(t *testing.T) {
-	dir := t.TempDir()
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 201)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ch.writeForensicState(forensicStateFile{Value: 0, Seq: 0, CleanShutdown: true}); err != nil {
-		t.Fatal(err)
-	}
-	ch, err = NewChannel("https://panel.example.invalid", "token", dir, 201)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, before := agentForensicBudget.snapshot()
+	ch := rd2ActiveChannel(t, t.TempDir(), 201)
+	ch.forensicExitBudget = 300 * time.Millisecond
 	gate := make(chan struct{})
-	var inFlight, peak atomic.Int32
+	entered := make(chan struct{})
+	var inFlight, peak, calls atomic.Int32
 	ch.forensicPersistFn = func() error {
 		n := inFlight.Add(1)
-		for {
-			old := peak.Load()
-			if n <= old || peak.CompareAndSwap(old, n) {
-				break
-			}
+		defer inFlight.Add(-1)
+		for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
 		}
-		<-gate
-		inFlight.Add(-1)
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-gate
+		}
 		return nil
 	}
-	ch.startForensicOwner()
-	ack1 := make(chan forensicPersistAck, 1)
-	ch.forensicPersistSignal <- forensicPersistRequest{seq: 1, value: 1, ack: ack1}
-	select {
-	case ack := <-ack1:
-		t.Fatalf("unfinished write produced ACK %+v", ack)
-	case <-time.After(100 * time.Millisecond):
-	}
-	ack2 := make(chan forensicPersistAck, 1)
-	ch.forensicPersistSignal <- forensicPersistRequest{seq: 2, value: 2, ack: ack2}
-	time.Sleep(50 * time.Millisecond)
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	cancel, done := rdRunChannel(t, ch)
+	ch.dropForensic()
+	rd2Await(t, entered, time.Second, "blocked owner write")
+	ch.dropForensic()
+	cancel()
+	rd2Await(t, done, 2*time.Second, "Run return")
 	if got := peak.Load(); got != 1 {
 		t.Fatalf("persist concurrency peak=%d, want 1", got)
 	}
-	close(gate)
-	for i, ackCh := range []chan forensicPersistAck{ack1, ack2} {
-		select {
-		case ack := <-ackCh:
-			if ack.Seq != uint64(i+1) || ack.Value != uint64(i+1) {
-				t.Fatalf("ack=%+v want seq/value %d", ack, i+1)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("ack %d never delivered after gate release", i+1)
-		}
+	if ch.ownerAck == nil {
+		t.Fatal("Run did not allocate a final ACK channel")
 	}
+	select {
+	case ack := <-ch.ownerAck:
+		t.Fatalf("unfinished write produced ACK %+v", ack)
+	default:
+	}
+	if value, _ := ch.forensicWatermarkSnapshot(); value != 0 {
+		t.Fatalf("unfinished write published watermark %d", value)
+	}
+	release()
+	rd2Await(t, ch.ownerExited, time.Second, "persistence owner exit")
+	select {
+	case ack := <-ch.ownerAck:
+		if ack.Value != 2 || ack.Seq != 4 || !ack.Clean || calls.Load() != 2 || peak.Load() != 1 {
+			t.Fatalf("late final ACK=%+v, writes=%d peak=%d", ack, calls.Load(), peak.Load())
+		}
+	default:
+		t.Fatal("completed final write did not produce its ACK")
+	}
+	rdWaitFor(t, "joined-owner charges released", func() bool {
+		_, current := agentForensicBudget.snapshot()
+		return current[forensicBufferClass] == before[forensicBufferClass]
+	})
 }
 
 // PERS-T2: real dropForensic accumulation 10 -> 15 through a clean Run exit,
@@ -156,41 +163,57 @@ func TestRDRework_PERS_T2_RealAccumulationCleanRestart(t *testing.T) {
 // PERS-T3: crash points around the atomic write: a torn temp file never
 // reaches the lineage; after rename the new quadruple is whole.
 func TestRDRework_PERS_T3_CrashStagesNeverTorn(t *testing.T) {
-	dir := t.TempDir()
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 203)
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := forensicStateFile{Value: 7, Seq: 2, CleanShutdown: false, CounterBaseUnverified: true}
-	if err := ch.writeForensicState(old); err != nil {
-		t.Fatal(err)
-	}
-	// Crash during temp write: a partial temp file exists, target untouched.
-	tmp, err := os.CreateTemp(dir, ".diag-forensic-drops-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tmp.WriteString(`{"value": 99, "se`); err != nil {
-		t.Fatal(err)
-	}
-	tmp.Close()
-	raw, err := os.ReadFile(ch.forensicState)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, ok := parseForensicStateFile(raw)
-	if !ok || got != old {
-		t.Fatalf("torn temp leaked into lineage: %+v ok=%v", got, ok)
-	}
-	// Crash after rename: the complete new quadruple is the lineage.
-	next := forensicStateFile{Value: 8, Seq: 3, CleanShutdown: false, CounterBaseUnverified: true}
-	if err := ch.writeForensicState(next); err != nil {
-		t.Fatal(err)
-	}
-	raw, _ = os.ReadFile(ch.forensicState)
-	got, ok = parseForensicStateFile(raw)
-	if !ok || got != next {
-		t.Fatalf("post-rename lineage=%+v ok=%v, want %+v", got, ok, next)
+	for _, tc := range []struct {
+		name  string
+		stage forensicStateWriteStage
+	}{
+		{"before file sync", forensicBeforeFileSync},
+		{"before rename", forensicBeforeRename},
+		{"before directory sync", forensicBeforeDirectorySync},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "diag-forensic-dropped-203")
+			rd2Write(t, path, `{"value":7,"seq":2,"clean_shutdown":false,"counter_base_unverified":true}`)
+			ch := rd2NewChannel(t, dir, 203)
+			old := rd2ReadState(t, path)
+			if old != (forensicStateFile{Value: 7, Seq: 3, CounterBaseUnverified: true}) {
+				t.Fatalf("pre-crash dirty mark=%+v", old)
+			}
+			next := forensicStateFile{Value: 8, Seq: 4, CounterBaseUnverified: true}
+			var hits atomic.Int32
+			hook := func(target string, stage forensicStateWriteStage) error {
+				if target == path && stage == tc.stage {
+					hits.Add(1)
+					return errors.New("injected interrupted state write")
+				}
+				return nil
+			}
+			forensicStateWriteHook.Store(&hook)
+			t.Cleanup(func() { forensicStateWriteHook.Store(nil) })
+			ch.dropForensic()
+			rdWaitFor(t, "interrupted owner write", ch.forensicPersistenceDegraded.Load)
+			rd2StopChannel(t, ch)
+			forensicStateWriteHook.Store(nil)
+			if hits.Load() != 1 || ch.ownerExitResult != ExitUncleanStop {
+				t.Fatalf("injection hits=%d, exit=%s", hits.Load(), ch.ownerExitResult)
+			}
+			got := rd2ReadState(t, path)
+			if got != old && got != next {
+				t.Fatalf("interrupted write left torn state %+v, want %+v or %+v", got, old, next)
+			}
+			if tc.stage != forensicBeforeDirectorySync && got != old {
+				t.Fatalf("target changed before rename: %+v", got)
+			}
+			restart := rd2NewChannel(t, dir, 203)
+			rd2CleanupChannel(t, restart)
+			wantDirty := got
+			wantDirty.Seq++
+			wantDirty.CleanShutdown = false
+			if state := rd2ReadState(t, path); state != wantDirty || restart.currentSubsystemState() != SubsystemActive {
+				t.Fatalf("restart state=%+v subsystem=%s, want %+v and ACTIVE", state, restart.currentSubsystemState(), wantDirty)
+			}
+		})
 	}
 }
 
@@ -234,6 +257,7 @@ func TestRDRework_PERS_T8_ConcurrentLinearizationAndStaleRejection(t *testing.T)
 	if got := ch2.forensicPersisted; got != drops {
 		t.Fatalf("recovered=%d want %d (last ACK == live after clean drain)", got, drops)
 	}
+	rd2CleanupChannel(t, ch2)
 	// Stale snapshot below the confirmed watermark is rejected by the owner path.
 	if err := ch2.persistSnapshot(forensicPersistRequest{seq: 1, value: 1}); err == nil {
 		t.Fatal("persistSnapshot accepted a value below the confirmed watermark")
@@ -250,72 +274,126 @@ func TestRDRework_PERS_T8_ConcurrentLinearizationAndStaleRejection(t *testing.T)
 // authorization signal the channel reaches ACTIVE only after the dirty mark
 // is durable; without it, ENOENT never auto-initializes.
 func TestRDRework_PERS_T9_FirstInitThroughRunPath(t *testing.T) {
-	dir := t.TempDir()
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 205)
-	if err != nil {
-		t.Fatal(err)
+	for _, entry := range []string{"construction", "machine authorization"} {
+		t.Run(entry, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, FirstInitMarkerName)
+			var ch *Channel
+			if entry == "construction" {
+				rd2Write(t, marker, "deploy authorization")
+				ch = rd2NewChannel(t, dir, 205)
+			} else {
+				ch = rd2NewChannel(t, dir, 205)
+				rd2Write(t, marker, "deploy authorization")
+				ch.AuthorizeFirstInitialization(marker)
+			}
+			if got := ch.currentSubsystemState(); got != SubsystemActive {
+				t.Fatalf("authorized startup state=%s, want ACTIVE", got)
+			}
+			if state := rd2ReadState(t, ch.forensicState); state != (forensicStateFile{Seq: 1}) {
+				t.Fatalf("first dirty lineage=%+v", state)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("live marker still present or inaccessible: %v", err)
+			}
+			if raw, err := os.ReadFile(marker + ".consumed"); err != nil || string(raw) != "deploy authorization" {
+				t.Fatalf("consumed authorization=%q, error=%v", raw, err)
+			}
+			rd2StopChannel(t, ch)
+			if err := os.Remove(ch.forensicState); err != nil {
+				t.Fatal(err)
+			}
+			restart := rd2NewChannel(t, dir, 205)
+			restart.AuthorizeFirstInitialization(marker + ".consumed")
+			if restart.currentSubsystemState() == SubsystemActive || !restart.forensicPersistenceDegraded.Load() {
+				t.Fatal("a consumed marker authorized a second initialization")
+			}
+			rd2StopChannel(t, restart)
+			if _, err := os.Stat(restart.forensicState); !os.IsNotExist(err) {
+				t.Fatalf("restart recreated missing state: %v", err)
+			}
+		})
 	}
-	cancel, done := rdRunChannel(t, ch)
-	rdWaitFor(t, "DEGRADED_DISABLED without authorization", func() bool {
-		return ch.currentSubsystemState() == SubsystemDegradedDisabled
+	t.Run("marker rename failure", func(t *testing.T) {
+		_, before := agentForensicBudget.snapshot()
+		dir := t.TempDir()
+		marker := filepath.Join(dir, FirstInitMarkerName)
+		rd2Write(t, marker, "authorization")
+		if err := os.Mkdir(marker+".consumed", 0700); err != nil {
+			t.Fatal(err)
+		}
+		ch := rd2NewChannel(t, dir, 205)
+		if !ch.forensicPersistenceDegraded.Load() || ch.currentSubsystemState() != SubsystemDegradedDisabled {
+			t.Fatal("failed marker consumption did not disable LOG-2")
+		}
+		rd2StopChannel(t, ch)
+		rd2Await(t, ch.ownerExited, time.Second, "degraded owner exit")
+		rdWaitFor(t, "degraded owner's charges released", func() bool {
+			_, current := agentForensicBudget.snapshot()
+			return current[forensicBufferClass] == before[forensicBufferClass]
+		})
+		if state := rd2ReadState(t, ch.forensicState); state != (forensicStateFile{Seq: 1}) {
+			t.Fatalf("failed marker consumption rolled back dirty lineage: %+v", state)
+		}
 	})
-	cancel()
-	<-done
-	if _, err := os.Stat(ch.forensicState); !os.IsNotExist(err) {
-		t.Fatal("unauthorized ENOENT created a lineage file")
-	}
-	ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 205)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch2.AuthorizeFirstInitialization()
-	cancel2, done2 := rdRunChannel(t, ch2)
-	rdWaitFor(t, "ACTIVE after authorized dirty mark", func() bool {
-		return ch2.currentSubsystemState() == SubsystemActive
+	t.Run("ENOENT alone", func(t *testing.T) {
+		ch := rd2NewChannel(t, t.TempDir(), 205)
+		cancel, done := rdRunChannel(t, ch)
+		t.Cleanup(cancel)
+		rdWaitFor(t, "DEGRADED_DISABLED", func() bool {
+			return ch.currentSubsystemState() == SubsystemDegradedDisabled
+		})
+		cancel()
+		rd2Await(t, done, 2500*time.Millisecond, "unauthorized Run exit")
+		if _, err := os.Stat(ch.forensicState); !os.IsNotExist(err) {
+			t.Fatalf("unauthorized ENOENT created a lineage file: %v", err)
+		}
 	})
-	raw, err := os.ReadFile(ch2.forensicState)
-	if err != nil {
-		t.Fatalf("authorized init produced no state file: %v", err)
-	}
-	state, ok := parseForensicStateFile(raw)
-	if !ok || state.CleanShutdown {
-		t.Fatalf("initial lineage=%+v ok=%v, want durable dirty state", state, ok)
-	}
-	cancel2()
-	<-done2
 }
 
 // PERS-T10: strict field validation per corrupt variant.
 func TestRDRework_PERS_T10_StrictStateValidation(t *testing.T) {
 	variants := map[string]string{
-		"empty object":   `{}`,
-		"null":           `null`,
-		"missing field":  `{"value":1,"seq":1,"clean_shutdown":true}`,
-		"unknown field":  `{"value":1,"seq":1,"clean_shutdown":true,"counter_base_unverified":false,"x":1}`,
-		"wrong type":     `{"value":"1","seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
-		"value overflow": `{"value":9007199254740992,"seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
-		"plain number":   `15`,
-		"garbage":        `{"value":`,
+		"duplicate field": `{"value":1,"seq":1,"seq":2,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"empty object":    `{}`,
+		"null":            `null`,
+		"missing field":   `{"value":1,"seq":1,"clean_shutdown":true}`,
+		"unknown field":   `{"value":1,"seq":1,"clean_shutdown":true,"counter_base_unverified":false,"x":1}`,
+		"wrong type":      `{"value":"1","seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"value overflow":  `{"value":9007199254740992,"seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"plain number":    `15`,
+		"garbage":         `{"value":`,
+
+		"null value":        `{"value":null,"seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"null sequence":     `{"value":1,"seq":null,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"null clean flag":   `{"value":1,"seq":1,"clean_shutdown":null,"counter_base_unverified":false}`,
+		"null history flag": `{"value":1,"seq":1,"clean_shutdown":true,"counter_base_unverified":null}`,
+		"string five":       `{"value":"5","seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"fraction":          `{"value":1.5,"seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"exponent":          `{"value":1,"seq":1e1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"negative":          `{"value":-1,"seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"sequence overflow": `{"value":1,"seq":18446744073709551616,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"numeric flag":      `{"value":1,"seq":1,"clean_shutdown":1,"counter_base_unverified":false}`,
+		"string flag":       `{"value":1,"seq":1,"clean_shutdown":true,"counter_base_unverified":"false"}`,
 	}
+
 	for name, content := range variants {
-		dir := t.TempDir()
-		ch, err := NewChannel("https://panel.example.invalid", "token", dir, 206)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(ch.forensicState, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 206)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ch2.forensicPersistenceDegraded.Load() {
-			t.Fatalf("%s: corrupt lineage was accepted as trusted", name)
-		}
-		if ch2.InitializeBrandNewLineage() {
-			t.Fatalf("%s: corrupt lineage auto-initialized", name)
-		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			rd2Write(t, filepath.Join(dir, "diag-forensic-dropped-206"), content)
+			ch := rd2NewChannel(t, dir, 206)
+			rd2CleanupChannel(t, ch)
+			if ch.forensicLineageValid || !ch.forensicPersistenceDegraded.Load() ||
+				ch.currentSubsystemState() != SubsystemDegradedDisabled {
+				t.Fatal("corrupt lineage loaded or enabled LOG-2")
+			}
+			if ch.InitializeBrandNewLineage() {
+				t.Fatal("corrupt lineage auto-initialized")
+			}
+			if got := ch.enqueueForensic(ForensicReport{}); got != ForensicDisabled {
+				t.Fatalf("corrupt lineage enqueue=%s, want DISABLED", got)
+			}
+		})
 	}
 }
 
@@ -323,58 +401,73 @@ func TestRDRework_PERS_T10_StrictStateValidation(t *testing.T) {
 // legally clean, the returned runtime result stays OWNER_UNJOINED, and no
 // second owner may start.
 func TestRDRework_PERS_T11_LateCompletionNeverRetroactive(t *testing.T) {
-	dir := t.TempDir()
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 207)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch.AuthorizeFirstInitialization()
-	gate := make(chan struct{})
-	var calls atomic.Int32
-	ch.forensicPersistFn = func() error {
-		calls.Add(1)
-		<-gate // final persist blocks past the exit budget
-		return nil
-	}
-	ch.forensicExitBudget = 200 * time.Millisecond
-	cancel, done := rdRunChannel(t, ch)
-	rdWaitFor(t, "ACTIVE", func() bool { return ch.currentSubsystemState() == SubsystemActive })
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run did not return within the total exit budget")
-	}
-	ch.ownerMu.Lock()
-	runtimeResult := ch.ownerExitResult
-	ch.ownerMu.Unlock()
-	if runtimeResult != ExitOwnerUnjoined {
-		t.Fatalf("runtime exit=%s, want OWNER_UNJOINED", runtimeResult)
-	}
-	close(gate)
-	rdWaitFor(t, "owner exits after late completion", func() bool {
-		select {
-		case <-ch.ownerExited:
-			return true
-		default:
-			return false
-		}
-	})
-	ch.ownerMu.Lock()
-	runtimeResult, diskResult := ch.ownerExitResult, ch.diskExitResult
-	ch.ownerMu.Unlock()
-	if runtimeResult != ExitOwnerUnjoined {
-		t.Fatalf("late completion rewrote runtime result to %s", runtimeResult)
-	}
-	if diskResult != ExitCleanStop {
-		t.Fatalf("disk result=%s, want CLEAN_STOP recorded separately", diskResult)
-	}
-	// No second owner for the same file while/after the first owned it.
-	ch.startForensicOwner()
-	select {
-	case <-ch.ownerExited:
-	default:
-		t.Fatal("second owner start replaced the owner exit signal")
+	for _, tc := range []struct {
+		name       string
+		writeErr   error
+		diskResult ExitResult
+	}{
+		{"late success", nil, ExitCleanStop},
+		{"late failure", errors.New("late write failed"), ExitUncleanStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			_, baseline := agentForensicBudget.snapshot()
+			ch := rd2ActiveChannel(t, dir, 207)
+			controlCharge := ch.forensicControlCharge
+			gate, entered := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(release)
+			hook := func(path string, stage forensicStateWriteStage) error {
+				if path == ch.forensicState && stage == forensicBeforeFileSync {
+					close(entered)
+					<-gate
+					return tc.writeErr
+				}
+				return nil
+			}
+			forensicStateWriteHook.Store(&hook)
+			t.Cleanup(func() { forensicStateWriteHook.Store(nil) })
+			cancel, done := rdRunChannel(t, ch)
+			started := time.Now()
+			cancel()
+			rd2Await(t, entered, time.Second, "final persist")
+			rd2Await(t, done, time.Until(started.Add(2500*time.Millisecond)), "bounded Run return")
+			if elapsed := time.Since(started); elapsed > 2500*time.Millisecond {
+				t.Fatalf("exit took %v, exceeds 2s plus scheduling allowance", elapsed)
+			}
+			if ch.ownerExitResult != ExitOwnerUnjoined || ch.currentSubsystemState() != SubsystemStoppedUnclean {
+				t.Fatalf("runtime exit=%s state=%s", ch.ownerExitResult, ch.currentSubsystemState())
+			}
+			select {
+			case <-ch.ownerExited:
+				t.Fatal("blocked writer unexpectedly joined")
+			default:
+			}
+			_, charged := agentForensicBudget.snapshot()
+			if got, want := charged[forensicBufferClass]-baseline[forensicBufferClass], controlCharge+forensicAckChannelCharge+forensicStateWriteCharge; got != want {
+				t.Fatalf("unjoined buffer charge=%d, want control + final ACK + writer = %d", got, want)
+			}
+			other := rd2NewChannel(t, dir, 207)
+			rd2CleanupChannel(t, other)
+			if other.currentSubsystemState() != SubsystemDegradedDisabled || other.ownerStarted {
+				t.Fatal("second channel acquired the unjoined owner's state file")
+			}
+			release()
+			rd2Await(t, ch.ownerExited, time.Second, "late owner completion")
+			if state := rd2ReadState(t, ch.forensicState); state.CleanShutdown != (tc.writeErr == nil) {
+				t.Fatalf("late completion persisted unexpected tuple %+v", state)
+			}
+			ch.ownerMu.Lock()
+			runtimeResult, diskResult := ch.ownerExitResult, ch.diskExitResult
+			ch.ownerMu.Unlock()
+			if runtimeResult != ExitOwnerUnjoined || diskResult != tc.diskResult {
+				t.Fatalf("late write runtime=%s disk=%s, want OWNER_UNJOINED/%s", runtimeResult, diskResult, tc.diskResult)
+			}
+			rdWaitFor(t, "joined-owner charges released", func() bool {
+				_, current := agentForensicBudget.snapshot()
+				return current[forensicBufferClass] == baseline[forensicBufferClass]+other.forensicControlCharge
+			})
+		})
 	}
 }
 
@@ -615,43 +708,144 @@ func TestRDRework_LIFE_L3_DrainingRefusesRealAllocation(t *testing.T) {
 
 // LIFE-L5: sealed-shard set reconciliation through real seal/pop/drain.
 func TestRDRework_LIFE_L5_SealedShardSetReconciliation(t *testing.T) {
-	resetA3TestLedger(t)
-	c, ch := testCollector(t)
-	src := netip.MustParseAddr("192.0.2.10")
-	dst := netip.MustParseAddr("203.0.113.7")
-	for i := 0; i < 3; i++ {
-		c.open(testBase.Add(time.Second), 2000+i, src, dst, false, 443)
+	ch := rd2ActiveChannel(t, t.TempDir(), 224)
+	type shardID struct {
+		node, index int
+		start       time.Time
 	}
-	c.mu.Lock()
-	c.sealForensic()
-	c.mu.Unlock()
-	generated := ch.forensicQueue.len()
-	if generated == 0 {
-		t.Fatal("seal generated no shard")
+	var mu sync.Mutex
+	delivered := make(map[shardID]int)
+	attempts := make(map[shardID]int)
+	retryEntered := make(chan struct{})
+	var retryOnce sync.Once
+	releaseRetry := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseRetry) })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var report ForensicReport
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+			t.Errorf("decode report: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if report.Type != "diag.forensic.v1" {
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, `{"ack":true,"code":"QUEUED"}`)
+			return
+		}
+		id := shardID{report.NodeID, report.ShardIndex, report.Start}
+		mu.Lock()
+		attempts[id]++
+		mu.Unlock()
+		if report.NodeID == 2 {
+			// Force the same shard down the in-flight failure and
+			// shutdown pending-cleanup paths.
+			retryOnce.Do(func() { close(retryEntered) })
+			select {
+			case <-r.Context().Done():
+			case <-releaseRetry:
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		if _, err := fmt.Fprint(w, `{"ack":true,"code":"QUEUED"}`); err == nil {
+			mu.Lock()
+			delivered[id]++
+			mu.Unlock()
+		}
+	}))
+	defer server.Close()
+	defer release()
+	rd2UseReceiver(ch, server)
+	transport := ch.client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
 	}
-	delivered := 0
-	if _, ok := ch.forensicQueue.popForensic(); ok {
-		delivered++
+	// The test controls when the HTTP retry result reaches Run so it
+	// arrives after DRAINING begins, with the shard still in flight.
+	ch.client.Transport = rd2RoundTripper(func(req *http.Request) (*http.Response, error) {
+		return transport.RoundTrip(req.Clone(context.WithoutCancel(req.Context())))
+	})
+	for node := 1; node <= 3; node++ {
+		c := rd2Collector(t, ch, node)
+		stop, done := rd2RunCollector(t, c)
+		c.mu.Lock()
+		now, end := c.last, c.start.Add(windowSize)
+		c.mu.Unlock()
+		if s := c.open(now, 3000+node, rd2Source, rd2Target, false, 443); s == nil {
+			t.Fatal("open failed")
+		}
+		rd2Advance(c, end)
+		stop()
+		rd2Await(t, done, time.Second, "collector exit")
 	}
-	pending := ch.forensicQueue.len()
+	generated := make(map[shardID]bool)
+	ch.forensicQueue.mu.Lock()
+	for _, item := range ch.forensicQueue.items {
+		if r := item.forensic; r != nil {
+			generated[shardID{r.NodeID, r.ShardIndex, r.Start}] = true
+		}
+	}
+	ch.forensicQueue.mu.Unlock()
 	before := ch.forensicDrops.Load()
-	dropped := ch.forensicQueue.drain()
-	after := ch.forensicDrops.Load()
-	// drain() in Channel.Run counts each drained shard once via dropForensic;
-	// here drain is the queue primitive, so account its return as the
-	// dropped-terminal set and verify the counter path separately below.
-	if !reconcileSet(generated, delivered, 0, dropped+pending-pending) && generated != delivered+dropped {
-		t.Fatalf("set mismatch generated=%d delivered=%d dropped=%d", generated, delivered, dropped)
+	if len(generated) != 3 || ch.forensicQueue.len() != 3 || before != 0 ||
+		!reconcileSet(len(generated), 0, ch.forensicQueue.len(), int(before)) {
+		t.Fatalf("initial generated=%v queue=%d drops=%d", generated, ch.forensicQueue.len(), before)
 	}
-	if generated != delivered+dropped {
-		t.Fatalf("generated=%d delivered=%d dropped=%d (pending must be 0 after drain)", generated, delivered, dropped)
+	cancel, done := rdRunChannel(t, ch)
+	defer cancel()
+	rd2Await(t, retryEntered, 2*time.Second, "second shard in-flight")
+	if queued := ch.forensicQueue.len(); queued != 1 {
+		t.Fatalf("queued=%d while second shard in flight, want third shard only", queued)
 	}
-	_ = before
-	_ = after
-	// A shard may enter the dropped terminal state at most once: a second
-	// drain finds nothing and cannot double-count.
-	if again := ch.forensicQueue.drain(); again != 0 {
-		t.Fatalf("second drain re-dropped %d shards", again)
+	// Hold just the queue drain. The in-flight shard can finish while
+	// the third shard remains queued, so both drop deltas are observable.
+	func() {
+		ch.forensicQueue.mu.Lock()
+		defer ch.forensicQueue.mu.Unlock()
+		queued := ch.forensicQueue.items[0].forensic
+		if queued == nil || queued.NodeID != 3 {
+			t.Fatalf("unexpected pending shard: %+v", queued)
+		}
+		cancel()
+		rdWaitFor(t, "DRAINING with an in-flight shard", func() bool {
+			return ch.currentSubsystemState() == SubsystemDraining && ch.forensicPending.Load()
+		})
+		release()
+		rdWaitFor(t, "in-flight shard accounted before queue drain", func() bool {
+			return !ch.forensicPending.Load()
+		})
+		if got := ch.forensicDrops.Load() - before; got != 1 {
+			t.Fatalf("in-flight shard drop delta=%d, want exactly 1", got)
+		}
+	}()
+	rd2Await(t, done, 2500*time.Millisecond, "channel drain")
+	pending := ch.forensicQueue.len()
+	dropped := int(ch.forensicDrops.Load() - before)
+	mu.Lock()
+	defer mu.Unlock()
+	if pending != 0 || dropped != 2 || len(delivered) != 1 ||
+		!reconcileSet(len(generated), len(delivered), pending, dropped) {
+		t.Fatalf("generated=%v delivered=%v pending=%d dropped=%d", generated, delivered, pending, dropped)
+	}
+	for id := range generated {
+		wantDelivered, wantAttempts := 0, 1
+		switch id.node {
+		case 1:
+			wantDelivered = 1
+		case 3:
+			wantAttempts = 0
+		}
+		if delivered[id] != wantDelivered || attempts[id] != wantAttempts {
+			t.Fatalf("shard %+v delivered=%d attempted=%d, want %d/%d",
+				id, delivered[id], attempts[id], wantDelivered, wantAttempts)
+		}
+	}
+	if len(attempts) != 2 {
+		t.Fatalf("unexpected shard attempts: %v", attempts)
+	}
+	if state := rd2ReadState(t, ch.forensicState); state.Value != before+uint64(dropped) || !state.CleanShutdown {
+		t.Fatalf("final persisted reconciliation=%+v", state)
 	}
 }
 
@@ -678,37 +872,75 @@ func TestRDRework_LIFE_L7_ReenableSameWindowSealBanned(t *testing.T) {
 
 // LIFE-L8: STOPPED late calls through every real entry change nothing.
 func TestRDRework_LIFE_L8_StoppedLateCallsInert(t *testing.T) {
-	resetA3TestLedger(t)
-	dir := t.TempDir()
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 211)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch.subsystemState = SubsystemStopped
-	m1Before := ch.drops.Load()
-	ch.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}})
-	ch.enqueue(Report{NodeID: 1})
-	if got := ch.forensicQueue.len(); got != 0 {
-		t.Fatalf("STOPPED enqueue queued %d forensic reports", got)
-	}
-	c := NewCollector(ch, testTable(t), 42)
-	generation := uint64(7)
-	c.SetGeneration(&generation)
-	src := netip.MustParseAddr("192.0.2.10")
-	dst := netip.MustParseAddr("203.0.113.7")
-	c.open(testBase, 1001, src, dst, false, 443)
+	ch := rd2ActiveChannel(t, t.TempDir(), 211)
+	c := rd2Collector(t, ch, 42)
+	stop, done := rd2RunCollector(t, c)
 	c.mu.Lock()
-	users := 0
-	if c.forensicUsers != nil {
-		users = c.forensicUsers.Len()
-	}
+	now, oldStart := c.last, c.start
 	c.mu.Unlock()
-	if users != 0 {
-		t.Fatal("STOPPED channel allocated forensic sketches via late open")
+	session := c.open(now, 1001, rd2Source, rd2Target, false, 443)
+	if session == nil {
+		t.Fatal("open failed")
 	}
-	if ch.drops.Load() != m1Before {
-		t.Fatal("late forensic calls changed M1 drop state")
+	rd2StopChannel(t, ch)
+	if got := ch.currentSubsystemState(); got != SubsystemStopped {
+		t.Fatalf("channel state=%s, want STOPPED", got)
 	}
+	readState := func() (string, time.Time) {
+		t.Helper()
+		raw, err := os.ReadFile(ch.forensicState)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(ch.forensicState)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw), info.ModTime()
+	}
+	raw, mtime := readState()
+	m1Before, forensicBefore := ch.drops.Load(), ch.forensicDrops.Load()
+	session.Close(false)
+	c.mu.Lock()
+	_, stillActive := c.active[session]
+	c.mu.Unlock()
+	if stillActive {
+		t.Fatal("late Close failed to remove the existing M1 session")
+	}
+	rd2Advance(c, oldStart.Add(windowSize))
+	c.mu.Lock()
+	start := c.start
+	c.mu.Unlock()
+	if !start.Equal(oldStart.Add(windowSize)) {
+		t.Fatalf("late rollover did not advance: %s", start)
+	}
+	if got := ch.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}}); got != ForensicStopping {
+		t.Fatalf("STOPPED enqueue=%s, want STOPPING", got)
+	}
+	if got := ch.forensicQueue.len(); got != 0 {
+		t.Fatalf("late seal or enqueue queued %d forensic shards", got)
+	}
+	ledgerBefore, classesBefore := agentForensicBudget.snapshot()
+	late := c.open(start, 1002, rd2Source, rd2Target, false, 443)
+	ledgerAfter, classesAfter := agentForensicBudget.snapshot()
+	c.mu.Lock()
+	users, sessions := c.forensicUsers.Len(), c.forensicSessions.Len()
+	c.mu.Unlock()
+	if late == nil || users != 0 || sessions != 0 || ledgerAfter != ledgerBefore || classesAfter != classesBefore {
+		t.Fatalf("late open: M1 session=%v, forensic users=%d sessions=%d, ledger=%v->%v",
+			late != nil, users, sessions, classesBefore, classesAfter)
+	}
+	ch.enqueue(Report{NodeID: 1})
+	ch.dropForensic()
+	if ch.drops.Load() != m1Before || ch.forensicDrops.Load() != forensicBefore {
+		t.Fatal("late calls changed a drop counter")
+	}
+	if next, mod := readState(); next != raw || !mod.Equal(mtime) {
+		t.Fatalf("late calls changed state file contents or mtime (%v -> %v)", mtime, mod)
+	}
+	stop()
+	rd2Await(t, done, time.Second, "collector exit")
+	ch.queue.drain()
 }
 
 // LIFE-L9: the state log is non-blocking under a full, unconsumed channel
