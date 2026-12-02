@@ -1375,7 +1375,7 @@ func TestAggregatorBudgetCapFoldsStatsAndOverflow(t *testing.T) {
 	r, _ := NewRing(t.TempDir(), 1, "token")
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
-	normalRowLimit := (MemoryBudget - overflowReserve) / rowMemoryCost
+	normalRowLimit := (MemoryBudget - overflowReserve - FlushWorkspaceReserve - rowMemoryCost) / rowMemoryCost
 	for i := 0; i < normalRowLimit; i++ {
 		a.Record(Observation{Window: h, UserID: 9, DestDomain: fmt.Sprintf("budget-%d.example", i), FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: 4, BytesDown: 5})
 	}
@@ -1414,6 +1414,75 @@ func TestAggregatorBudgetCapFoldsStatsAndOverflow(t *testing.T) {
 	}
 }
 
+func TestAggregatorWorkspaceReserveChargedFromConstruction(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAggregator(r, 1, 1)
+	stats := a.Stats()
+	want := FlushWorkspaceReserve + rowMemoryCost
+	if a.memoryBytes != want || stats.MemoryBytes != want {
+		t.Fatalf("construction charge=%d stats=%d, want workspace plus spill group=%d", a.memoryBytes, stats.MemoryBytes, want)
+	}
+	if stats.MemoryBudgetBytes != MemoryBudget || stats.FlushWorkspaceReserveBytes != FlushWorkspaceReserve {
+		t.Fatalf("budget stats=%+v", stats)
+	}
+}
+
+func TestAggregatorChargeCapSpillsLogAndTruncationMarker(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.foldedLogLimit = 1
+	a := NewAggregator(r, 1, 1)
+	for a.memoryBytes < MemoryBudget {
+		if !a.chargeLocked(rowMemoryCost) {
+			t.Fatalf("could not fill charge ledger: %d/%d", a.memoryBytes, MemoryBudget)
+		}
+	}
+	if a.memoryBytes != MemoryBudget {
+		t.Fatalf("filled charge ledger=%d, want %d", a.memoryBytes, MemoryBudget)
+	}
+	checkCap := func(step string) {
+		t.Helper()
+		if a.memoryBytes > MemoryBudget {
+			t.Fatalf("%s: tracked memory=%d exceeds budget=%d", step, a.memoryBytes, MemoryBudget)
+		}
+	}
+	h := HourStart(time.Now())
+	a.Record(Observation{Window: h, UserID: 1, DestDomain: "spill-a.example", FactSource: "requested_domain"})
+	checkCap("new folded group")
+	if _, ok := a.foldedLogGroups[a.spillGroup]; !ok {
+		t.Fatalf("refused folded group was not routed to spill group: %v", a.foldedLogGroups)
+	}
+	if _, ok := a.foldedLogGroups[groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), AgentGeneration: 1}]; ok {
+		t.Fatal("refused per-group folded log was created")
+	}
+	a.Record(Observation{Window: h, UserID: 1, DestDomain: "spill-b.example", FactSource: "requested_domain"})
+	checkCap("truncated marker")
+	stats := a.Stats()
+	if len(stats.TruncatedGroups) != 1 || stats.TruncatedGroups[0].WindowStartUTC != a.spillGroup.Hour {
+		t.Fatalf("truncation marker was not recorded in spill entry: %+v", stats.TruncatedGroups)
+	}
+	if got, err := os.Stat(filepath.Join(r.dir, foldedLogName(a.spillGroup))); err != nil || got.Size() != foldedHashSize {
+		t.Fatalf("spill log after cap refusal: stat=%v err=%v", got, err)
+	}
+}
+
+func fillAggregatorMemoryToCap(t *testing.T, a *Aggregator) {
+	t.Helper()
+	for a.memoryBytes < MemoryBudget {
+		if !a.chargeLocked(rowMemoryCost) {
+			t.Fatalf("could not fill charge ledger: %d/%d", a.memoryBytes, MemoryBudget)
+		}
+	}
+	if a.memoryBytes != MemoryBudget {
+		t.Fatalf("filled charge ledger=%d, want %d", a.memoryBytes, MemoryBudget)
+	}
+}
+
 func TestAggregatorFoldedHashLogDeduplicatesAndSurvivesFlushRetry(t *testing.T) {
 	dir := t.TempDir()
 	r, err := NewRing(dir, 1, "token")
@@ -1423,17 +1492,17 @@ func TestAggregatorFoldedHashLogDeduplicatesAndSurvivesFlushRetry(t *testing.T) 
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
 	g := groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), AgentGeneration: 1}
-	a.memoryBytes = MemoryBudget
+	fillAggregatorMemoryToCap(t, a)
 	for _, domain := range []string{"logged-a.example", "logged-a.example", "logged-b.example"} {
 		a.Record(Observation{Window: h, UserID: 1, DestDomain: domain, FactSource: "requested_domain"})
 	}
 	if len(a.foldedKeys[g]) != 0 || len(a.foldedLogGroups) != 1 {
 		t.Fatalf("folded keys should be disk-backed at the memory cap: set=%d logs=%d", len(a.foldedKeys[g]), len(a.foldedLogGroups))
 	}
-	if a.memoryBytes != MemoryBudget+rowMemoryCost {
-		t.Fatalf("foldedLogGroups charge reflected as memoryBytes=%d, want %d", a.memoryBytes, MemoryBudget+rowMemoryCost)
+	if a.memoryBytes != MemoryBudget {
+		t.Fatalf("folded log exceeded memory budget: got %d want <= %d", a.memoryBytes, MemoryBudget)
 	}
-	logPath := filepath.Join(dir, foldedLogName(g))
+	logPath := filepath.Join(dir, foldedLogName(a.spillGroup))
 	info, err := os.Stat(logPath)
 	if err != nil {
 		t.Fatal(err)
@@ -1457,7 +1526,8 @@ func TestAggregatorFoldedHashLogDeduplicatesAndSurvivesFlushRetry(t *testing.T) 
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := r.ReadSlice([]int{1}, h, h.Add(time.Hour))
+	spillStart := time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
+	rows, err := r.ReadSlice([]int{a.spillGroup.User}, spillStart, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1479,22 +1549,23 @@ func TestFoldedLogTruncationIsReportedAndMarked(t *testing.T) {
 	}
 	r.foldedLogLimit = 2
 	a := NewAggregator(r, 1, 1)
-	a.memoryBytes = MemoryBudget
+	fillAggregatorMemoryToCap(t, a)
 	h := HourStart(time.Now())
 	for _, domain := range []string{"truncate-a.example", "truncate-b.example", "truncate-c.example"} {
 		a.Record(Observation{Window: h, UserID: 1, EntryMappingID: 17, EntryMappingVer: 4, DestDomain: domain, FactSource: "requested_domain"})
 	}
-	if _, err := r.appendFoldedHash(groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), EntryMappingID: 17, EntryMappingVer: 4, AgentGeneration: 1}, canonicalHash16("beyond-bound")); !errors.Is(err, ErrFoldedLogTruncated) {
+	if _, err := r.appendFoldedHash(a.spillGroup, canonicalHash16("beyond-bound")); !errors.Is(err, ErrFoldedLogTruncated) {
 		t.Fatalf("append beyond folded-log bound error=%v, want ErrFoldedLogTruncated", err)
 	}
 	stats := a.Stats()
-	if len(stats.TruncatedGroups) != 1 || stats.TruncatedGroups[0].NodeID != 1 || stats.TruncatedGroups[0].UserID != 1 {
+	if len(stats.TruncatedGroups) != 1 || stats.TruncatedGroups[0].WindowStartUTC != a.spillGroup.Hour {
 		t.Fatalf("truncated groups in Stats=%+v", stats.TruncatedGroups)
 	}
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := r.ReadSlice([]int{1}, h, h.Add(time.Hour))
+	spillStart := time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
+	rows, err := r.ReadSlice([]int{a.spillGroup.User}, spillStart, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

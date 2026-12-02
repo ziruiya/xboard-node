@@ -25,15 +25,16 @@ import (
 )
 
 const (
-	Retention       = 72 * time.Hour
-	Capacity        = 128 << 20
-	TopK            = 512
-	PinTTL          = 6 * time.Hour
-	MemoryBudget    = 8 << 20
-	overflowReserve = MemoryBudget / 4
-	rowMemoryCost   = 512
-	foldedHashSize  = 16
-	foldedLogLimit  = 1_000_000
+	Retention             = 72 * time.Hour
+	Capacity              = 128 << 20
+	TopK                  = 512
+	PinTTL                = 6 * time.Hour
+	MemoryBudget          = 8 << 20
+	overflowReserve       = MemoryBudget / 4
+	rowMemoryCost         = 512
+	FlushWorkspaceReserve = 1 << 20
+	foldedHashSize        = 16
+	foldedLogLimit        = 1_000_000
 	// Folded hash counting uses a fixed 1 MiB sorting buffer, independent of log length.
 	foldedHashBufferSize = 1 << 20
 )
@@ -355,6 +356,9 @@ func canonicalHash16(v interface{}) [foldedHashSize]byte {
 }
 
 func foldedLogName(g groupKey) string {
+	if g.spill {
+		return ".folded-spill.log"
+	}
 	sum := canonicalHash16(g)
 	return ".folded-" + hex.EncodeToString(sum[:]) + ".log"
 }
@@ -1288,6 +1292,11 @@ type groupKey struct {
 	EntryMappingID  int
 	EntryMappingVer int
 	AgentGeneration int
+	spill           bool
+}
+
+var sharedSpillGroup = groupKey{
+	Hour: "0001-01-01T00:00:00Z", EntryMappingID: -1, EntryMappingVer: -1, spill: true,
 }
 
 type TruncatedGroup struct {
@@ -1300,7 +1309,10 @@ type TruncatedGroup struct {
 }
 
 type AggregatorStats struct {
-	TruncatedGroups []TruncatedGroup `json:"truncated_groups"`
+	TruncatedGroups            []TruncatedGroup `json:"truncated_groups"`
+	MemoryBytes                int              `json:"memory_bytes"`
+	MemoryBudgetBytes          int              `json:"memory_budget_bytes"`
+	FlushWorkspaceReserveBytes int              `json:"flush_workspace_reserve_bytes"`
 }
 
 type Aggregator struct {
@@ -1316,27 +1328,50 @@ type Aggregator struct {
 	// Rows, overflow accumulators, folded keys, and folded-log metadata are charged
 	// from Record until their successful Append or final drop.
 	memoryBytes     int
+	spillGroup      groupKey
 	nodeID          int
 	agentGeneration int
 }
 
 func NewAggregator(ring *Ring, nodeID, agentGeneration int) *Aggregator {
-	return &Aggregator{
+	a := &Aggregator{
 		ring: ring, rows: make(map[key]*Row), overflowRows: make(map[groupKey]*Row),
 		foldedKeys: make(map[groupKey]map[key]struct{}), foldedLogGroups: make(map[groupKey]bool),
 		truncatedGroups: make(map[groupKey]struct{}),
+		spillGroup:      sharedSpillGroup,
 		nodeID:          nodeID, agentGeneration: agentGeneration,
 	}
+	// Reserve the external-sort counting buffer inside MemoryBudget for the
+	// aggregator's lifetime; the shared spill-log group is pre-charged as well.
+	a.chargeLocked(FlushWorkspaceReserve)
+	a.chargeLocked(rowMemoryCost)
+	return a
 }
 
 func (a *Aggregator) Stats() AggregatorStats {
 	if a == nil {
-		return AggregatorStats{TruncatedGroups: []TruncatedGroup{}}
+		return AggregatorStats{
+			TruncatedGroups: []TruncatedGroup{}, MemoryBudgetBytes: MemoryBudget,
+			FlushWorkspaceReserveBytes: FlushWorkspaceReserve,
+		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	stats := AggregatorStats{TruncatedGroups: make([]TruncatedGroup, 0, len(a.truncatedGroups))}
+	stats := AggregatorStats{
+		TruncatedGroups: make([]TruncatedGroup, 0, len(a.truncatedGroups)),
+		MemoryBytes:     a.memoryBytes, MemoryBudgetBytes: MemoryBudget,
+		FlushWorkspaceReserveBytes: FlushWorkspaceReserve,
+	}
+	truncated := make(map[groupKey]struct{}, len(a.truncatedGroups))
 	for g := range a.truncatedGroups {
+		truncated[g] = struct{}{}
+	}
+	for g, isTruncated := range a.foldedLogGroups {
+		if isTruncated {
+			truncated[g] = struct{}{}
+		}
+	}
+	for g := range truncated {
 		stats.TruncatedGroups = append(stats.TruncatedGroups, TruncatedGroup{
 			NodeID: g.Node, UserID: g.User, WindowStartUTC: g.Hour,
 			EntryMappingID: g.EntryMappingID, EntryMappingVer: g.EntryMappingVer,
@@ -1363,6 +1398,14 @@ func (a *Aggregator) Stats() AggregatorStats {
 		return left.AgentGeneration < right.AgentGeneration
 	})
 	return stats
+}
+
+func (a *Aggregator) chargeLocked(cost int) bool {
+	if cost < 0 || a.memoryBytes < 0 || a.memoryBytes > MemoryBudget || cost > MemoryBudget-a.memoryBytes {
+		return false
+	}
+	a.memoryBytes += cost
+	return true
 }
 
 func (a *Aggregator) Record(obs Observation) {
@@ -1411,9 +1454,16 @@ func (a *Aggregator) recordLocked(obs Observation) {
 			a.foldLocked(g, k, obs)
 			return
 		}
+		if !a.chargeLocked(rowMemoryCost) {
+			g := groupKey{
+				Node: obs.NodeID, User: obs.UserID, Hour: obs.Window.Format(time.RFC3339),
+				EntryMappingID: obs.EntryMappingID, EntryMappingVer: obs.EntryMappingVer, AgentGeneration: obs.AgentGeneration,
+			}
+			a.foldLocked(g, k, obs)
+			return
+		}
 		r = &Row{WindowStartUTC: obs.Window.Format(time.RFC3339), NodeID: obs.NodeID, UserID: obs.UserID, AgentGeneration: obs.AgentGeneration, EntryMappingID: obs.EntryMappingID, EntryMappingVer: obs.EntryMappingVer, DestDomain: obs.DestDomain, DestIP: obs.DestIP, DestPort: obs.DestPort, FactSource: obs.FactSource, EvidenceQuality: obs.EvidenceQuality, Category: ""}
 		a.rows[k] = r
-		a.memoryBytes += rowMemoryCost
 	} else if obs.EvidenceQuality < r.EvidenceQuality {
 		r.EvidenceQuality = obs.EvidenceQuality
 	}
@@ -1424,29 +1474,38 @@ func (a *Aggregator) recordLocked(obs Observation) {
 	r.BytesDown += obs.BytesDown
 }
 
-func (a *Aggregator) trackFoldedLogGroupLocked(g groupKey, truncated bool) {
-	wasTruncated, wasTracked := a.foldedLogGroups[g]
-	if !wasTracked {
-		a.memoryBytes += rowMemoryCost
+func (a *Aggregator) foldedLogTargetLocked(g groupKey) (groupKey, bool) {
+	if _, tracked := a.foldedLogGroups[g]; tracked {
+		return g, false
 	}
-	a.foldedLogGroups[g] = wasTruncated || truncated
+	if g.spill {
+		a.foldedLogGroups[g] = false
+		return g, true
+	}
+	if a.chargeLocked(rowMemoryCost) {
+		a.foldedLogGroups[g] = false
+		return g, true
+	}
+	_, tracked := a.foldedLogGroups[a.spillGroup]
+	if !tracked {
+		a.foldedLogGroups[a.spillGroup] = false
+	}
+	return a.spillGroup, !tracked
 }
 
 func (a *Aggregator) restoreFoldedLogGroupLocked(g groupKey, truncated bool) {
-	if wasTruncated, exists := a.foldedLogGroups[g]; exists {
-		a.memoryBytes -= rowMemoryCost
-		a.foldedLogGroups[g] = wasTruncated || truncated
-		return
-	}
-	a.foldedLogGroups[g] = truncated
+	a.foldedLogGroups[g] = a.foldedLogGroups[g] || truncated
 }
 
-func (a *Aggregator) recordFoldedAppendLocked(g groupKey, appended bool, err error, context string) {
+func (a *Aggregator) recordFoldedAppendLocked(g groupKey, err error, context string) {
 	if errors.Is(err, ErrFoldedLogTruncated) {
-		a.trackFoldedLogGroupLocked(g, true)
+		a.foldedLogGroups[g] = true
 		if _, exists := a.truncatedGroups[g]; !exists {
-			a.truncatedGroups[g] = struct{}{}
-			a.memoryBytes += rowMemoryCost
+			if a.chargeLocked(rowMemoryCost) {
+				a.truncatedGroups[g] = struct{}{}
+			} else {
+				a.foldedLogGroups[a.spillGroup] = true
+			}
 			nlog.Core().Warn("destlog folded-key log truncated; omitted_count is a lower bound",
 				"node_id", g.Node, "user_id", g.User, "window_start_utc", g.Hour,
 				"entry_mapping_id", g.EntryMappingID, "entry_mapping_version", g.EntryMappingVer,
@@ -1458,35 +1517,55 @@ func (a *Aggregator) recordFoldedAppendLocked(g groupKey, appended bool, err err
 		a.recordErr = errors.Join(a.recordErr, fmt.Errorf("%s: %w", context, err))
 		return
 	}
-	if appended {
-		a.trackFoldedLogGroupLocked(g, false)
+}
+
+func (a *Aggregator) appendFoldedHashLocked(g groupKey, hash [foldedHashSize]byte, context string) {
+	target, created := a.foldedLogTargetLocked(g)
+	_, err := a.ring.appendFoldedHash(target, hash)
+	if err != nil && !errors.Is(err, ErrFoldedLogTruncated) && created {
+		delete(a.foldedLogGroups, target)
+		if !target.spill {
+			a.memoryBytes -= rowMemoryCost
+		}
 	}
+	a.recordFoldedAppendLocked(target, err, context)
+}
+
+func (a *Aggregator) groupKeyFromRow(row Row) groupKey {
+	g := groupKey{
+		Node: row.NodeID, User: row.UserID, Hour: row.WindowStartUTC,
+		EntryMappingID: row.EntryMappingID, EntryMappingVer: row.EntryMappingVer,
+		AgentGeneration: row.AgentGeneration,
+	}
+	if g.Node == a.spillGroup.Node && g.User == a.spillGroup.User && g.Hour == a.spillGroup.Hour &&
+		g.EntryMappingID == a.spillGroup.EntryMappingID && g.EntryMappingVer == a.spillGroup.EntryMappingVer &&
+		g.AgentGeneration == a.spillGroup.AgentGeneration {
+		g.spill = true
+	}
+	return g
 }
 
 func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
 	o := a.overflowRows[g]
 	folded := a.foldedKeys[g]
 	_, seen := folded[k]
-	if o == nil && a.memoryBytes+rowMemoryCost <= MemoryBudget {
+	if o == nil && a.chargeLocked(rowMemoryCost) {
 		o = &Row{
 			WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
 			AgentGeneration: g.AgentGeneration, EntryMappingID: g.EntryMappingID,
 			EntryMappingVer: g.EntryMappingVer, EvidenceQuality: obs.EvidenceQuality, Overflow: true,
 		}
 		a.overflowRows[g] = o
-		a.memoryBytes += rowMemoryCost
 	}
 	if !seen {
-		if a.memoryBytes+rowMemoryCost <= MemoryBudget {
+		if a.chargeLocked(rowMemoryCost) {
 			if folded == nil {
 				folded = make(map[key]struct{})
 				a.foldedKeys[g] = folded
 			}
 			folded[k] = struct{}{}
-			a.memoryBytes += rowMemoryCost
 		} else {
-			appended, err := a.ring.appendFoldedHash(g, canonicalHash16(k))
-			a.recordFoldedAppendLocked(g, appended, err, "append folded-key hash")
+			a.appendFoldedHashLocked(g, canonicalHash16(k), "append folded-key hash")
 		}
 	}
 	if o == nil {
@@ -1601,12 +1680,14 @@ func (a *Aggregator) Flush() error {
 	}
 	overflowRows := a.overflowRows
 	foldedKeys := a.foldedKeys
-	foldedLogGroups := a.foldedLogGroups
+	foldedLogGroups := make(map[groupKey]bool, len(a.foldedLogGroups))
+	for g, truncated := range a.foldedLogGroups {
+		foldedLogGroups[g] = truncated
+	}
 	recordErr := a.recordErr
 	a.rows = make(map[key]*Row)
 	a.overflowRows = make(map[groupKey]*Row)
 	a.foldedKeys = make(map[groupKey]map[key]struct{})
-	a.foldedLogGroups = make(map[groupKey]bool)
 	a.recordErr = nil
 	a.mu.Unlock()
 
@@ -1628,6 +1709,7 @@ func (a *Aggregator) Flush() error {
 		}
 		budgetOverflow := overflowRows[g]
 		_, truncated := a.truncatedGroups[g]
+		truncated = truncated || foldedLogGroups[g]
 		if len(omittedRows) > 0 || budgetOverflow != nil || len(foldedKeys[g]) > 0 || groupsWithLogs[g] > 0 || foldedLogGroups[g] || truncated {
 			base := (*Row)(nil)
 			if len(kept) > 0 {
@@ -1683,11 +1765,7 @@ func (a *Aggregator) Flush() error {
 					a.mergeRowLocked(row)
 				}
 				if pending.retryOverflow != nil {
-					g := groupKey{
-						Node: pending.retryOverflow.NodeID, User: pending.retryOverflow.UserID,
-						Hour: pending.retryOverflow.WindowStartUTC, EntryMappingID: pending.retryOverflow.EntryMappingID,
-						EntryMappingVer: pending.retryOverflow.EntryMappingVer, AgentGeneration: pending.retryOverflow.AgentGeneration,
-					}
+					g := a.groupKeyFromRow(*pending.retryOverflow)
 					if existing := a.overflowRows[g]; existing != nil {
 						addRowStats(existing, pending.retryOverflow)
 						a.memoryBytes -= rowMemoryCost
@@ -1710,11 +1788,7 @@ func (a *Aggregator) Flush() error {
 					a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g]))
 				}
 				if pending.foldedLogGroup {
-					g := groupKey{
-						Node: pending.row.NodeID, User: pending.row.UserID, Hour: pending.row.WindowStartUTC,
-						EntryMappingID: pending.row.EntryMappingID, EntryMappingVer: pending.row.EntryMappingVer,
-						AgentGeneration: pending.row.AgentGeneration,
-					}
+					g := a.groupKeyFromRow(pending.row)
 					a.restoreFoldedLogGroupLocked(g, pending.truncated)
 				}
 			}
@@ -1726,16 +1800,10 @@ func (a *Aggregator) Flush() error {
 		if item.retryOverflow != nil {
 			charges++
 		}
-		if item.foldedLogGroup {
-			charges++
-		}
+		group := a.groupKeyFromRow(item.row)
 		a.memoryBytes -= charges * rowMemoryCost
 		if item.truncated {
-			g := groupKey{
-				Node: item.row.NodeID, User: item.row.UserID, Hour: item.row.WindowStartUTC,
-				EntryMappingID: item.row.EntryMappingID, EntryMappingVer: item.row.EntryMappingVer,
-				AgentGeneration: item.row.AgentGeneration,
-			}
+			g := group
 			if _, exists := a.truncatedGroups[g]; exists {
 				delete(a.truncatedGroups, g)
 				a.memoryBytes -= rowMemoryCost
@@ -1743,26 +1811,32 @@ func (a *Aggregator) Flush() error {
 		}
 		a.mu.Unlock()
 		if item.foldedLogBytes > 0 {
-			g := groupKey{
-				Node: item.row.NodeID, User: item.row.UserID, Hour: item.row.WindowStartUTC,
-				EntryMappingID: item.row.EntryMappingID, EntryMappingVer: item.row.EntryMappingVer,
-				AgentGeneration: item.row.AgentGeneration,
-			}
-			if err := a.ring.consumeFoldedLog(g, item.foldedLogBytes); err != nil {
+			if err := a.ring.consumeFoldedLog(group, item.foldedLogBytes); err != nil {
 				a.mu.Lock()
-				a.restoreFoldedLogGroupLocked(g, item.truncated)
+				a.restoreFoldedLogGroupLocked(group, item.truncated)
 				a.mu.Unlock()
 				return fmt.Errorf("consume flushed folded-key log: %w", err)
 			}
-			remaining, err := a.ring.foldedLogSize(g)
+		}
+		if item.foldedLogGroup {
+			a.mu.Lock()
+			remaining, err := a.ring.foldedLogSize(group)
 			if err != nil {
+				a.restoreFoldedLogGroupLocked(group, item.truncated)
+				a.mu.Unlock()
 				return fmt.Errorf("stat remaining folded-key log: %w", err)
 			}
-			if remaining > 0 {
-				a.mu.Lock()
-				a.trackFoldedLogGroupLocked(g, item.truncated)
-				a.mu.Unlock()
+			if remaining == 0 {
+				if _, exists := a.foldedLogGroups[group]; exists {
+					delete(a.foldedLogGroups, group)
+					if !group.spill {
+						a.memoryBytes -= rowMemoryCost
+					}
+				}
+			} else {
+				a.restoreFoldedLogGroupLocked(group, item.truncated)
 			}
+			a.mu.Unlock()
 		}
 	}
 	return recordErr
@@ -1799,9 +1873,8 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 		return
 	}
 	if o == nil {
-		if a.memoryBytes+rowMemoryCost > MemoryBudget {
-			appended, err := a.ring.appendFoldedHash(g, canonicalHash16(k))
-			a.recordFoldedAppendLocked(g, appended, err, "append folded-key hash during retry")
+		if !a.chargeLocked(rowMemoryCost) {
+			a.appendFoldedHashLocked(g, canonicalHash16(k), "append folded-key hash during retry")
 			a.memoryBytes -= rowMemoryCost
 			return
 		}
@@ -1811,19 +1884,12 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 			EntryMappingVer: g.EntryMappingVer, EvidenceQuality: row.EvidenceQuality, Overflow: true,
 		}
 		a.overflowRows[g] = o
-		a.memoryBytes += rowMemoryCost
 	}
-	if a.memoryBytes+rowMemoryCost <= MemoryBudget {
-		if folded == nil {
-			folded = make(map[key]struct{})
-			a.foldedKeys[g] = folded
-		}
-		folded[k] = struct{}{}
-	} else {
-		appended, err := a.ring.appendFoldedHash(g, canonicalHash16(k))
-		a.recordFoldedAppendLocked(g, appended, err, "append folded-key hash during retry")
-		a.memoryBytes -= rowMemoryCost
+	if folded == nil {
+		folded = make(map[key]struct{})
+		a.foldedKeys[g] = folded
 	}
+	folded[k] = struct{}{}
 	addRowStats(o, row)
 	o.OmittedCount = int64(len(folded))
 }
