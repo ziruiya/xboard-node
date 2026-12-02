@@ -185,7 +185,6 @@ func (c *Collector) Run(ctx context.Context) {
 		case <-ctx.Done():
 			c.mu.Lock()
 			if c.enabled {
-				c.forensicEnabled = false
 				c.advance(time.Now().UTC())
 				if c.observed != 0 || len(c.users) != 0 || len(c.auth) != 0 {
 					c.channel.drop()
