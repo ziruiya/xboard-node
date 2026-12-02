@@ -112,3 +112,7 @@ Freeze command and slice IDs use JSON integers, matching panel database IDs. The
 The runnable binary was built only as:
 
 `go build -tags "with_quic with_utls with_wireguard with_acme with_clash_api" -o build/xboard-node-log3-3b ./cmd/xboard-node`
+
+## Pin eviction fix
+
+Pinned ring slices now bypass time-based retention eviction as well as capacity eviction until their pin expires or is released. The eviction path evaluates pin status once only when a row otherwise qualifies for removal. A regression test verifies that an old pinned row survives while an unpinned row of the same age is evicted in the same eviction pass; the coordinator-owned `TestZCoordPinnedSliceSurvivesEviction` probe also passes.

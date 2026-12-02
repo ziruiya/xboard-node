@@ -239,8 +239,11 @@ func (r *Ring) evictLocked(now time.Time) error {
 				}
 			}
 		}
-		if total >= Capacity && !r.isPinnedLocked(it.name) {
+		if total >= Capacity {
 			remove = true
+		}
+		if remove && r.isPinnedLocked(it.name) {
+			remove = false
 		}
 		if remove {
 			if err := os.Remove(filepath.Join(r.dir, it.name)); err == nil {

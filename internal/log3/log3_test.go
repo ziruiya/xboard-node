@@ -97,6 +97,49 @@ func TestRingEvictionAndEncryptedRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPinnedRowSurvivesRetentionEviction(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewRing(dir, 42, "machine-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	old := now.Add(-73 * time.Hour).Truncate(time.Hour)
+	pinnedRow := Row{WindowStartUTC: old.Format(time.RFC3339), NodeID: 1, UserID: 2, DestDomain: "pinned.example", FactSource: "requested_domain", Sessions: 1}
+	unpinnedRow := Row{WindowStartUTC: old.Format(time.RFC3339), NodeID: 1, UserID: 3, DestDomain: "unpinned.example", FactSource: "requested_domain", Sessions: 1}
+	if err := r.Append(pinnedRow); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Append(unpinnedRow); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("retention-test", []int{2}, old, old.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	r.mu.Lock()
+	err = r.evictLocked(now)
+	r.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pinnedRows, err := r.ReadSlice([]int{2}, old, old.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pinnedRows) != 1 || pinnedRows[0].DestDomain != pinnedRow.DestDomain {
+		t.Fatalf("pinned row did not survive retention eviction: %+v", pinnedRows)
+	}
+	unpinnedRows, err := r.ReadSlice([]int{3}, old, old.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unpinnedRows) != 0 {
+		t.Fatalf("unpinned row should have been evicted, got %d rows", len(unpinnedRows))
+	}
+}
+
 func TestKeyDerivationAndEncryptDecrypt(t *testing.T) {
 	k1, _ := DeriveKey(99, "secret")
 	k2, _ := DeriveKey(99, "secret")
