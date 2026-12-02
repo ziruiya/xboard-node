@@ -114,7 +114,9 @@ func (c *FreezeClient) PollInterval() time.Duration {
 
 func (c *FreezeClient) ReleaseExpired() {
 	if c.ring != nil {
-		c.ring.ReleaseExpired(time.Now().UTC())
+		if err := c.ring.ReleaseExpired(time.Now().UTC()); err != nil {
+			nlog.Core().Warn("destlog pin expiry persistence failed", "err", err)
+		}
 	}
 }
 
@@ -204,11 +206,20 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	if err := c.ring.PinSlice(commandKey, cmd.UserIDs, start, end); err != nil {
 		return c.failAck(ctx, cmd, err.Error())
 	}
+	finish := func(payload interface{}) error {
+		if err := c.ackTerminal(ctx, cmd, payload); err != nil {
+			return err
+		}
+		if err := c.ring.Unpin(commandKey); err != nil {
+			nlog.Core().Warn("destlog pin release failed after ack", "command_id", cmd.CommandID, "err", err)
+			return err
+		}
+		return nil
+	}
 
 	rows, err := c.ring.ReadSlice(cmd.UserIDs, start, end)
 	if err != nil {
-		c.ring.Unpin(commandKey)
-		return c.failAck(ctx, cmd, err.Error())
+		return finish(map[string]interface{}{"status": "failed", "detail": err.Error()})
 	}
 	if rows == nil {
 		rows = make([]Row, 0)
@@ -232,28 +243,25 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	var reply SliceReply
 	var finalErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		reply = SliceReply{}
 		status, err := c.do(ctx, http.MethodPost, "/api/v2/diagnostics/destlog/slices", payload, &reply)
+		if reply.SliceID != 0 {
+			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
+		}
 		if err == nil && status >= 200 && status < 300 && reply.HashOK {
-			payloadAck := map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID}
-			if err := c.ack(ctx, cmd, payloadAck); err != nil {
-				return err
-			}
-			c.ring.Unpin(commandKey)
-			return nil
+			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
 		}
 		if err != nil {
 			finalErr = err
 		} else if !reply.HashOK {
 			finalErr = fmt.Errorf("panel hash mismatch")
 		}
-		reply = SliceReply{}
 		if attempt < 2 {
 			timer := time.NewTimer(time.Duration(1<<attempt) * time.Second)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				c.ring.Unpin(commandKey)
-				return c.failAck(ctx, cmd, "context cancelled")
+				return finish(map[string]interface{}{"status": "failed", "detail": "context cancelled"})
 			case <-timer.C:
 			}
 		}
@@ -263,7 +271,7 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	if finalErr != nil {
 		detail = finalErr.Error()
 	}
-	return c.failAck(ctx, cmd, detail)
+	return finish(map[string]interface{}{"status": "failed", "detail": detail})
 }
 
 func (c *FreezeClient) ack(ctx context.Context, cmd FreezeCommand, payload interface{}) error {
@@ -276,6 +284,15 @@ func (c *FreezeClient) ack(ctx context.Context, cmd FreezeCommand, payload inter
 	return nil
 }
 
+func (c *FreezeClient) ackTerminal(ctx context.Context, cmd FreezeCommand, payload interface{}) error {
+	if ctx.Err() == nil {
+		return c.ack(ctx, cmd, payload)
+	}
+	ackCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return c.ack(ackCtx, cmd, payload)
+}
+
 func (c *FreezeClient) failAck(ctx context.Context, cmd FreezeCommand, detail string) error {
-	return c.ack(ctx, cmd, map[string]interface{}{"status": "failed", "detail": detail})
+	return c.ackTerminal(ctx, cmd, map[string]interface{}{"status": "failed", "detail": detail})
 }

@@ -51,7 +51,11 @@ func TestTopKOverflowAccounting(t *testing.T) {
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
 	for i := 0; i < TopK+20; i++ {
-		a.Record(Observation{Window: h, UserID: 9, DestDomain: filepath.Base(t.Name()) + string(rune(i)), DestPort: 443, FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: int64(i + 1), BytesDown: int64(i + 2)})
+		quality := 1
+		if i < 20 {
+			quality = 0
+		}
+		a.Record(Observation{Window: h, UserID: 9, DestDomain: filepath.Base(t.Name()) + string(rune(i)), DestPort: 443, FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: int64(i + 1), BytesDown: int64(i + 2), EvidenceQuality: quality})
 	}
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
@@ -70,9 +74,53 @@ func TestTopKOverflowAccounting(t *testing.T) {
 	}
 	for _, row := range rows {
 		if row.Overflow {
+			if row.EvidenceQuality != 0 {
+				t.Errorf("overflow quality=%d want folded minimum 0", row.EvidenceQuality)
+			}
 			if row.Sessions != 20 || row.Established != 40 || row.DialFail != 60 || row.BytesUp != 210 || row.BytesDown != 230 {
 				t.Errorf("overflow stats not summed: %+v", row)
 			}
+		}
+	}
+}
+
+func TestTopKOverflowKeepsAttributionGroupsSeparate(t *testing.T) {
+	r, _ := NewRing(t.TempDir(), 1, "token")
+	a := NewAggregator(r, 1, 1)
+	h := HourStart(time.Now())
+	for _, attribution := range []struct {
+		entry      int
+		version    int
+		generation int
+	}{
+		{entry: 10, version: 1, generation: 4},
+		{entry: 20, version: 2, generation: 5},
+	} {
+		for i := 0; i < TopK+1; i++ {
+			a.Record(Observation{
+				Window: h, UserID: 9, EntryMappingID: attribution.entry,
+				EntryMappingVer: attribution.version, AgentGeneration: attribution.generation,
+				DestDomain: fmt.Sprintf("%d-%d.example", attribution.entry, i),
+				FactSource: "requested_domain", BytesUp: int64(i),
+			})
+		}
+	}
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.ReadSlice([]int{9}, h, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	overflowGroups := make(map[[3]int]int)
+	for _, row := range rows {
+		if row.Overflow {
+			overflowGroups[[3]int{row.EntryMappingID, row.EntryMappingVer, row.AgentGeneration}]++
+		}
+	}
+	for _, attribution := range [][3]int{{10, 1, 4}, {20, 2, 5}} {
+		if overflowGroups[attribution] != 1 {
+			t.Fatalf("overflow group %v count=%d, all groups=%v", attribution, overflowGroups[attribution], overflowGroups)
 		}
 	}
 }
@@ -149,6 +197,75 @@ func TestPinnedRowSurvivesRetentionEviction(t *testing.T) {
 	}
 	if len(unpinnedRows) != 0 {
 		t.Fatalf("unpinned row should have been evicted, got %d rows", len(unpinnedRows))
+	}
+}
+
+func TestPersistedPinSurvivesRestartAndProtectsWindow(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewRing(dir, 42, "machine-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().UTC().Add(-73 * time.Hour).Truncate(time.Hour)
+	row := Row{WindowStartUTC: old.Format(time.RFC3339), NodeID: 1, UserID: 2, DestDomain: "persisted.example", FactSource: "requested_domain"}
+	if err := r.Append(row); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("restart-command", []int{2}, old, old.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(dir, pinStateFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("pin state mode = %04o, want 0600", info.Mode().Perm())
+	}
+	ciphertext, err := os.ReadFile(filepath.Join(dir, pinStateFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(ciphertext, []byte("restart-command")) || bytes.Contains(ciphertext, []byte("persisted.example")) {
+		t.Fatal("pin state contains plaintext identifiers")
+	}
+
+	restarted, err := NewRing(dir, 42, "machine-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.Evict(time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := restarted.ReadSlice([]int{2}, old, old.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].DestDomain != row.DestDomain {
+		t.Fatalf("persisted pin did not protect window after restart: %+v", rows)
+	}
+}
+
+func TestPinSliceDoesNotExtendExistingPin(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := HourStart(time.Now())
+	end := start.Add(time.Hour)
+	if err := r.PinSlice("same-command", []int{1}, start, end); err != nil {
+		t.Fatal(err)
+	}
+	key := fmt.Sprintf("same-command|%d|%d", start.Unix(), end.Unix())
+	firstUntil := r.pinSpecs[key].until
+	time.Sleep(10 * time.Millisecond)
+	if err := r.PinSlice("same-command", []int{1, 2}, start, end); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.pinSpecs[key].until; !got.Equal(firstUntil) {
+		t.Fatalf("pin expiry extended: first=%s second=%s", firstUntil, got)
+	}
+	if r.pinSpecs[key].users[2] {
+		t.Fatal("duplicate pin changed the first pin's user set")
 	}
 }
 
@@ -348,6 +465,106 @@ func TestFreezeAckFailureKeepsPinAndAckPrecedesUnpin(t *testing.T) {
 	}
 }
 
+func TestFreezeExistingSliceReplyIsUploadedRegardlessOfHash(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HourStart(time.Now())
+	attempts, acks := 0, 0
+	var ackBody struct {
+		Status  string `json:"status"`
+		SliceID int    `json:"slice_id"`
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		switch rq.URL.Path {
+		case "/api/v2/diagnostics/destlog/slices":
+			attempts++
+			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 77, HashOK: false})
+		default:
+			acks++
+			_ = json.NewDecoder(rq.Body).Decode(&ackBody)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 1, 1, r)
+	c.SetHTTPClient(server.Client())
+	cmd := FreezeCommand{CommandID: 33, UserIDs: []int{2}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}
+	if err := c.process(t.Context(), cmd); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 || acks != 1 || ackBody.Status != "uploaded" || ackBody.SliceID != 77 {
+		t.Fatalf("existing slice handling: attempts=%d acks=%d ack=%+v", attempts, acks, ackBody)
+	}
+	if len(r.pinSpecs) != 0 {
+		t.Fatalf("pin remained after delivered ack: %+v", r.pinSpecs)
+	}
+	restarted, err := NewRing(r.Dir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.pinSpecs) != 0 {
+		t.Fatalf("unpin was not persisted: %+v", restarted.pinSpecs)
+	}
+}
+
+func TestFreezeCancelledContextUsesFreshAckContext(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HourStart(time.Now())
+	acks := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		if rq.URL.Path != "/api/v2/diagnostics/destlog/commands/34/ack" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		acks++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 1, 1, r)
+	c.SetHTTPClient(server.Client())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cmd := FreezeCommand{CommandID: 34, UserIDs: []int{2}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}
+	if err := c.process(ctx, cmd); err != nil {
+		t.Fatal(err)
+	}
+	if acks != 1 || len(r.pinSpecs) != 0 {
+		t.Fatalf("cancelled-context terminal ack: acks=%d pins=%d", acks, len(r.pinSpecs))
+	}
+}
+
+func TestFreezeFailedTerminalAckKeepsPin(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HourStart(time.Now())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
+		if rq.URL.Path != "/api/v2/diagnostics/destlog/commands/35/ack" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	c := NewFreezeClient(server.URL, "token", 1, 1, 1, r)
+	c.SetHTTPClient(server.Client())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cmd := FreezeCommand{CommandID: 35, UserIDs: []int{2}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}
+	if err := c.process(ctx, cmd); err == nil {
+		t.Fatal("expected terminal failed-ack error")
+	}
+	if len(r.pinSpecs) != 1 {
+		t.Fatalf("failed terminal ack released pin: %+v", r.pinSpecs)
+	}
+}
+
 func TestReadSliceCorruptWindowRecordReturnsError(t *testing.T) {
 	dir := t.TempDir()
 	r, _ := NewRing(dir, 1, "token")
@@ -504,12 +721,20 @@ func TestAggregatorBudgetCapFoldsStatsAndOverflow(t *testing.T) {
 	r, _ := NewRing(t.TempDir(), 1, "token")
 	a := NewAggregator(r, 1, 1)
 	h := HourStart(time.Now())
-	total := MemoryBudget/512 + 1
-	for i := 0; i < total; i++ {
+	normalRowLimit := (MemoryBudget - overflowReserve) / rowMemoryCost
+	for i := 0; i < normalRowLimit; i++ {
 		a.Record(Observation{Window: h, UserID: 9, DestDomain: fmt.Sprintf("budget-%d.example", i), FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: 4, BytesDown: 5})
 	}
-	if len(a.rows) != MemoryBudget/512 {
-		t.Fatalf("retained rows=%d want %d", len(a.rows), MemoryBudget/512)
+	folded := Observation{Window: h, UserID: 9, DestDomain: "folded-one.example", FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: 4, BytesDown: 5}
+	a.Record(folded)
+	a.Record(folded)
+	folded.DestDomain = "folded-two.example"
+	a.Record(folded)
+	if len(a.rows) != normalRowLimit {
+		t.Fatalf("retained rows=%d want %d", len(a.rows), normalRowLimit)
+	}
+	if a.memoryBytes > MemoryBudget {
+		t.Fatalf("tracked memory=%d exceeds budget=%d", a.memoryBytes, MemoryBudget)
 	}
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
@@ -528,8 +753,9 @@ func TestAggregatorBudgetCapFoldsStatsAndOverflow(t *testing.T) {
 	if overflow == nil {
 		t.Fatal("missing overflow row")
 	}
-	omitted := int64(total - TopK)
-	if overflow.OmittedCount != omitted || overflow.Sessions != omitted || overflow.Established != omitted*2 || overflow.DialFail != omitted*3 || overflow.BytesUp != omitted*4 || overflow.BytesDown != omitted*5 {
+	omitted := int64(normalRowLimit - TopK + 2)
+	observationsOmitted := int64(normalRowLimit - TopK + 3)
+	if overflow.OmittedCount != omitted || overflow.Sessions != observationsOmitted || overflow.Established != observationsOmitted*2 || overflow.DialFail != observationsOmitted*3 || overflow.BytesUp != observationsOmitted*4 || overflow.BytesDown != observationsOmitted*5 {
 		t.Fatalf("overflow accounting mismatch: %+v, omitted=%d", *overflow, omitted)
 	}
 }
@@ -589,12 +815,36 @@ func TestPinTTL(t *testing.T) {
 	if err := r.PinSlice("ttl", []int{1}, h, h.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	r.ReleaseExpired(time.Now().UTC().Add(PinTTL + time.Minute))
+	if err := r.ReleaseExpired(time.Now().UTC().Add(PinTTL + time.Minute)); err != nil {
+		t.Fatal(err)
+	}
 	r.mu.Lock()
 	n := len(r.pinSpecs)
 	r.mu.Unlock()
 	if n != 0 {
 		t.Errorf("pin specs=%d want 0", n)
+	}
+}
+
+func TestExpiredPinIsNotRestoredAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := HourStart(time.Now())
+	if err := r.PinSlice("expired", []int{1}, h, h.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.ReleaseExpired(time.Now().UTC().Add(PinTTL + time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.pinSpecs) != 0 {
+		t.Fatalf("expired pin restored: %+v", restarted.pinSpecs)
 	}
 }
 

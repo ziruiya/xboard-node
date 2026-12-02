@@ -132,3 +132,11 @@ Pinned ring slices now bypass time-based retention eviction as well as capacity 
 - **Generation keying:** `AgentGeneration` is part of the aggregation key. Tested by `TestAggregatorKeyIncludesAgentGeneration`.
 - **Fact independence:** same-domain `dns_query` and `requested_domain` facts coexist without cross-suppression. Tested by `TestAggregatorRetainsIndependentFactsForSameDomain`; the coordinator `TestZJointLog3RealSniff` gate must continue to show no `dns_query` row for `localhost`.
 - **Poll guard:** concurrent `PollOnce` calls do not issue overlapping polls. Tested by `TestFreezePollOnceConcurrentCallReturnsImmediately`.
+
+## GPT review round-4 fixes
+
+- **Failure-path pin discipline:** freeze processing attempts its terminal uploaded/failed ack before unpinning; canceled caller contexts use a fresh background-derived 3-second ack timeout. Pins remain when an ack is not delivered. `PinSlice` keeps the first expiry and user set for an existing command/window. Covered by the ack-failure, canceled-context, and pin-expiry tests.
+- **Persistent pins:** encrypted pin state is atomically replaced in the ring directory with mode `0600`; startup restores active pins before eviction and drops expired state. Covered by restart eviction protection, persisted expiry, and mode checks.
+- **Existing slice replies:** a nonzero returned `slice_id` is treated as uploaded regardless of `hash_ok`, so idempotent replays are acknowledged and not retried. Covered by `TestFreezeExistingSliceReplyIsUploadedRegardlessOfHash`.
+- **Overflow correctness:** overflow quality is the minimum over folded rows; flush groups include entry mapping ID/version and agent generation. Budget folding tracks distinct folded keys and charges row, overflow-accumulator, and folded-key storage at 512 bytes each. Regression tests cover minimum quality, separated attribution groups, distinct counts, and the memory ceiling.
+- **Route action gating and rules types:** generated sniff/resolve actions are injected only when the sing-box instance's LOG-3 state is enabled. Both `[]M` and `[]interface{}` rules are accepted without losing elements; unsupported rules types leave the config untouched. Regression tests cover disabled output, mixed interface rules, and non-slice preservation.
