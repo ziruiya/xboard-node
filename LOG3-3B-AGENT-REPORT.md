@@ -103,6 +103,10 @@ The loaded value is below the 8 MiB provisional budget. The LOG-3 config flag `l
 - Pin protection uses matching decrypted ring rows to determine window/user; the 6-hour TTL and read-slice behavior are implemented and unit-tested.
 - Xray is not instrumented and remains `UNSUPPORTED_NOT_ZERO`.
 
+## Cross-end ID fix
+
+Freeze command and slice IDs use JSON integers, matching panel database IDs. The upload payload and ack route preserve integer IDs; ring pinning converts command IDs to decimal string keys because the ring API retains string keys.
+
 ## Canonical build
 
 The runnable binary was built only as:

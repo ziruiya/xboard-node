@@ -129,7 +129,7 @@ func TestFreezeClientSuccessAndNoPrecommandTraffic(t *testing.T) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/destlog/commands":
 			commands++
-			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: "c1", UserIDs: []int{5}, EntryMappingID: 2, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
+			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 1, UserIDs: []int{5}, EntryMappingID: 2, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
 		case "/api/v2/diagnostics/destlog/slices":
 			slicePosts++
 			var p struct {
@@ -137,7 +137,7 @@ func TestFreezeClientSuccessAndNoPrecommandTraffic(t *testing.T) {
 				Rows   []Row  `json:"rows"`
 			}
 			_ = json.NewDecoder(rq.Body).Decode(&p)
-			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: "s1", ReceivedRows: len(p.Rows), HashOK: p.SHA256 == CanonicalHash(p.Rows)})
+			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 2, ReceivedRows: len(p.Rows), HashOK: p.SHA256 == CanonicalHash(p.Rows)})
 		default:
 			if len(rq.URL.Path) > len("/api/v2/diagnostics/destlog/commands/") {
 				acked++
@@ -165,7 +165,7 @@ func TestFreezeHashMismatchRetriesThenAckFailed(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch {
 		case rq.URL.Path == "/api/v2/diagnostics/destlog/commands":
-			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: "bad", WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
+			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 3, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
 		case rq.URL.Path == "/api/v2/diagnostics/destlog/slices":
 			attempts++
 			_ = json.NewEncoder(w).Encode(SliceReply{HashOK: false})

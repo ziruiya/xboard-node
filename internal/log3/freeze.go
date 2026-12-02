@@ -16,7 +16,7 @@ import (
 )
 
 type FreezeCommand struct {
-	CommandID      string `json:"command_id"`
+	CommandID      int    `json:"command_id"`
 	EventRef       string `json:"event_ref"`
 	EntryMappingID int    `json:"entry_mapping_id"`
 	UserIDs        []int  `json:"user_ids"`
@@ -32,9 +32,9 @@ type FreezePoll struct {
 }
 
 type SliceReply struct {
-	SliceID      string `json:"slice_id"`
-	ReceivedRows int    `json:"received_rows"`
-	HashOK       bool   `json:"hash_ok"`
+	SliceID      int  `json:"slice_id"`
+	ReceivedRows int  `json:"received_rows"`
+	HashOK       bool `json:"hash_ok"`
 }
 
 type FreezeClient struct {
@@ -180,19 +180,20 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) {
 		c.failAck(ctx, cmd, "ring unavailable")
 		return
 	}
-	if err := c.ring.PinSlice(cmd.CommandID, cmd.UserIDs, start, end); err != nil {
+	commandKey := strconv.Itoa(cmd.CommandID)
+	if err := c.ring.PinSlice(commandKey, cmd.UserIDs, start, end); err != nil {
 		c.failAck(ctx, cmd, err.Error())
 		return
 	}
 
 	rows, err := c.ring.ReadSlice(cmd.UserIDs, start, end)
 	if err != nil {
-		c.ring.Unpin(cmd.CommandID)
+		c.ring.Unpin(commandKey)
 		c.failAck(ctx, cmd, err.Error())
 		return
 	}
 	payload := struct {
-		CommandID       string `json:"command_id"`
+		CommandID       int    `json:"command_id"`
 		MachineID       int    `json:"machine_id"`
 		NodeID          int    `json:"node_id"`
 		AgentGeneration int    `json:"agent_generation"`
@@ -212,7 +213,7 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) {
 	for attempt := 0; attempt < 3; attempt++ {
 		status, err := c.do(ctx, http.MethodPost, "/api/v2/diagnostics/destlog/slices", payload, &reply)
 		if err == nil && status >= 200 && status < 300 && reply.HashOK {
-			c.ring.Unpin(cmd.CommandID)
+			c.ring.Unpin(commandKey)
 			payloadAck := map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID}
 			c.ack(ctx, cmd, payloadAck)
 			return
@@ -228,14 +229,14 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) {
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				c.ring.Unpin(cmd.CommandID)
+				c.ring.Unpin(commandKey)
 				c.failAck(ctx, cmd, "context cancelled")
 				return
 			case <-timer.C:
 			}
 		}
 	}
-	c.ring.Unpin(cmd.CommandID)
+	c.ring.Unpin(commandKey)
 	detail := "upload failed"
 	if finalErr != nil {
 		detail = finalErr.Error()
@@ -244,7 +245,7 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) {
 }
 
 func (c *FreezeClient) ack(ctx context.Context, cmd FreezeCommand, payload interface{}) {
-	path := fmt.Sprintf("/api/v2/diagnostics/destlog/commands/%s/ack", url.PathEscape(cmd.CommandID))
+	path := fmt.Sprintf("/api/v2/diagnostics/destlog/commands/%d/ack", cmd.CommandID)
 	status, err := c.do(ctx, http.MethodPost, path, payload, nil)
 	if err != nil {
 		nlog.Core().Warn("destlog ack failed", "command_id", cmd.CommandID, "status", status, "err", err)

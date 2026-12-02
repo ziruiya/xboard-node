@@ -54,7 +54,7 @@ func TestJointRingAndFreezeFlow(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(log3pkg.FreezePoll{})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(log3pkg.FreezePoll{Commands: []log3pkg.FreezeCommand{{CommandID: "joint-cmd", UserIDs: []int{101}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
+			_ = json.NewEncoder(w).Encode(log3pkg.FreezePoll{Commands: []log3pkg.FreezeCommand{{CommandID: 1, UserIDs: []int{101}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
 		case "/api/v2/diagnostics/destlog/slices":
 			uploads++
 			var payload struct {
@@ -65,7 +65,7 @@ func TestJointRingAndFreezeFlow(t *testing.T) {
 				t.Errorf("decode: %v", err)
 			}
 			ok := payload.SHA256 == log3pkg.CanonicalHash(payload.Rows)
-			_ = json.NewEncoder(w).Encode(log3pkg.SliceReply{SliceID: "joint-slice", ReceivedRows: len(payload.Rows), HashOK: ok})
+			_ = json.NewEncoder(w).Encode(log3pkg.SliceReply{SliceID: 1, ReceivedRows: len(payload.Rows), HashOK: ok})
 		default:
 			if bytes.Contains([]byte(rq.URL.Path), []byte("/ack")) {
 				acked++
