@@ -186,6 +186,40 @@ func TestRingAppendFailureLeavesNoRecordAndPreservesByteCount(t *testing.T) {
 	}
 }
 
+func TestRingAppendFailureAccountsForUndeletedTempFile(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.renameFile = func(string, string) error { return errors.New("injected rename failure") }
+	r.removeFile = func(string) error { return errors.New("injected remove failure") }
+	err = r.Append(Row{WindowStartUTC: time.Now().UTC().Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"})
+	if err == nil {
+		t.Fatal("Append unexpectedly succeeded")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var actualBytes int64
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().IsRegular() {
+			actualBytes += info.Size()
+		}
+	}
+	if actualBytes == 0 {
+		t.Fatal("injected cleanup failure did not leave a temp file")
+	}
+	if got := r.DiskBytes(); got != actualBytes {
+		t.Fatalf("byte counter=%d, actual residue=%d", got, actualBytes)
+	}
+}
+
 func TestPinnedRowSurvivesRetentionEviction(t *testing.T) {
 	dir := t.TempDir()
 	r, err := NewRing(dir, 42, "machine-secret")
@@ -328,6 +362,89 @@ func TestPinSliceDoesNotExtendExistingPin(t *testing.T) {
 	}
 	if r.pinSpecs[key].users[2] {
 		t.Fatal("duplicate pin changed the first pin's user set")
+	}
+}
+
+func TestPinSliceExistingLivePinBypassesRetentionGuard(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UTC().Add(-Retention - time.Hour).Truncate(time.Hour)
+	end := start.Add(time.Hour)
+	key := r.pinKey("existing-old", start, end)
+	until := time.Now().UTC().Add(PinTTL)
+	r.pins[key] = until
+	r.pinSpecs[key] = &pinSpec{
+		commandID: "existing-old", start: start, end: end,
+		users: map[int]bool{1: true}, until: until, payload: []byte("persisted"),
+	}
+	r.mu.Lock()
+	err = r.savePinsLocked()
+	r.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.PinSlice("existing-old", []int{2}, start, end); err != nil {
+		t.Fatalf("live existing pin was rejected past retention: %v", err)
+	}
+	if got := r.pinSpecs[key].until; !got.Equal(until) {
+		t.Fatalf("existing pin expiry changed: got=%s want=%s", got, until)
+	}
+	if _, ok := r.PinPayload("existing-old", start, end); !ok {
+		t.Fatal("existing persisted payload was lost during idempotent re-pin")
+	}
+	if err := r.PinSlice("fresh-old", []int{1}, start, end); err == nil {
+		t.Fatal("fresh pin past retention boundary was accepted")
+	}
+}
+
+func TestEvictionResyncCountsLivePinStateAndPayload(t *testing.T) {
+	dir := t.TempDir()
+	r, err := NewRing(dir, 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := HourStart(time.Now())
+	if err := r.PinSlice("live-pin", []int{1}, start, start.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("persisted-freeze-payload"), 128)
+	if _, err := r.StorePinPayload("live-pin", start, start.Add(time.Hour), payload); err != nil {
+		t.Fatal(err)
+	}
+	pinPath := filepath.Join(dir, pinStateFilename)
+	stale := time.Now().Add(-Retention - time.Hour)
+	if err := os.Chtimes(pinPath, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Evict(time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(pinPath)
+	if err != nil {
+		t.Fatalf("live pin state was evicted: %v", err)
+	}
+	gotPayload, ok := r.PinPayload("live-pin", start, start.Add(time.Hour))
+	if !ok || !bytes.Equal(gotPayload, payload) {
+		t.Fatal("persisted payload was lost during eviction resync")
+	}
+	var actualBytes int64
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		entryInfo, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entryInfo.Mode().IsRegular() {
+			actualBytes += entryInfo.Size()
+		}
+	}
+	if info.Size() == 0 || r.DiskBytes() != actualBytes {
+		t.Fatalf("resynced bytes=%d directory bytes=%d pin state bytes=%d", r.DiskBytes(), actualBytes, info.Size())
 	}
 }
 
@@ -1115,132 +1232,43 @@ func TestAggregatorBudgetCapFoldsStatsAndOverflow(t *testing.T) {
 	}
 }
 
-func TestAggregatorFlushInFlightBudgetAndRetryOverflowUnion(t *testing.T) {
+func TestAggregatorFoldedHashLogDeduplicatesAndSurvivesFlushRetry(t *testing.T) {
 	dir := t.TempDir()
-	h := HourStart(time.Now())
-	probe := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, DestDomain: "top-000.example", FactSource: "requested_domain", EvidenceQuality: 1}
-	encoded, err := json.Marshal(probe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frameSize := int64(len(encoded) + 12 + 16)
-	fillerSize := Capacity - frameSize - frameSize/2
-	fillerName := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", h.Unix(), 1, 1, time.Now().UnixNano())
-	if err := os.WriteFile(filepath.Join(dir, fillerName), []byte{}, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Truncate(filepath.Join(dir, fillerName), fillerSize); err != nil {
-		t.Fatal(err)
-	}
 	r, err := NewRing(dir, 1, "token")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.PinSlice("overflow-retry", []int{1}, h, h.Add(time.Hour)); err != nil {
-		t.Fatal(err)
-	}
-
 	a := NewAggregator(r, 1, 1)
+	h := HourStart(time.Now())
 	g := groupKey{Node: 1, User: 1, Hour: h.Format(time.RFC3339), AgentGeneration: 1}
-	for i := 0; i < TopK+1; i++ {
-		domain := fmt.Sprintf("top-%03d.example", i)
-		k := key{Node: 1, User: 1, Hour: h, Domain: domain, Fact: "requested_domain", AgentGeneration: 1}
-		a.rows[k] = &Row{
-			WindowStartUTC: g.Hour, NodeID: 1, UserID: 1, AgentGeneration: 1,
-			DestDomain: domain, FactSource: "requested_domain", EvidenceQuality: 1,
-		}
+	a.memoryBytes = MemoryBudget
+	for _, domain := range []string{"logged-a.example", "logged-a.example", "logged-b.example"} {
+		a.Record(Observation{Window: h, UserID: 1, DestDomain: domain, FactSource: "requested_domain"})
 	}
-	foldedCount := MemoryBudget/rowMemoryCost - len(a.rows) - 1
-	a.foldedKeys[g] = make(map[key]struct{}, foldedCount)
-	firstFolded := key{Node: 1, User: 1, Hour: h, Domain: "budget-start.example", Fact: "requested_domain", AgentGeneration: 1}
-	a.foldedKeys[g][firstFolded] = struct{}{}
-	for i := 0; len(a.foldedKeys[g]) < foldedCount; i++ {
-		k := key{Node: 1, User: 1, Hour: h, Domain: fmt.Sprintf("budget-seed-%05d.example", i), Fact: "requested_domain", AgentGeneration: 1}
-		a.foldedKeys[g][k] = struct{}{}
+	if len(a.foldedKeys[g]) != 0 || len(a.foldedLogGroups) != 1 {
+		t.Fatalf("folded keys should be disk-backed at the memory cap: set=%d logs=%d", len(a.foldedKeys[g]), len(a.foldedLogGroups))
 	}
-	a.overflowRows[g] = &Row{
-		WindowStartUTC: g.Hour, NodeID: 1, UserID: 1, AgentGeneration: 1,
-		EvidenceQuality: 1, Overflow: true, OmittedCount: int64(foldedCount),
-	}
-	a.memoryBytes = (len(a.rows) + len(a.foldedKeys[g]) + 1) * rowMemoryCost
-	if a.memoryBytes != MemoryBudget {
-		t.Fatalf("initial memory charge=%d want budget=%d", a.memoryBytes, MemoryBudget)
-	}
-
-	r.mu.Lock()
-	flushDone := make(chan error, 1)
-	go func() { flushDone <- a.Flush() }()
-	deadline := time.Now().Add(time.Second)
-	for {
-		a.mu.Lock()
-		snapshotTaken := len(a.rows) == 0 && len(a.overflowRows) == 0
-		charged := a.memoryBytes
-		a.mu.Unlock()
-		if snapshotTaken {
-			if charged != MemoryBudget {
-				t.Fatalf("snapshot reset or changed charges: got=%d want=%d", charged, MemoryBudget)
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			r.mu.Unlock()
-			t.Fatal("Flush did not take its snapshot")
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	a.Record(Observation{
-		Window: h, UserID: 1, DestDomain: "concurrent-budget.example",
-		FactSource: "requested_domain", EvidenceQuality: 0,
-	})
-	a.mu.Lock()
-	if len(a.rows) != 0 || a.overflowRows[g] != nil || a.unregisteredOmitted[g] != 1 {
-		a.mu.Unlock()
-		r.mu.Unlock()
-		t.Fatal("new key was not recorded as unregistered while snapshot charges were at the cap")
-	}
-	if a.memoryBytes != MemoryBudget {
-		got := a.memoryBytes
-		a.mu.Unlock()
-		r.mu.Unlock()
-		t.Fatalf("concurrent fold charge=%d, want hard cap %d", got, MemoryBudget)
-	}
-	if len(a.foldedKeys[g]) != 0 || a.unregisteredOmitted[g] != 1 {
-		a.mu.Unlock()
-		r.mu.Unlock()
-		t.Fatalf("folded-set hard cap/count mismatch: folded=%d unregistered=%d", len(a.foldedKeys[g]), a.unregisteredOmitted[g])
-	}
-	a.mu.Unlock()
-	r.mu.Unlock()
-
-	if err := <-flushDone; !errors.Is(err, ErrRingFull) {
-		t.Fatalf("first flush error=%v want ErrRingFull", err)
-	}
-	a.mu.Lock()
-	if got := a.memoryBytes; got > MemoryBudget {
-		a.mu.Unlock()
-		t.Fatalf("charge after retry re-merge=%d exceeds hard cap %d", got, MemoryBudget)
-	}
-	wantRetryOmitted := int64(len(a.foldedKeys[g])) + a.unregisteredOmitted[g]
-	if got := a.overflowRows[g].OmittedCount; got != wantRetryOmitted {
-		a.mu.Unlock()
-		t.Fatalf("retry omitted_count=%d want exact folded+unregistered count %d", got, wantRetryOmitted)
-	}
-	if got := a.overflowRows[g].EvidenceQuality; got != 1 {
-		a.mu.Unlock()
-		t.Fatalf("retry evidence quality=%d want retained accumulator quality 1", got)
-	}
-	a.mu.Unlock()
-
-	if err := r.Unpin("overflow-retry"); err != nil {
+	logPath := filepath.Join(dir, foldedLogName(g))
+	info, err := os.Stat(logPath)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(dir, fillerName)); err != nil {
-		t.Fatal(err)
+	if info.Size() != 3*foldedHashSize || r.DiskBytes() != info.Size() {
+		t.Fatalf("folded log/accounting: size=%d ring bytes=%d", info.Size(), r.DiskBytes())
 	}
-	r.mu.Lock()
-	r.currentBytes -= fillerSize
-	r.mu.Unlock()
+
+	r.renameFile = func(string, string) error { return errors.New("injected append rename failure") }
+	if err := a.Flush(); err == nil {
+		t.Fatal("Flush unexpectedly succeeded with injected append failure")
+	}
+	if got, err := os.Stat(logPath); err != nil || got.Size() != 3*foldedHashSize {
+		t.Fatalf("failed Flush did not preserve the folded log: stat=%v err=%v", got, err)
+	}
+	if len(a.foldedLogGroups) != 1 {
+		t.Fatal("failed Flush did not retain the log group for retry")
+	}
+
+	r.renameFile = nil
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -1248,19 +1276,14 @@ func TestAggregatorFlushInFlightBudgetAndRetryOverflowUnion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var overflow *Row
-	for i := range rows {
-		if rows[i].Overflow {
-			overflow = &rows[i]
-			break
-		}
+	if len(rows) != 1 || !rows[0].Overflow || rows[0].OmittedCount != 2 {
+		t.Fatalf("retry overflow=%+v, want exactly 2 distinct folded keys", rows)
 	}
-	wantOmitted := wantRetryOmitted
-	if overflow == nil || overflow.OmittedCount != wantOmitted || overflow.EvidenceQuality != 1 {
-		t.Fatalf("retried overflow=%+v, want omitted_count=%d and retained quality=1", overflow, wantOmitted)
+	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("successful overflow append did not remove folded log: %v", err)
 	}
-	if a.memoryBytes != 0 {
-		t.Fatalf("memory charge after successful appends=%d, want 0", a.memoryBytes)
+	if got := r.DiskBytes(); got <= 0 {
+		t.Fatalf("ring byte accounting lost the appended overflow row: %d", got)
 	}
 }
 

@@ -28,6 +28,8 @@ const (
 	MemoryBudget    = 8 << 20
 	overflowReserve = MemoryBudget / 4
 	rowMemoryCost   = 512
+	foldedHashSize  = 16
+	foldedLogLimit  = 1_000_000
 )
 
 var ErrRingFull = errors.New("log3 ring is full")
@@ -142,15 +144,18 @@ type frame struct {
 }
 
 type Ring struct {
-	mu           sync.Mutex
-	dir          string
-	key          [32]byte
-	pins         map[string]time.Time
-	pinSpecs     map[string]*pinSpec
-	disabled     bool
-	appendCount  uint64
-	currentBytes int64
-	dropped      uint64
+	mu              sync.Mutex
+	dir             string
+	key             [32]byte
+	pins            map[string]time.Time
+	pinSpecs        map[string]*pinSpec
+	disabled        bool
+	appendCount     uint64
+	currentBytes    int64
+	dropped         uint64
+	accountingReady bool
+	removeFile      func(string) error
+	renameFile      func(string, string) error
 }
 
 type pinSpec struct {
@@ -195,18 +200,15 @@ func NewRing(dir string, machineID int, token string) (*Ring, error) {
 		return nil, err
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || isPinStateFile(entry.Name()) {
+		if entry.IsDir() {
 			continue
 		}
-		if info, err := entry.Info(); err == nil {
+		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
 			r.currentBytes += info.Size()
 		}
 	}
+	r.accountingReady = true
 	return r, nil
-}
-
-func isPinStateFile(name string) bool {
-	return name == pinStateFilename || strings.HasPrefix(name, ".pins-")
 }
 
 func DisabledRing() *Ring {
@@ -214,6 +216,20 @@ func DisabledRing() *Ring {
 }
 
 func (r *Ring) Dir() string { return r.dir }
+
+func (r *Ring) remove(path string) error {
+	if r.removeFile != nil {
+		return r.removeFile(path)
+	}
+	return os.Remove(path)
+}
+
+func (r *Ring) rename(oldPath, newPath string) error {
+	if r.renameFile != nil {
+		return r.renameFile(oldPath, newPath)
+	}
+	return os.Rename(oldPath, newPath)
+}
 
 func (r *Ring) Append(row Row) error {
 	if r.disabled {
@@ -259,8 +275,13 @@ func (r *Ring) Append(row Row) error {
 			tmp = nil
 		}
 		if removeTemp {
-			if err := os.Remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := r.remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
 				cleanupErr = errors.Join(cleanupErr, err)
+				if info, statErr := os.Stat(tmpName); statErr == nil && info.Mode().IsRegular() {
+					r.currentBytes += info.Size()
+				} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+					cleanupErr = errors.Join(cleanupErr, statErr)
+				}
 			}
 			removeTemp = false
 		}
@@ -289,12 +310,170 @@ func (r *Ring) Append(row Row) error {
 		return fail(err)
 	}
 	tmp = nil
-	if err := os.Rename(tmpName, filepath.Join(r.dir, name)); err != nil {
+	if err := r.rename(tmpName, filepath.Join(r.dir, name)); err != nil {
 		return fail(err)
 	}
 	removeTemp = false
 	r.currentBytes += actualSize
 	r.appendCount++
+	return nil
+}
+
+func canonicalHash16(v interface{}) [foldedHashSize]byte {
+	b, _ := json.Marshal(v)
+	sum := sha256.Sum256(b)
+	var out [foldedHashSize]byte
+	copy(out[:], sum[:foldedHashSize])
+	return out
+}
+
+func foldedLogName(g groupKey) string {
+	sum := canonicalHash16(g)
+	return ".folded-" + hex.EncodeToString(sum[:]) + ".log"
+}
+
+func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	path := filepath.Join(r.dir, foldedLogName(g))
+	info, err := os.Stat(path)
+	size := int64(0)
+	if err == nil {
+		size = info.Size()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if size/foldedHashSize >= foldedLogLimit {
+		return false, nil
+	}
+	if r.currentBytes+foldedHashSize > Capacity {
+		if err := r.evictForAppendLocked(time.Now().UTC(), foldedHashSize); err != nil {
+			return false, err
+		}
+		if r.currentBytes+foldedHashSize > Capacity {
+			return false, ErrRingFull
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return false, err
+	}
+	n, writeErr := f.Write(hash[:])
+	closeErr := f.Close()
+	if n > 0 {
+		if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() {
+			r.currentBytes += info.Size() - size
+		}
+	}
+	if writeErr != nil || n != len(hash) || closeErr != nil {
+		return false, errors.Join(writeErr, closeErr, func() error {
+			if n != len(hash) {
+				return io.ErrShortWrite
+			}
+			return nil
+		}())
+	}
+	return true, nil
+}
+
+func (r *Ring) foldedLogSize(g groupKey) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info, err := os.Stat(filepath.Join(r.dir, foldedLogName(g)))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("folded-key log is not a regular file")
+	}
+	return info.Size(), nil
+}
+
+func (r *Ring) readFoldedHashes(g groupKey, size int64) (map[[foldedHashSize]byte]struct{}, error) {
+	hashes := make(map[[foldedHashSize]byte]struct{})
+	if size <= 0 {
+		return hashes, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	f, err := os.Open(filepath.Join(r.dir, foldedLogName(g)))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	entries := size / foldedHashSize
+	var hash [foldedHashSize]byte
+	for i := int64(0); i < entries; i++ {
+		if _, err := io.ReadFull(f, hash[:]); err != nil {
+			return nil, err
+		}
+		hashes[hash] = struct{}{}
+	}
+	return hashes, nil
+}
+
+func (r *Ring) consumeFoldedLog(g groupKey, consumed int64) error {
+	if consumed <= 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	path := filepath.Join(r.dir, foldedLogName(g))
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	oldSize := info.Size()
+	if consumed >= oldSize {
+		if err := r.remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		r.currentBytes -= oldSize
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 32*1024)
+	for readOffset, writeOffset := consumed, int64(0); readOffset < oldSize; {
+		n, readErr := f.ReadAt(buf, readOffset)
+		if n > 0 {
+			if _, err := f.WriteAt(buf[:n], writeOffset); err != nil {
+				_ = f.Close()
+				return err
+			}
+			readOffset += int64(n)
+			writeOffset += int64(n)
+		}
+		if readErr != nil {
+			_ = f.Close()
+			if !errors.Is(readErr, io.EOF) {
+				return readErr
+			}
+			break
+		}
+	}
+	if err := f.Truncate(oldSize - consumed); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if updated, err := os.Stat(path); err == nil && updated.Mode().IsRegular() {
+		r.currentBytes += updated.Size() - oldSize
+	}
 	return nil
 }
 
@@ -329,11 +508,11 @@ func (r *Ring) evictForAppendLocked(now time.Time, needed int64) error {
 	items := make([]item, 0, len(entries))
 	var scannedBytes int64
 	for _, e := range entries {
-		if e.IsDir() || isPinStateFile(e.Name()) {
+		if e.IsDir() {
 			continue
 		}
 		st, err := e.Info()
-		if err != nil {
+		if err != nil || !st.Mode().IsRegular() {
 			continue
 		}
 		scannedBytes += st.Size()
@@ -359,7 +538,7 @@ func (r *Ring) evictForAppendLocked(now time.Time, needed int64) error {
 		if r.currentBytes+needed > Capacity {
 			remove = true
 		}
-		if remove && r.isPinnedLocked(it.name) {
+		if remove && r.nonEvictableLocked(it.name) {
 			remove = false
 		}
 		if remove {
@@ -369,6 +548,16 @@ func (r *Ring) evictForAppendLocked(now time.Time, needed int64) error {
 		}
 	}
 	return nil
+}
+
+func (r *Ring) nonEvictableLocked(name string) bool {
+	if name == pinStateFilename && len(r.pinSpecs) > 0 {
+		return true
+	}
+	if strings.HasPrefix(name, ".folded-") && strings.HasSuffix(name, ".log") {
+		return true
+	}
+	return r.isPinnedLocked(name)
 }
 
 func (r *Ring) isPinnedLocked(name string) bool {
@@ -437,16 +626,18 @@ func (r *Ring) Pin(commandID, userSetKey string, start, end time.Time) error {
 func (r *Ring) PinSlice(commandID string, userIDs []int, start, end time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	key := r.pinKey(commandID, start, end)
+	if until, exists := r.pins[key]; exists && time.Now().UTC().Before(until) {
+		return nil
+	}
 	// Coverage invariant: a pin cannot promise data older than Retention; its
 	// protection lasts at most PinTTL, while isPinnedLocked conservatively uses
 	// Retention+PinTTL file mtime for records that cannot be decrypted.
 	if start.Before(time.Now().UTC().Add(-Retention)) {
 		return fmt.Errorf("slice window starts before ring retention coverage")
 	}
-	key := r.pinKey(commandID, start, end)
-	if _, exists := r.pinSpecs[key]; exists {
-		return nil
-	}
+	oldUntil, hadPin := r.pins[key]
+	oldSpec := r.pinSpecs[key]
 	until := time.Now().UTC().Add(PinTTL)
 	r.pins[key] = until
 	users := make(map[int]bool, len(userIDs))
@@ -455,8 +646,13 @@ func (r *Ring) PinSlice(commandID string, userIDs []int, start, end time.Time) e
 	}
 	r.pinSpecs[key] = &pinSpec{commandID: commandID, start: start, end: end, users: users, until: until}
 	if err := r.savePinsLocked(); err != nil {
-		delete(r.pins, key)
-		delete(r.pinSpecs, key)
+		if hadPin {
+			r.pins[key] = oldUntil
+			r.pinSpecs[key] = oldSpec
+		} else {
+			delete(r.pins, key)
+			delete(r.pinSpecs, key)
+		}
 		return err
 	}
 	return nil
@@ -642,8 +838,18 @@ func (r *Ring) savePinsLocked() error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("close persisted log3 pins: %w", err)
 	}
-	if err := os.Rename(tmpName, filepath.Join(r.dir, pinStateFilename)); err != nil {
+	pinPath := filepath.Join(r.dir, pinStateFilename)
+	oldSize := int64(0)
+	if info, err := os.Stat(pinPath); err == nil && info.Mode().IsRegular() {
+		oldSize = info.Size()
+	}
+	if err := r.rename(tmpName, pinPath); err != nil {
 		return fmt.Errorf("replace persisted log3 pins: %w", err)
+	}
+	if r.accountingReady {
+		if info, err := os.Stat(pinPath); err == nil && info.Mode().IsRegular() {
+			r.currentBytes += info.Size() - oldSize
+		}
 	}
 	return nil
 }
@@ -794,12 +1000,14 @@ type groupKey struct {
 }
 
 type Aggregator struct {
-	mu                  sync.Mutex
-	ring                *Ring
-	rows                map[key]*Row
-	overflowRows        map[groupKey]*Row
-	foldedKeys          map[groupKey]map[key]struct{}
-	unregisteredOmitted map[groupKey]int64
+	mu              sync.Mutex
+	flushMu         sync.Mutex
+	ring            *Ring
+	rows            map[key]*Row
+	overflowRows    map[groupKey]*Row
+	foldedKeys      map[groupKey]map[key]struct{}
+	foldedLogGroups map[groupKey]struct{}
+	recordErr       error
 	// Every stored row, overflow accumulator, and folded key is charged exactly once
 	// from Record until its successful Append or final drop.
 	memoryBytes     int
@@ -810,7 +1018,7 @@ type Aggregator struct {
 func NewAggregator(ring *Ring, nodeID, agentGeneration int) *Aggregator {
 	return &Aggregator{
 		ring: ring, rows: make(map[key]*Row), overflowRows: make(map[groupKey]*Row),
-		foldedKeys: make(map[groupKey]map[key]struct{}), unregisteredOmitted: make(map[groupKey]int64),
+		foldedKeys: make(map[groupKey]map[key]struct{}), foldedLogGroups: make(map[groupKey]struct{}),
 		nodeID: nodeID, agentGeneration: agentGeneration,
 	}
 }
@@ -896,13 +1104,18 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
 			folded[k] = struct{}{}
 			a.memoryBytes += rowMemoryCost
 		} else {
-			a.unregisteredOmitted[g]++
+			appended, err := a.ring.appendFoldedHash(g, canonicalHash16(k))
+			if err != nil {
+				a.recordErr = errors.Join(a.recordErr, fmt.Errorf("append folded-key hash: %w", err))
+			} else if appended {
+				a.foldedLogGroups[g] = struct{}{}
+			}
 		}
 	}
 	if o == nil {
 		return
 	}
-	o.OmittedCount = int64(len(folded)) + a.unregisteredOmitted[g]
+	o.OmittedCount = int64(len(folded))
 	if obs.EvidenceQuality < o.EvidenceQuality {
 		o.EvidenceQuality = obs.EvidenceQuality
 	}
@@ -930,15 +1143,36 @@ func (a *Aggregator) Established(obs Observation) {
 }
 
 func (a *Aggregator) Flush() error {
+	a.flushMu.Lock()
+	defer a.flushMu.Unlock()
+
 	a.mu.Lock()
+	groupsWithLogs := make(map[groupKey]int64, len(a.foldedLogGroups))
+	logHashes := make(map[groupKey]map[[foldedHashSize]byte]struct{}, len(a.foldedLogGroups))
+	for g := range a.foldedLogGroups {
+		size, err := a.ring.foldedLogSize(g)
+		if err != nil {
+			a.mu.Unlock()
+			return fmt.Errorf("stat folded-key log: %w", err)
+		}
+		hashes, err := a.ring.readFoldedHashes(g, size)
+		if err != nil {
+			a.mu.Unlock()
+			return fmt.Errorf("read folded-key log: %w", err)
+		}
+		groupsWithLogs[g] = size
+		logHashes[g] = hashes
+	}
 	rows := a.rows
 	overflowRows := a.overflowRows
 	foldedKeys := a.foldedKeys
-	unregisteredOmitted := a.unregisteredOmitted
+	foldedLogGroups := a.foldedLogGroups
+	recordErr := a.recordErr
 	a.rows = make(map[key]*Row)
 	a.overflowRows = make(map[groupKey]*Row)
 	a.foldedKeys = make(map[groupKey]map[key]struct{})
-	a.unregisteredOmitted = make(map[groupKey]int64)
+	a.foldedLogGroups = make(map[groupKey]struct{})
+	a.recordErr = nil
 	a.mu.Unlock()
 
 	groups := make(map[groupKey][]*Row)
@@ -954,17 +1188,22 @@ func (a *Aggregator) Flush() error {
 			groups[g] = nil
 		}
 	}
-	for g := range unregisteredOmitted {
+	for g := range foldedKeys {
+		if _, ok := groups[g]; !ok {
+			groups[g] = nil
+		}
+	}
+	for g := range foldedLogGroups {
 		if _, ok := groups[g]; !ok {
 			groups[g] = nil
 		}
 	}
 	type appendItem struct {
-		row               Row
-		retryRows         []*Row
-		retryOverflow     *Row
-		retryFoldedKeys   map[key]struct{}
-		retryUnregistered int64
+		row             Row
+		retryRows       []*Row
+		retryOverflow   *Row
+		retryFoldedKeys map[key]struct{}
+		foldedLogBytes  int64
 	}
 	var appends []appendItem
 	for g, rs := range groups {
@@ -979,7 +1218,7 @@ func (a *Aggregator) Flush() error {
 			appends = append(appends, appendItem{row: *r, retryRows: []*Row{r}})
 		}
 		budgetOverflow := overflowRows[g]
-		if len(omittedRows) > 0 || budgetOverflow != nil || len(foldedKeys[g]) > 0 || unregisteredOmitted[g] > 0 {
+		if len(omittedRows) > 0 || budgetOverflow != nil || len(foldedKeys[g]) > 0 || groupsWithLogs[g] > 0 {
 			base := (*Row)(nil)
 			if len(kept) > 0 {
 				base = kept[0]
@@ -1017,27 +1256,32 @@ func (a *Aggregator) Flush() error {
 				o.BytesUp += budgetOverflow.BytesUp
 				o.BytesDown += budgetOverflow.BytesDown
 			}
-			omittedKeys := make(map[key]struct{}, len(omittedRows)+len(foldedKeys[g]))
+			omittedHashes := make(map[[foldedHashSize]byte]struct{}, len(omittedRows)+len(foldedKeys[g]))
 			for foldedKey := range foldedKeys[g] {
-				omittedKeys[foldedKey] = struct{}{}
+				omittedHashes[canonicalHash16(foldedKey)] = struct{}{}
 			}
 			for _, row := range omittedRows {
-				omittedKeys[key{
+				omittedKey := key{
 					Node: row.NodeID, User: row.UserID, Hour: mustParseHour(row.WindowStartUTC),
 					Domain: row.DestDomain, IP: row.DestIP, Port: row.DestPort, Fact: row.FactSource,
 					Entry: row.EntryMappingID, EntryVer: row.EntryMappingVer, AgentGeneration: row.AgentGeneration,
-				}] = struct{}{}
+				}
+				omittedHashes[canonicalHash16(omittedKey)] = struct{}{}
 			}
-			o.OmittedCount = int64(len(omittedKeys)) + unregisteredOmitted[g]
+			for hash := range logHashes[g] {
+				omittedHashes[hash] = struct{}{}
+			}
+			o.OmittedCount = int64(len(omittedHashes))
 			appends = append(appends, appendItem{
 				row: o, retryRows: omittedRows, retryOverflow: budgetOverflow,
-				retryFoldedKeys: foldedKeys[g], retryUnregistered: unregisteredOmitted[g],
+				retryFoldedKeys: foldedKeys[g], foldedLogBytes: groupsWithLogs[g],
 			})
 		}
 	}
 	for i, item := range appends {
 		if err := a.ring.Append(item.row); err != nil {
 			a.mu.Lock()
+			a.recordErr = errors.Join(a.recordErr, recordErr)
 			for _, pending := range appends[i:] {
 				for _, row := range pending.retryRows {
 					a.mergeRowLocked(row)
@@ -1067,18 +1311,15 @@ func (a *Aggregator) Flush() error {
 							}
 						}
 					}
-					a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g])) + a.unregisteredOmitted[g]
+					a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g]))
 				}
-				if pending.retryUnregistered > 0 {
+				if pending.foldedLogBytes > 0 {
 					g := groupKey{
 						Node: pending.row.NodeID, User: pending.row.UserID, Hour: pending.row.WindowStartUTC,
 						EntryMappingID: pending.row.EntryMappingID, EntryMappingVer: pending.row.EntryMappingVer,
 						AgentGeneration: pending.row.AgentGeneration,
 					}
-					a.unregisteredOmitted[g] += pending.retryUnregistered
-					if o := a.overflowRows[g]; o != nil {
-						o.OmittedCount = int64(len(a.foldedKeys[g])) + a.unregisteredOmitted[g]
-					}
+					a.foldedLogGroups[g] = struct{}{}
 				}
 			}
 			a.mu.Unlock()
@@ -1091,8 +1332,18 @@ func (a *Aggregator) Flush() error {
 		}
 		a.memoryBytes -= charges * rowMemoryCost
 		a.mu.Unlock()
+		if item.foldedLogBytes > 0 {
+			g := groupKey{
+				Node: item.row.NodeID, User: item.row.UserID, Hour: item.row.WindowStartUTC,
+				EntryMappingID: item.row.EntryMappingID, EntryMappingVer: item.row.EntryMappingVer,
+				AgentGeneration: item.row.AgentGeneration,
+			}
+			if err := a.ring.consumeFoldedLog(g, item.foldedLogBytes); err != nil {
+				return fmt.Errorf("consume flushed folded-key log: %w", err)
+			}
+		}
 	}
-	return nil
+	return recordErr
 }
 
 func (a *Aggregator) mergeRowLocked(row *Row) {
@@ -1120,14 +1371,19 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 	if _, exists := folded[k]; exists {
 		if o != nil {
 			addRowStats(o, row)
-			o.OmittedCount = int64(len(folded)) + a.unregisteredOmitted[g]
+			o.OmittedCount = int64(len(folded))
 		}
 		a.memoryBytes -= rowMemoryCost
 		return
 	}
 	if o == nil {
 		if a.memoryBytes+rowMemoryCost > MemoryBudget {
-			a.unregisteredOmitted[g]++
+			appended, err := a.ring.appendFoldedHash(g, canonicalHash16(k))
+			if err != nil {
+				a.recordErr = errors.Join(a.recordErr, fmt.Errorf("append folded-key hash during retry: %w", err))
+			} else if appended {
+				a.foldedLogGroups[g] = struct{}{}
+			}
 			a.memoryBytes -= rowMemoryCost
 			return
 		}
@@ -1146,11 +1402,16 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 		}
 		folded[k] = struct{}{}
 	} else {
-		a.unregisteredOmitted[g]++
+		appended, err := a.ring.appendFoldedHash(g, canonicalHash16(k))
+		if err != nil {
+			a.recordErr = errors.Join(a.recordErr, fmt.Errorf("append folded-key hash during retry: %w", err))
+		} else if appended {
+			a.foldedLogGroups[g] = struct{}{}
+		}
 		a.memoryBytes -= rowMemoryCost
 	}
 	addRowStats(o, row)
-	o.OmittedCount = int64(len(folded)) + a.unregisteredOmitted[g]
+	o.OmittedCount = int64(len(folded))
 }
 
 func mustParseHour(s string) time.Time {
