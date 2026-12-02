@@ -168,30 +168,31 @@ type forensicSessionState struct {
 func forensicSketchCharge() int {
 	return int(unsafe.Sizeof(forensicUserWindow{})) +
 		int(unsafe.Sizeof(SpaceSaving{})) +
-		SpaceSavingCapacity*int(unsafe.Sizeof(ssCounter{})) +
-		forensicMapEntryCharge
+		SpaceSavingCapacity*int(unsafe.Sizeof(ssCounter{}))
 }
 
 func forensicCountsCharge() int {
-	return int(unsafe.Sizeof(forensicCountsOnlyUser{})) + forensicMapEntryCharge
+	return int(unsafe.Sizeof(forensicCountsOnlyUser{}))
 }
 
 func forensicSessionCharge() int {
-	return int(unsafe.Sizeof(forensicSessionState{})) + forensicMapEntryCharge
+	return int(unsafe.Sizeof(forensicSessionState{}))
 }
 
 func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 	if c.forensicSessions == nil {
-		if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionMapBaseCharge) {
+		table := newSessionOpenTable[*forensicSessionState](8)
+		charge := table.Cost()
+		if !agentForensicBudget.reserve(forensicSessionClass, charge) {
 			return nil
 		}
-		c.forensicSessionMapCharge = forensicSessionMapBaseCharge
+		c.forensicSessionMapCharge = charge
 		c.forensicSessionCapacity = 8
-		c.forensicSessions = make(map[*Session]*forensicSessionState, c.forensicSessionCapacity)
-		agentForensicBudget.commit(forensicSessionClass, forensicSessionMapBaseCharge)
+		c.forensicSessions = newSessionOpenTable[*forensicSessionState](c.forensicSessionCapacity)
+		agentForensicBudget.commit(forensicSessionClass, charge)
 	}
 	if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
-		if len(c.forensicSessions) == 0 {
+		if c.forensicSessions.Len() == 0 {
 			agentForensicBudget.release(forensicSessionClass, c.forensicSessionMapCharge)
 			c.forensicSessionMapCharge = 0
 			c.forensicSessions = nil
@@ -199,17 +200,17 @@ func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 		return nil
 	}
 	state := new(forensicSessionState)
-	c.forensicSessions[s] = state
+	c.forensicSessions.Set(s, state)
 	c.forensicSessionEntryCharge += forensicSessionCharge()
 	agentForensicBudget.commit(forensicSessionClass, forensicSessionCharge())
 	return state
 }
 
 func (c *Collector) releaseForensicSession(s *Session) {
-	if _, ok := c.forensicSessions[s]; !ok {
+	if _, ok := c.forensicSessions.Get(s); !ok {
 		return
 	}
-	delete(c.forensicSessions, s)
+	c.forensicSessions.Delete(s)
 }
 
 func (c *Collector) releaseForensicSessions() {
@@ -234,7 +235,7 @@ func (c *Collector) releaseForensicSessionLedger() {
 }
 
 func (c *Collector) reserveForensicSessionLedger() {
-	if len(c.forensicSessions) == 0 {
+	if c.forensicSessions == nil || c.forensicSessions.Len() == 0 {
 		return
 	}
 	// live sessions inherited across rollover remain charged; no reserve
@@ -244,7 +245,10 @@ func (c *Collector) reserveForensicSessionLedger() {
 // compactForensicSessions executes capacity ownership migration at rollover:
 // reserve next capacity, copy live objects, then release old ownership.
 func (c *Collector) compactForensicSessions() bool {
-	live := len(c.forensicSessions)
+	if c.forensicSessions == nil {
+		return true
+	}
+	live := c.forensicSessions.Len()
 	floor := 8
 	if c.forensicSessionCapacity <= live || c.forensicSessionCapacity <= max(8, 2*live) {
 		return true
@@ -256,7 +260,7 @@ func (c *Collector) compactForensicSessions() bool {
 	oldCharge := c.forensicSessionMapCharge
 	oldEntryCharge := c.forensicSessionEntryCharge
 	newEntryCharge := live * forensicSessionCharge()
-	newCharge := forensicSessionMapBaseCharge
+	newCharge := newSessionOpenTable[*forensicSessionState](next).Cost()
 	if !agentForensicBudget.reserve(forensicSessionClass, newCharge) {
 		return false
 	}
@@ -269,10 +273,7 @@ func (c *Collector) compactForensicSessions() bool {
 		}
 		agentForensicBudget.commit(forensicSessionClass, newEntryCharge)
 	}
-	migrated := make(map[*Session]*forensicSessionState, next)
-	for s, state := range c.forensicSessions {
-		migrated[s] = state
-	}
+	migrated := c.forensicSessions.Repack(next)
 	c.forensicSessions = migrated
 	c.forensicSessionCapacity = next
 	agentForensicBudget.release(forensicSessionClass, oldCharge)
@@ -430,15 +431,17 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 	if c.forensicUntrackedDegraded {
 		return nil, c.ensureCountsOnlyStorage(id)
 	}
-	if _, degraded := c.forensicOverflowUsers[id]; degraded {
-		return nil, c.ensureCountsOnlyUser(id)
+	if c.forensicOverflowUsers != nil {
+		if _, degraded := c.forensicOverflowUsers.Get(id); degraded {
+			return nil, c.ensureCountsOnlyUser(id)
+		}
 	}
-	u := c.forensicUsers[id]
+	u, _ := c.forensicUsers.Get(id)
 	if u != nil {
 		return u, nil
 	}
 	if c.forensicCounts != nil {
-		if counts := c.forensicCounts[id]; counts != nil {
+		if counts, exists := c.forensicCounts.Get(id); exists && counts != nil {
 			return nil, counts
 		}
 	}
@@ -447,17 +450,17 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 	if c.forensicUntrackedDegraded {
 		return nil, c.ensureCountsOnlyUser(id)
 	}
-	if len(c.forensicUsers) < MaxForensicUsers &&
+	if (c.forensicUsers == nil || c.forensicUsers.Len() < MaxForensicUsers) &&
 		agentForensicBudget.reserve(forensicSketchClass, forensicSketchCharge()) {
 		if c.forensicUsers == nil && !c.reserveForensicUserMapBase() {
 			agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
 			return nil, c.ensureCountsOnlyUser(id)
 		}
 		if c.forensicUsers == nil {
-			c.forensicUsers = make(map[int]*forensicUserWindow)
+			c.forensicUsers = newIntOpenTable[*forensicUserWindow](MaxForensicUsers)
 		}
 		u = newForensicUserWindow()
-		c.forensicUsers[id] = u
+		c.forensicUsers.Set(id, u)
 		return u, nil
 	}
 	if counts := c.ensureCountsOnlyUser(id); counts != nil {
@@ -469,21 +472,26 @@ func (c *Collector) ensureForensicUser(id int) (*forensicUserWindow, *forensicCo
 
 func (c *Collector) ensureCountsOnlyUser(id int) *forensicCountsOnlyUser {
 	c.markForensicDegraded(id)
-	return c.forensicCounts[id]
+	counts, _ := c.forensicCounts.Get(id)
+	return counts
 }
 
 // markForensicDegraded is the single monotonic degradation registry for a window.
 // Once a user is marked, all later sessions are counts-only and the full sketch
 // is never re-enabled for that user.
 func (c *Collector) markForensicDegraded(id int) {
-	if _, exists := c.forensicOverflowUsers[id]; exists {
-		if c.forensicCounts[id] == nil {
+	if c.forensicOverflowUsers != nil {
+		if _, exists := c.forensicOverflowUsers.Get(id); exists {
+			counts, _ := c.forensicCounts.Get(id)
+			if counts != nil {
+				return
+			}
 			if c.ensureCountsOnlyStorage(id) == nil {
 				c.forensicUntrackedDegraded = true
 				c.forensicOverflowSaturated = true
 			}
+			return
 		}
-		return
 	}
 	counts := c.ensureCountsOnlyStorage(id)
 	if counts == nil {
@@ -491,7 +499,7 @@ func (c *Collector) markForensicDegraded(id int) {
 		c.forensicOverflowSaturated = true
 	}
 
-	if len(c.forensicOverflowUsers) >= MaxForensicOverflowUsers {
+	if c.forensicOverflowUsers != nil && c.forensicOverflowUsers.Len() >= MaxForensicOverflowUsers {
 		c.forensicUntrackedDegraded = true
 		c.forensicOverflowSaturated = true
 		return
@@ -502,24 +510,19 @@ func (c *Collector) markForensicDegraded(id int) {
 			c.forensicOverflowSaturated = true
 			return
 		}
-		c.forensicOverflowUsers = make(map[int]struct{})
+		c.forensicOverflowUsers = newIntOpenTable[struct{}](MaxForensicOverflowUsers)
 	}
-	if !agentForensicBudget.reserve(forensicCountsClass, forensicMapEntryCharge) {
-		c.forensicUntrackedDegraded = true
-		c.forensicOverflowSaturated = true
-		return
-	}
-	c.forensicOverflowUsers[id] = struct{}{}
-	c.sketchOverflowUsers = uint64(len(c.forensicOverflowUsers))
+	c.forensicOverflowUsers.Set(id, struct{}{})
+	c.sketchOverflowUsers = uint64(c.forensicOverflowUsers.Len())
 	_ = counts
 }
 
 func (c *Collector) ensureCountsOnlyStorage(id int) *forensicCountsOnlyUser {
-	if counts := c.forensicCounts[id]; counts != nil {
+	if counts, exists := c.forensicCounts.Get(id); exists && counts != nil {
 		return counts
 	}
-	if u := c.forensicUsers[id]; u != nil {
-		if len(c.forensicCounts) >= MaxForensicCountsOnlyUsers ||
+	if u, exists := c.forensicUsers.Get(id); exists && u != nil {
+		if (c.forensicCounts != nil && c.forensicCounts.Len() >= MaxForensicCountsOnlyUsers) ||
 			!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
 			c.forensicOverflowSaturated = true
 			c.forensicUntrackedDegraded = true
@@ -537,14 +540,14 @@ func (c *Collector) ensureCountsOnlyStorage(id int) *forensicCountsOnlyUser {
 				c.forensicUntrackedDegraded = true
 				return nil
 			}
-			c.forensicCounts = make(map[int]*forensicCountsOnlyUser)
+			c.forensicCounts = newIntOpenTable[*forensicCountsOnlyUser](MaxForensicCountsOnlyUsers)
 		}
-		delete(c.forensicUsers, id)
+		c.forensicUsers.Delete(id)
 		agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
-		c.forensicCounts[id] = counts
+		c.forensicCounts.Set(id, counts)
 		return counts
 	}
-	if len(c.forensicCounts) >= MaxForensicCountsOnlyUsers ||
+	if (c.forensicCounts != nil && c.forensicCounts.Len() >= MaxForensicCountsOnlyUsers) ||
 		!agentForensicBudget.reserve(forensicCountsClass, forensicCountsCharge()) {
 		c.forensicOverflowSaturated = true
 		c.forensicUntrackedDegraded = true
@@ -557,10 +560,10 @@ func (c *Collector) ensureCountsOnlyStorage(id int) *forensicCountsOnlyUser {
 			c.forensicUntrackedDegraded = true
 			return nil
 		}
-		c.forensicCounts = make(map[int]*forensicCountsOnlyUser)
+		c.forensicCounts = newIntOpenTable[*forensicCountsOnlyUser](MaxForensicCountsOnlyUsers)
 	}
 	counts := &forensicCountsOnlyUser{}
-	c.forensicCounts[id] = counts
+	c.forensicCounts.Set(id, counts)
 	return counts
 }
 
@@ -573,39 +576,53 @@ func (c *Collector) reserveForensicMapBase() bool {
 }
 
 func (c *Collector) reserveForensicCountsMapBase() bool {
-	if !agentForensicBudget.reserve(forensicCountsClass, forensicMapBaseCharge) {
+	t := newIntOpenTable[*forensicCountsOnlyUser](MaxForensicCountsOnlyUsers)
+	charge := t.Cost()
+	if !agentForensicBudget.reserve(forensicCountsClass, charge) {
 		return false
 	}
-	c.forensicCountsMapBaseCharge += forensicMapBaseCharge
-	c.forensicMapBaseCharge = c.forensicCountsMapBaseCharge
+	c.forensicCountsMapBaseCharge = charge
+	c.forensicMapBaseCharge = charge
 	return true
 }
 
 func (c *Collector) reserveForensicOverflowMapBase() bool {
-	if !agentForensicBudget.reserve(forensicCountsClass, forensicMapBaseCharge) {
+	t := newIntOpenTable[struct{}](MaxForensicOverflowUsers)
+	charge := t.Cost()
+	if !agentForensicBudget.reserve(forensicCountsClass, charge) {
 		return false
 	}
-	c.forensicOverflowMapBaseCharge += forensicMapBaseCharge
+	c.forensicOverflowMapBaseCharge = charge
 	return true
 }
 
 func (c *Collector) reserveForensicUserMapBase() bool {
-	if !agentForensicBudget.reserve(forensicSketchClass, forensicMapBaseCharge) {
+	t := newIntOpenTable[*forensicUserWindow](MaxForensicUsers)
+	charge := t.Cost()
+	if !agentForensicBudget.reserve(forensicSketchClass, charge) {
 		return false
 	}
-	c.forensicUserMapBaseCharge += forensicMapBaseCharge
+	c.forensicUserMapBaseCharge = charge
 	return true
 }
 
 func (c *Collector) releaseForensicUsers() {
-	for range c.forensicUsers {
-		agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
+	if c.forensicUsers != nil {
+		c.forensicUsers.Range(func(int, *forensicUserWindow) bool {
+			agentForensicBudget.release(forensicSketchClass, forensicSketchCharge())
+			return true
+		})
 	}
-	for range c.forensicCounts {
-		agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
+	if c.forensicCounts != nil {
+		c.forensicCounts.Range(func(int, *forensicCountsOnlyUser) bool {
+			agentForensicBudget.release(forensicCountsClass, forensicCountsCharge())
+			return true
+		})
 	}
-	for range c.forensicOverflowUsers {
-		agentForensicBudget.release(forensicCountsClass, forensicMapEntryCharge)
+	if c.forensicOverflowUsers != nil {
+		c.forensicOverflowUsers.Range(func(int, struct{}) bool {
+			return true
+		})
 	}
 	if c.forensicCountsMapBaseCharge > 0 {
 		agentForensicBudget.release(forensicCountsClass, c.forensicCountsMapBaseCharge)
@@ -632,7 +649,7 @@ func (c *Collector) addSaltedSketchKey(h *HyperLogLog, raw []byte) {
 }
 
 func (c *Collector) observeForensic(s *Session) {
-	forensic := c.forensicSessions[s]
+	forensic, _ := c.forensicSessions.Get(s)
 	if forensic == nil {
 		return
 	}
@@ -679,7 +696,7 @@ func (c *Collector) observeForensic(s *Session) {
 }
 
 func (c *Collector) observeDomainForensic(s *Session) {
-	forensic := c.forensicSessions[s]
+	forensic, _ := c.forensicSessions.Get(s)
 	if forensic == nil {
 		return
 	}

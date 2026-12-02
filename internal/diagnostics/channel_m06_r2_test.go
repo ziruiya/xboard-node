@@ -138,8 +138,8 @@ func TestM06R3NodeMapBoundedAndPruned(t *testing.T) {
 		q.push(Report{NodeID: n}, now, onDrop)
 	}
 	q.mu.Lock()
-	size := len(q.nodes)
-	_, recentKept := q.nodes[10000]
+	size := q.nodes.Len()
+	_, recentKept := q.nodes.Get(10000)
 	q.mu.Unlock()
 	if size > maxTrackedNodes {
 		t.Fatalf("node map size = %d, want <= %d", size, maxTrackedNodes)
@@ -150,11 +150,16 @@ func TestM06R3NodeMapBoundedAndPruned(t *testing.T) {
 	// After the staleness horizon, one fresh push prunes the rest.
 	q.push(Report{NodeID: 999999}, now.Add(nodeStaleIn+time.Minute), onDrop)
 	q.mu.Lock()
-	size = len(q.nodes)
-	_, freshKept := q.nodes[999999]
+	size = q.nodes.Len()
+	_, freshKept := q.nodes.Get(999999)
+	var remaining []int
+	q.nodes.Range(func(id int, _ time.Time) bool {
+		remaining = append(remaining, id)
+		return true
+	})
 	q.mu.Unlock()
 	if !freshKept || size != 1 {
-		t.Fatalf("after stale prune: map size = %d, fresh kept = %v; want 1/true", size, freshKept)
+		t.Fatalf("after stale prune: map size = %d, fresh kept = %v, remaining=%v; want 1/true", size, freshKept, remaining)
 	}
 	if got := q.softLimit(); got != minQueueReports {
 		t.Fatalf("softLimit after prune = %d, want floor %d", got, minQueueReports)

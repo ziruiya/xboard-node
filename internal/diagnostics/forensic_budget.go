@@ -67,6 +67,16 @@ type forensicBudgetLedger struct {
 
 var agentForensicBudget forensicBudgetLedger
 
+// resetForTest is test-only isolation: it clears process-global ledger
+// ownership between independently named acceptance tests. It is not used by
+// production and must never be invoked while a runtime owner is live.
+func (b *forensicBudgetLedger) resetForTest() {
+	b.mu.Lock()
+	b.used = [forensicBudgetClassCount]int{}
+	b.reserved = [forensicBudgetClassCount]int{}
+	b.mu.Unlock()
+}
+
 func (b *forensicBudgetLedger) reserve(class forensicBudgetClass, size int) bool {
 	if size <= 0 || class >= forensicBudgetClassCount {
 		return false
@@ -247,7 +257,41 @@ func auditReportQueueMemory(q *reportQueue) int {
 			cost += item.budgetBytes
 		}
 	}
-	cost += len(q.forensicNodeCounts) * forensicMapEntryCharge
+	cost += q.nodes.Cost()
+	cost += q.pos.Cost()
+	cost += q.forensicNodeCounts.Cost()
+	return cost
+}
+
+func auditCollectorMemory(c *Collector) int {
+	if c == nil {
+		return 0
+	}
+	cost := 0
+	if c.forensicUsers != nil {
+		cost += c.forensicUsers.Cost()
+		c.forensicUsers.Range(func(_ int, u *forensicUserWindow) bool {
+			cost += forensicSketchCharge()
+			return true
+		})
+	}
+	if c.forensicCounts != nil {
+		cost += c.forensicCounts.Cost()
+		c.forensicCounts.Range(func(_ int, u *forensicCountsOnlyUser) bool {
+			cost += forensicCountsCharge()
+			return true
+		})
+	}
+	if c.forensicOverflowUsers != nil {
+		cost += c.forensicOverflowUsers.Cost()
+	}
+	if c.forensicSessions != nil {
+		cost += c.forensicSessions.Cost()
+		c.forensicSessions.Range(func(_ *Session, s *forensicSessionState) bool {
+			cost += int(unsafe.Sizeof(forensicSessionState{}))
+			return true
+		})
+	}
 	return cost
 }
 

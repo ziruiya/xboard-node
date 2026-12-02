@@ -69,17 +69,17 @@ type Collector struct {
 	udp, routed                       int
 	observed                          uint64
 	forensicSalt                      [16]byte
-	forensicUsers                     map[int]*forensicUserWindow
-	forensicCounts                    map[int]*forensicCountsOnlyUser
+	forensicUsers                     *intOpenTable[*forensicUserWindow]
+	forensicCounts                    *intOpenTable[*forensicCountsOnlyUser]
 	sketchOverflowUsers               uint64
-	forensicOverflowUsers             map[int]struct{}
+	forensicOverflowUsers             *intOpenTable[struct{}]
 	forensicOverflowSaturated         bool
 	forensicUntrackedDegraded         bool
 	forensicMapBaseCharge             int
 	forensicCountsMapBaseCharge       int
 	forensicOverflowMapBaseCharge     int
 	forensicUserMapBaseCharge         int
-	forensicSessions                  map[*Session]*forensicSessionState
+	forensicSessions                  *sessionOpenTable[*forensicSessionState]
 	forensicSessionMapCharge          int
 	forensicSessionEntryCharge        int
 	forensicSessionCapacity           int
@@ -227,7 +227,7 @@ func (c *Collector) reset(start, since time.Time) {
 		s.contribution = CategoryRow{}
 		c.addActive(s)
 		c.observeShape(s)
-		forensic := c.forensicSessions[s]
+		forensic, _ := c.forensicSessions.Get(s)
 		if forensic == nil && c.forensicEnabled {
 			forensic = c.addForensicSession(s)
 		}
@@ -504,7 +504,7 @@ func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseRe
 	bucket := c.bucket(u)
 	bucket.Closed++
 	if c.forensicEnabled {
-		if c.forensicSessions[s] == nil {
+		if _, ok := c.forensicSessions.Get(s); !ok {
 			c.markForensicDegraded(s.user)
 		}
 		fu, counts := c.ensureForensicUser(s.user)
@@ -615,7 +615,7 @@ func (c *Collector) sealForensic() {
 		return
 	}
 	c.channel.observeForensicWindow(c.start, c.node)
-	rowCount := len(c.forensicUsers) + len(c.forensicCounts)
+	rowCount := c.forensicUsers.Len() + c.forensicCounts.Len()
 	bufferCharge := rowCount*(2*int(unsafe.Sizeof(ForensicRow{}))+64) + 512
 	if !agentForensicBudget.reserve(forensicBufferClass, bufferCharge) {
 		c.channel.dropForensic()
@@ -624,23 +624,27 @@ func (c *Collector) sealForensic() {
 	c.windowState = WindowDelivering
 	defer agentForensicBudget.release(forensicBufferClass, bufferCharge)
 	rows := make([]ForensicRow, 0, rowCount)
-	for id, u := range c.forensicUsers {
-		if _, degraded := c.forensicOverflowUsers[id]; degraded {
-			continue
+	c.forensicUsers.Range(func(id int, u *forensicUserWindow) bool {
+		if c.forensicOverflowUsers != nil {
+			if _, degraded := c.forensicOverflowUsers.Get(id); degraded {
+				return true
+			}
 		}
 		row := forensicRow(id, u)
 		if c.forensicUntrackedDegraded {
 			suppressForensicSketchFields(&row)
 		}
 		rows = append(rows, row)
-	}
-	for id, u := range c.forensicCounts {
+		return true
+	})
+	c.forensicCounts.Range(func(id int, u *forensicCountsOnlyUser) bool {
 		row := forensicCountsRow(id, u)
 		if c.forensicUntrackedDegraded {
 			suppressForensicSketchFields(&row)
 		}
 		rows = append(rows, row)
-	}
+		return true
+	})
 	sort.Slice(rows, func(i, j int) bool { return rows[i].UserID < rows[j].UserID })
 	chunks := shardForensicRows(rows)
 	droppedTotal, counterUnverified := c.channel.forensicWatermarkSnapshot()

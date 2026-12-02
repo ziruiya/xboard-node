@@ -87,7 +87,7 @@ type reportQueue struct {
 	forensicItemsCharge          int
 	forensicItemsTemporaryCharge int
 	bytes                        int
-	nodes                        map[int]time.Time
+	nodes                        *intOpenTable[time.Time]
 	maxReports                   int
 	maxBytes                     int
 	// Fairness state for the singleton fallback in evictionIndex:
@@ -98,11 +98,11 @@ type reportQueue struct {
 	// sacrificed rotates by stable node identity across windows
 	// instead of following slice positions.
 	order                 []int
-	pos                   map[int]int
+	pos                   *intOpenTable[int]
 	rot                   int
 	lastStart             time.Time
 	hasStart              bool
-	forensicNodeCounts    map[int]int
+	forensicNodeCounts    *intOpenTable[int]
 	forensicNodeMapCharge int
 }
 
@@ -178,10 +178,35 @@ func (c *Channel) writeForensicState(state forensicStateFile) error {
 }
 
 func newReportQueue() *reportQueue {
-	return &reportQueue{
+	q := &reportQueue{
 		maxReports:         maxQueueReports,
 		maxBytes:           maxQueueBytes,
-		forensicNodeCounts: make(map[int]int),
+		nodes:              newIntOpenTable[time.Time](maxTrackedNodes),
+		pos:                newIntOpenTable[int](maxTrackedNodes),
+		forensicNodeCounts: newIntOpenTable[int](maxTrackedNodes),
+	}
+	q.forensicNodeMapCharge = q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost()
+	if agentForensicBudget.reserve(forensicQueueClass, q.forensicNodeMapCharge) {
+		agentForensicBudget.commit(forensicQueueClass, q.forensicNodeMapCharge)
+	} else {
+		q.forensicNodeMapCharge = 0
+	}
+	return q
+}
+
+func (q *reportQueue) ensureScheduleTablesLocked() {
+	if q.nodes != nil && q.pos != nil && q.forensicNodeCounts != nil {
+		return
+	}
+	q.nodes = newIntOpenTable[time.Time](maxTrackedNodes)
+	q.pos = newIntOpenTable[int](maxTrackedNodes)
+	q.forensicNodeCounts = newIntOpenTable[int](maxTrackedNodes)
+	charge := q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost()
+	if agentForensicBudget.reserve(forensicQueueClass, charge) {
+		agentForensicBudget.commit(forensicQueueClass, charge)
+		q.forensicNodeMapCharge = charge
+	} else {
+		q.forensicNodeMapCharge = 0
 	}
 }
 
@@ -192,7 +217,7 @@ func estimateReportSize(r Report) int {
 // softLimit is the admission limit implied by the capacity model for
 // the set of nodes observed recently.
 func (q *reportQueue) softLimit() int {
-	limit := nodeHeadroom*len(q.nodes) + nodeMargin
+	limit := nodeHeadroom*q.nodes.Len() + nodeMargin
 	if limit < minQueueReports {
 		limit = minQueueReports
 	}
@@ -221,39 +246,61 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	size := estimateReportSize(r)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.ensureScheduleTablesLocked()
 	if q.pos == nil {
-		q.pos = make(map[int]int)
+		q.pos = newIntOpenTable[int](maxTrackedNodes)
 	}
 	if q.nodes == nil {
-		q.nodes = make(map[int]time.Time)
+		q.nodes = newIntOpenTable[time.Time](maxTrackedNodes)
 	}
 	q.observeWindowLocked(r.Start)
-	q.nodes[r.NodeID] = now
-	if _, ok := q.pos[r.NodeID]; !ok {
-		q.pos[r.NodeID] = len(q.order)
+	if q.nodes.Len() >= q.nodes.Capacity() {
+		oldest, oldestSeen := 0, time.Time{}
+		found := false
+		q.nodes.Range(func(id int, seen time.Time) bool {
+			if !found || seen.Before(oldestSeen) {
+				oldest, oldestSeen, found = id, seen, true
+			}
+			return true
+		})
+		if found {
+			q.nodes.Delete(oldest)
+		}
+	}
+	q.nodes.Set(r.NodeID, now)
+	if _, ok := q.pos.Get(r.NodeID); !ok {
+		q.pos.Set(r.NodeID, len(q.order))
 		q.order = append(q.order, r.NodeID)
 	}
 	pruned := false
-	for id, seen := range q.nodes {
+	var stale [maxTrackedNodes]int
+	staleCount := 0
+	q.nodes.Range(func(id int, seen time.Time) bool {
 		if now.Sub(seen) > nodeStaleIn {
-			delete(q.nodes, id)
+			stale[staleCount] = id
+			staleCount++
 			pruned = true
 		}
+		return true
+	})
+	for i := 0; i < staleCount; i++ {
+		q.nodes.Delete(stale[i])
 	}
-	for len(q.nodes) > maxTrackedNodes {
+	for q.nodes.Len() > maxTrackedNodes {
 		oldest, oldestSeen := -1, time.Time{}
-		for id, seen := range q.nodes {
+		q.nodes.Range(func(id int, seen time.Time) bool {
 			if oldest < 0 || seen.Before(oldestSeen) {
 				oldest, oldestSeen = id, seen
 			}
-		}
-		delete(q.nodes, oldest)
+			return true
+		})
+		q.nodes.Delete(oldest)
 		pruned = true
 	}
 	if pruned {
 		kept := q.order[:0]
 		for _, id := range q.order {
-			if _, ok := q.nodes[id]; ok {
+			if _, ok := q.nodes.Get(id); ok {
 				kept = append(kept, id)
 			}
 		}
@@ -262,9 +309,9 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 			q.order[i] = 0
 		}
 		q.order = kept
-		q.pos = make(map[int]int, len(kept))
+		q.pos = newIntOpenTable[int](max(maxTrackedNodes, len(kept)))
 		for i, id := range kept {
-			q.pos[id] = i
+			q.pos.Set(id, i)
 		}
 	}
 	if size > q.maxBytes {
@@ -291,7 +338,7 @@ func (q *reportQueue) rank(node int) int {
 	if n == 0 {
 		return 0
 	}
-	p, ok := q.pos[node]
+	p, ok := q.pos.Get(node)
 	if !ok {
 		return n // unseen identity: sacrifice first
 	}
@@ -321,8 +368,8 @@ func (q *reportQueue) evictionIndex(incoming int) int {
 // highest backlog first; ties are decided by cross-window retention rotation;
 // the victim node itself is then sacrificed from oldest to newest.
 func (q *reportQueue) fairEvictionIndexLocked() int {
-	counts := make(map[int]int)
 	nodes := make([]int, 0)
+	counts := make([]int, 0)
 	for _, item := range q.items {
 		var node int
 		if item.forensic != nil {
@@ -330,23 +377,32 @@ func (q *reportQueue) fairEvictionIndexLocked() int {
 		} else {
 			node = item.report.NodeID
 		}
-		if counts[node] == 0 {
-			nodes = append(nodes, node)
+		found := -1
+		for i, n := range nodes {
+			if n == node {
+				found = i
+				break
+			}
 		}
-		counts[node]++
+		if found < 0 {
+			nodes = append(nodes, node)
+			counts = append(counts, 1)
+		} else {
+			counts[found]++
+		}
 	}
 	if len(nodes) == 0 {
 		return -1
 	}
 	maxCount := 0
-	for _, node := range nodes {
-		if counts[node] > maxCount {
-			maxCount = counts[node]
+	for _, count := range counts {
+		if count > maxCount {
+			maxCount = count
 		}
 	}
 	victimNode, victimRank := 0, -1
-	for _, node := range nodes {
-		if counts[node] != maxCount {
+	for i, node := range nodes {
+		if counts[i] != maxCount {
 			continue
 		}
 		rank := q.rank(node)
@@ -375,14 +431,11 @@ func (q *reportQueue) fairEvictionIndexLocked() int {
 func (q *reportQueue) removeAt(idx int) {
 	if idx >= 0 && idx < len(q.items) && q.items[idx].forensic != nil {
 		node := q.items[idx].forensic.NodeID
-		if q.forensicNodeCounts[node] <= 1 {
-			delete(q.forensicNodeCounts, node)
-			if q.forensicNodeMapCharge >= forensicMapEntryCharge {
-				agentForensicBudget.release(forensicQueueClass, forensicMapEntryCharge)
-				q.forensicNodeMapCharge -= forensicMapEntryCharge
-			}
+		count, _ := q.forensicNodeCounts.Get(node)
+		if count <= 1 {
+			q.forensicNodeCounts.Delete(node)
 		} else {
-			q.forensicNodeCounts[node]--
+			q.forensicNodeCounts.Set(node, count-1)
 		}
 	}
 	copy(q.items[idx:], q.items[idx+1:])
@@ -426,12 +479,13 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		len(r.Rows)*int(unsafe.Sizeof(ForensicRow{}))
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.ensureScheduleTablesLocked()
 	q.observeWindowLocked(r.Start)
 	if q.pos == nil {
-		q.pos = make(map[int]int)
+		q.pos = newIntOpenTable[int](maxTrackedNodes)
 	}
-	if _, ok := q.pos[r.NodeID]; !ok {
-		q.pos[r.NodeID] = len(q.order)
+	if _, ok := q.pos.Get(r.NodeID); !ok {
+		q.pos.Set(r.NodeID, len(q.order))
 		q.order = append(q.order, r.NodeID)
 	}
 	growing := false
@@ -477,21 +531,17 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes})
 	q.bytes += size
 	if q.forensicNodeCounts == nil {
-		q.forensicNodeCounts = make(map[int]int)
+		q.forensicNodeCounts = newIntOpenTable[int](maxTrackedNodes)
 	}
-	if q.forensicNodeCounts[r.NodeID] == 0 {
-		if !agentForensicBudget.reserve(forensicQueueClass, forensicMapEntryCharge) {
-			q.items[len(q.items)-1] = queuedReport{}
-			q.items = q.items[:len(q.items)-1]
-			q.bytes -= size
-			agentForensicBudget.release(forensicQueueClass, budgetBytes)
-			onDrop()
-			return
-		}
-		agentForensicBudget.commit(forensicQueueClass, forensicMapEntryCharge)
-		q.forensicNodeMapCharge += forensicMapEntryCharge
+	count, exists := q.forensicNodeCounts.Get(r.NodeID)
+	if !exists || count == 0 {
 	}
-	q.forensicNodeCounts[r.NodeID]++
+	count, exists = q.forensicNodeCounts.Get(r.NodeID)
+	if exists {
+		q.forensicNodeCounts.Set(r.NodeID, count+1)
+	} else {
+		q.forensicNodeCounts.Set(r.NodeID, 1)
+	}
 	limit := q.softLimit()
 	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
 		idx := q.evictIndexForensicLocked()
@@ -515,10 +565,6 @@ func (q *reportQueue) popForensic() (*ForensicReport, bool) {
 	r, size, ok := q.popForensicWithCharge()
 	if ok {
 		agentForensicBudget.release(forensicQueueClass, size)
-		if len(q.forensicNodeCounts) == 0 && q.forensicNodeMapCharge > 0 {
-			agentForensicBudget.release(forensicQueueClass, q.forensicNodeMapCharge)
-			q.forensicNodeMapCharge = 0
-		}
 	}
 	return r, ok
 }
@@ -532,10 +578,11 @@ func (q *reportQueue) popForensicWithCharge() (*ForensicReport, int, bool) {
 			q.bytes -= item.size
 			size := item.budgetBytes
 			node := r.NodeID
-			if q.forensicNodeCounts[node] <= 1 {
-				delete(q.forensicNodeCounts, node)
+			count, _ := q.forensicNodeCounts.Get(node)
+			if count <= 1 {
+				q.forensicNodeCounts.Delete(node)
 			} else {
-				q.forensicNodeCounts[node]--
+				q.forensicNodeCounts.Set(node, count-1)
 			}
 			copy(q.items[i:], q.items[i+1:])
 			q.items[len(q.items)-1] = queuedReport{}
@@ -592,11 +639,13 @@ func (q *reportQueue) drain() int {
 	}
 	q.items = nil
 	q.bytes = 0
-	q.forensicNodeCounts = make(map[int]int)
 	if q.forensicNodeMapCharge > 0 {
 		agentForensicBudget.release(forensicQueueClass, q.forensicNodeMapCharge)
 		q.forensicNodeMapCharge = 0
 	}
+	q.nodes = nil
+	q.pos = nil
+	q.forensicNodeCounts = nil
 	if q.forensicItemsTemporaryCharge > 0 {
 		agentForensicBudget.release(forensicQueueClass, q.forensicItemsTemporaryCharge)
 		q.forensicItemsTemporaryCharge = 0
@@ -1019,10 +1068,10 @@ func (c *Channel) observeForensicWindow(start time.Time, node int) {
 	c.forensicQueue.mu.Lock()
 	c.forensicQueue.observeWindowLocked(start)
 	if c.forensicQueue.pos == nil {
-		c.forensicQueue.pos = make(map[int]int)
+		c.forensicQueue.pos = newIntOpenTable[int](maxTrackedNodes)
 	}
-	if _, ok := c.forensicQueue.pos[node]; !ok {
-		c.forensicQueue.pos[node] = len(c.forensicQueue.order)
+	if _, ok := c.forensicQueue.pos.Get(node); !ok {
+		c.forensicQueue.pos.Set(node, len(c.forensicQueue.order))
 		c.forensicQueue.order = append(c.forensicQueue.order, node)
 	}
 	c.forensicQueue.mu.Unlock()

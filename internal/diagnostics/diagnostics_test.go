@@ -421,7 +421,7 @@ func TestForensicNodeFairEviction(t *testing.T) {
 	}
 	minBacklog, maxBacklog := 100, 0
 	for node := 1; node <= 3; node++ {
-		n := q.forensicNodeCounts[node]
+		n, _ := q.forensicNodeCounts.Get(node)
 		if n < minBacklog {
 			minBacklog = n
 		}

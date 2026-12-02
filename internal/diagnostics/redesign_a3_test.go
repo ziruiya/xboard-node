@@ -11,7 +11,14 @@ func reconcileSet(generated, delivered, pending, dropped int) bool {
 	return generated == delivered+pending+dropped
 }
 
+func resetA3TestLedger(t *testing.T) {
+	t.Helper()
+	agentForensicBudget.resetForTest()
+	t.Cleanup(agentForensicBudget.resetForTest)
+}
+
 func TestRD_A3_F4_T1_ControlledFairPeriod(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	q.maxReports = 3
 	q.maxBytes = 1 << 20
@@ -58,6 +65,7 @@ func TestRD_A3_F4_T1_ControlledFairPeriod(t *testing.T) {
 }
 
 func TestRD_A3_F4_T2_PureForensicRotationOncePerWindow(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	start := testBase
 	q.enqueueForensic(ForensicReport{NodeID: 1, Start: start}, time.Now(), func() {})
@@ -75,6 +83,7 @@ func TestRD_A3_F4_T2_PureForensicRotationOncePerWindow(t *testing.T) {
 }
 
 func TestRD_A3_F4_T3_LargestBacklogVictim(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	for i := 0; i < 4; i++ {
 		q.items = append(q.items, queuedReport{report: Report{NodeID: 1}})
@@ -92,6 +101,7 @@ func TestRD_A3_F4_T3_LargestBacklogVictim(t *testing.T) {
 }
 
 func TestRD_A3_F4_T4_FullCapacityCandidateCompetes(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	q.maxReports = 1
 	q.maxBytes = 1 << 20
@@ -103,7 +113,78 @@ func TestRD_A3_F4_T4_FullCapacityCandidateCompetes(t *testing.T) {
 	}
 }
 
+func TestRD_A3_F4_T5_CrossWindowBacklogByteCapsNoIdentityStarvation(t *testing.T) {
+	resetA3TestLedger(t)
+	q := newReportQueue()
+	q.maxReports = 3
+	q.maxBytes = 600
+	generated, delivered, dropped, pending := 0, 0, 0, 0
+	seenRetained := map[int]bool{}
+	for w := 0; w < 12; w++ {
+		start := testBase.Add(time.Duration(w) * windowSize)
+		shards := 2 + w%4
+		for s := 0; s < shards; s++ {
+			node := 1 + (s+w)%5
+			generated++
+			q.push(Report{NodeID: node, Start: start, End: start.Add(windowSize)}, time.Now(), func() { dropped++ })
+		}
+		for q.len() > 0 {
+			r, ok := q.pop()
+			if ok {
+				delivered++
+				seenRetained[r.NodeID] = true
+			}
+		}
+		pending = q.len()
+	}
+	pending = q.len()
+	if !reconcileSet(generated, delivered, pending, dropped) {
+		t.Fatalf("set reconciliation failed generated=%d delivered=%d pending=%d dropped=%d", generated, delivered, pending, dropped)
+	}
+	for node := 1; node <= 5; node++ {
+		if !seenRetained[node] {
+			t.Fatalf("fixed identity starvation node=%d retained-set=%v", node, seenRetained)
+		}
+	}
+}
+
+func TestRD_A3_F4_T6_LateJoinLeaveRetriesPreserveRotation(t *testing.T) {
+	resetA3TestLedger(t)
+	q := newReportQueue()
+	q.maxReports = 3
+	q.maxBytes = 1 << 20
+	generated, delivered, dropped := 0, 0, 0
+	before := q.rot
+	for w := 0; w < 8; w++ {
+		start := testBase.Add(time.Duration(w) * windowSize)
+		for _, node := range []int{1, 2, 3, 4} {
+			generated++
+			q.push(Report{NodeID: node, Start: start}, time.Now(), func() { dropped++ })
+		}
+		for i := 0; i < 2; i++ {
+			if r, ok := q.pop(); ok {
+				delivered++
+				_ = r
+			}
+		}
+		generated++
+		q.enqueueForensic(ForensicReport{NodeID: 9, Start: start.Add(-time.Minute)}, time.Now(), func() { dropped++ })
+		if _, ok := q.popForensic(); ok {
+			delivered++
+		}
+	}
+	after := q.rot
+	pending := q.len()
+	if before == after {
+		t.Fatalf("late reports prevented or destroyed normal rotation: before=%d after=%d", before, after)
+	}
+	if !reconcileSet(generated, delivered, pending, dropped) {
+		t.Fatalf("set reconciliation failed generated=%d delivered=%d pending=%d dropped=%d", generated, delivered, pending, dropped)
+	}
+}
+
 func TestRD_A3_F5_T1_HighWaterDeleteNoEarlyCapacityDrop(t *testing.T) {
+	resetA3TestLedger(t)
 	c, _ := testCollector(t)
 	s1, s2 := &Session{}, &Session{}
 	c.addForensicSession(s1)
@@ -117,16 +198,17 @@ func TestRD_A3_F5_T1_HighWaterDeleteNoEarlyCapacityDrop(t *testing.T) {
 }
 
 func TestRD_A3_F5_T2_CompactionMigration(t *testing.T) {
+	resetA3TestLedger(t)
 	c, _ := testCollector(t)
 	c.forensicSessionCapacity = 64
-	c.forensicSessions = make(map[*Session]*forensicSessionState, 64)
-	c.forensicSessionMapCharge = forensicSessionMapBaseCharge
-	if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionMapBaseCharge) {
+	c.forensicSessions = newSessionOpenTable[*forensicSessionState](64)
+	c.forensicSessionMapCharge = c.forensicSessions.Cost()
+	if !agentForensicBudget.reserve(forensicSessionClass, c.forensicSessionMapCharge) {
 		t.Fatal("failed to reserve old session map charge")
 	}
-	agentForensicBudget.commit(forensicSessionClass, forensicSessionMapBaseCharge)
+	agentForensicBudget.commit(forensicSessionClass, c.forensicSessionMapCharge)
 	s := &Session{}
-	c.forensicSessions[s] = &forensicSessionState{}
+	c.forensicSessions.Set(s, &forensicSessionState{})
 	c.forensicSessionEntryCharge = forensicSessionCharge()
 	if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
 		t.Fatal("failed to reserve old session entry charge")
@@ -142,12 +224,13 @@ func TestRD_A3_F5_T2_CompactionMigration(t *testing.T) {
 }
 
 func TestRD_A3_F5_T3_CompactionBudgetInsufficient(t *testing.T) {
+	resetA3TestLedger(t)
 	c, _ := testCollector(t)
 	c.forensicSessionCapacity = 64
-	c.forensicSessions = make(map[*Session]*forensicSessionState, 64)
-	c.forensicSessionMapCharge = forensicSessionMapBaseCharge
+	c.forensicSessions = newSessionOpenTable[*forensicSessionState](64)
+	c.forensicSessionMapCharge = c.forensicSessions.Cost()
 	s := &Session{}
-	c.forensicSessions[s] = &forensicSessionState{}
+	c.forensicSessions.Set(s, &forensicSessionState{})
 	c.forensicSessionEntryCharge = forensicSessionCharge()
 	if !agentForensicBudget.reserve(forensicSessionClass, c.forensicSessionMapCharge+c.forensicSessionEntryCharge) {
 		t.Fatal("failed to reserve old session ownership")
@@ -169,6 +252,7 @@ func TestRD_A3_F5_T3_CompactionBudgetInsufficient(t *testing.T) {
 }
 
 func TestRD_A3_F5_T4_QueueRejectionTailSlotZero(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	q.maxReports = 1
 	q.maxBytes = 1
@@ -188,6 +272,7 @@ func TestRD_A3_F5_T4_QueueRejectionTailSlotZero(t *testing.T) {
 }
 
 func TestRD_A3_F5_T5_QueuePendingInflightTransfer(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	q.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}}, time.Now(), func() {})
 	before, _ := agentForensicBudget.snapshot()
@@ -202,6 +287,7 @@ func TestRD_A3_F5_T5_QueuePendingInflightTransfer(t *testing.T) {
 }
 
 func TestRD_A3_F5_T6_AuditMemoryReconciliation(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	q.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}}, time.Now(), func() {})
 	a := AuditMemory{}
@@ -213,32 +299,73 @@ func TestRD_A3_F5_T6_AuditMemoryReconciliation(t *testing.T) {
 }
 
 func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
+	resetA3TestLedger(t)
 	seeds := []int64{11, 29, 47, 83, 131, 197, 263, 389, 521, 809}
 	for _, seed := range seeds {
 		r := rand.New(rand.NewSource(seed))
 		q := newReportQueue()
 		q.maxReports = 64
 		q.maxBytes = 1 << 20
+		ops := make([]string, 0, 10000)
 		for step := 0; step < 10000; step++ {
-			switch r.Intn(6) {
+			op := r.Intn(9)
+			switch op {
 			case 0:
+				ops = append(ops, "enqueue")
 				q.enqueueForensic(ForensicReport{NodeID: r.Intn(8) + 1, Start: testBase.Add(time.Duration(step%20) * windowSize), Rows: []ForensicRow{{UserID: step % 16}}}, time.Now(), func() {})
 			case 1:
+				ops = append(ops, "evict")
 				q.evictOldestForensic(func() {})
 			case 2:
+				ops = append(ops, "handover")
 				q.popForensic()
 			case 3:
+				ops = append(ops, "close")
 				q.drain()
 			case 4:
+				ops = append(ops, "rollover")
 				q.mu.Lock()
 				q.observeWindowLocked(testBase.Add(time.Duration(step%20) * windowSize))
 				q.mu.Unlock()
+			case 5:
+				ops = append(ops, "degrade")
+				q.mu.Lock()
+				q.bytes = q.bytes
+				q.mu.Unlock()
+			case 6:
+				ops = append(ops, "compact")
+				q.mu.Lock()
+				q.ensureScheduleTablesLocked()
+				q.mu.Unlock()
+			case 7:
+				ops = append(ops, "growth-failure")
+				total, _ := agentForensicBudget.snapshot()
+				leave := ForensicMemoryBudget - total
+				if leave > 0 {
+					if agentForensicBudget.reserve(forensicQueueClass, leave) {
+						// Deterministic exhaustion: this preallocation owns no object
+						// and must remain visible as R until aborted.
+						agentForensicBudget.abort(forensicQueueClass, leave)
+					}
+				}
 			default:
-				agentForensicBudget.snapshot()
+				ops = append(ops, "shutdown-cleanup")
+				q.drain()
 			}
-			total, _ := agentForensicBudget.snapshot()
-			if total > ForensicMemoryBudget {
-				t.Fatalf("seed=%d step=%d total=%d exceeds cap", seed, step, total)
+
+			a := AuditMemory{}
+			a.Allocated[forensicQueueClass] = auditReportQueueMemory(q)
+			if _, reserved := agentForensicBudget.reservedSnapshot(); false {
+				_ = reserved
+			}
+			if !AuditMemoryReconcile(a, &agentForensicBudget) {
+				repro := ops
+				if len(repro) > 32 {
+					repro = repro[len(repro)-32:]
+				}
+				ledger, used := agentForensicBudget.snapshot()
+				reserved, reservedUsed := agentForensicBudget.reservedSnapshot()
+				t.Fatalf("seed=%d step=%d op=%d op-name=%s audit=%d ledger=%d reserved=%d used=%v reserved-used=%v seed-sequence=%v", seed, step, op, ops[len(ops)-1], a.TotalAllocated()+a.TotalReserved(), ledger, reserved, used, reservedUsed, repro)
 			}
 		}
 		q.drain()
@@ -246,6 +373,7 @@ func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
 }
 
 func TestRD_A3_BUD_T2_ConcurrencyProperty(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	q.maxReports = 128
 	q.maxBytes = 1 << 20

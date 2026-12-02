@@ -327,7 +327,7 @@ func TestForensicHLLInputsAreSaltedAndStable(t *testing.T) {
 			t.Fatal("sessions not opened")
 		}
 	}
-	window := c.forensicUsers[1001]
+	window, _ := c.forensicUsers.Get(1001)
 	wantSketch := func(raw []byte) HyperLogLog {
 		var salted [8]byte
 		binary.LittleEndian.PutUint64(salted[:], c.saltKey(raw))
@@ -370,7 +370,7 @@ func TestOpenDomainForensicIdentity(t *testing.T) {
 	if session == nil {
 		t.Fatal("domain session not opened")
 	}
-	state := c.forensicSessions[session]
+	state, _ := c.forensicSessions.Get(session)
 	if state == nil {
 		t.Fatal("domain session metadata was not budgeted")
 	}
@@ -381,7 +381,7 @@ func TestOpenDomainForensicIdentity(t *testing.T) {
 		t.Fatalf("domain identity state malformed: %+v", state)
 	}
 	session.CloseWithReason(ReasonPolicy)
-	if session.target.IsValid() || session.targetValid || c.forensicSessions[session] != nil {
+	if _, live := c.forensicSessions.Get(session); session.target.IsValid() || session.targetValid || live {
 		t.Fatalf("sensitive session fields survived Close: %+v", session)
 	}
 	c.sealForensic()
@@ -419,8 +419,8 @@ func TestForensicCarryoverRekeysIPPortAndOmitsDomainIdentity(t *testing.T) {
 	if c.forensicSalt == oldSalt {
 		t.Fatal("salt did not rotate at reset")
 	}
-	ipState := c.forensicSessions[carriedIP]
-	domainState := c.forensicSessions[carriedDomain]
+	ipState, _ := c.forensicSessions.Get(carriedIP)
+	domainState, _ := c.forensicSessions.Get(carriedDomain)
 	if ipState == nil || domainState == nil {
 		t.Fatal("carried session metadata missing")
 	}
@@ -765,13 +765,13 @@ func TestMonotonicDegradedUserRegistry(t *testing.T) {
 	if got := c.sketchOverflowUsers; got != 1 {
 		t.Fatalf("distinct degraded users=%d, want 1", got)
 	}
-	if c.forensicCounts[77] == nil {
+	if counts, _ := c.forensicCounts.Get(77); counts == nil {
 		t.Fatal("degraded user missing counts-only row")
 	}
 
 	c.ensureForensicUser(77)
 	c.ensureForensicUser(77)
-	if _, full := c.forensicUsers[77]; full {
+	if _, full := c.forensicUsers.Get(77); full {
 		t.Fatal("degraded user was re-promoted to a full sketch")
 	}
 	c.sealForensic()
@@ -791,7 +791,7 @@ func TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts(
 		if !c.reserveForensicMapBase() {
 			t.Fatal("failed to reserve shared forensic counts map base")
 		}
-		c.forensicOverflowUsers = make(map[int]struct{})
+		c.forensicOverflowUsers = newIntOpenTable[struct{}](MaxForensicOverflowUsers)
 
 		_, used := agentForensicBudget.snapshot()
 		leave := forensicCountsBudget - used[forensicCountsClass] - 64
@@ -806,7 +806,7 @@ func TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts(
 		}()
 
 		c.markForensicDegraded(77)
-		if c.forensicCounts[77] != nil {
+		if counts, _ := c.forensicCounts.Get(77); counts != nil {
 			t.Fatal("counts row unexpectedly allocated while counts budget was exhausted")
 		}
 		if got := c.sketchOverflowUsers; got != 1 {
@@ -823,13 +823,14 @@ func TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts(
 			}
 			counts.observed++
 		}
-		if _, full := c.forensicUsers[77]; full {
+		if _, full := c.forensicUsers.Get(77); full {
 			t.Fatal("degraded user received a full forensic sketch")
 		}
 		if got := c.sketchOverflowUsers; got != 1 {
 			t.Fatalf("sketchOverflowUsers=%d, want exactly once", got)
 		}
-		if got := c.forensicCounts[77]; got == nil || got.observed != 3 {
+		got, _ := c.forensicCounts.Get(77)
+		if got == nil || got.observed != 3 {
 			t.Fatalf("counts-only row after recovery=%+v, want observed=3", got)
 		}
 
@@ -865,10 +866,10 @@ func TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts(
 		u.initial = 8
 
 		c.markForensicDegraded(88)
-		if _, full := c.forensicUsers[88]; full {
+		if _, full := c.forensicUsers.Get(88); full {
 			t.Fatal("live sketch remained after migration to counts-only")
 		}
-		got := c.forensicCounts[88]
+		got, _ := c.forensicCounts.Get(88)
 		if got == nil {
 			t.Fatal("migration did not create counts-only row")
 		}
@@ -920,8 +921,8 @@ func TestF3T4RegistryCountsRecoveryOnlyAppliesNextWindow(t *testing.T) {
 	for i := 1; i <= MaxForensicOverflowUsers; i++ {
 		c.markForensicDegraded(i)
 	}
-	if len(c.forensicOverflowUsers) != MaxForensicOverflowUsers {
-		t.Fatalf("overflow registry=%d, want %d", len(c.forensicOverflowUsers), MaxForensicOverflowUsers)
+	if c.forensicOverflowUsers.Len() != MaxForensicOverflowUsers {
+		t.Fatalf("overflow registry=%d, want %d", c.forensicOverflowUsers.Len(), MaxForensicOverflowUsers)
 	}
 
 	// Exhaust remaining counts-only budget so U cannot obtain identity or
@@ -972,10 +973,11 @@ func TestF3T4RegistryCountsRecoveryOnlyAppliesNextWindow(t *testing.T) {
 		if full != nil {
 			t.Fatalf("user %d received full sketch after degradation recovery", id)
 		}
-		if c.forensicUsers[id] != nil {
+		if _, exists := c.forensicUsers.Get(id); exists {
 			t.Fatalf("user %d is present in forensicUsers after recovery", id)
 		}
-		if countsOnly == nil && c.forensicCounts[id] == nil {
+		countsStored, _ := c.forensicCounts.Get(id)
+		if countsOnly == nil && countsStored == nil {
 			t.Fatalf("user %d received neither counts-only nor explicit no-storage result", id)
 		}
 	}
@@ -1275,7 +1277,7 @@ func TestF3T1ExistingSketchWholeWindowSealSuppression(t *testing.T) {
 		defer agentForensicBudget.release(forensicCountsClass, leave)
 	}
 	c.markForensicDegraded(77)
-	if c.forensicUsers[77] == nil {
+	if _, exists := c.forensicUsers.Get(77); !exists {
 		t.Fatal("counterexample setup unexpectedly migrated the existing sketch")
 	}
 	c.sealForensic()
