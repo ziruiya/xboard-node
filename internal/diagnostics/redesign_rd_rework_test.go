@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func rdWaitFor(t *testing.T, what string, cond func() bool) {
@@ -971,131 +972,96 @@ func TestRDRework_LIFE_L9_StateLogNonBlockingAndRedacted(t *testing.T) {
 func TestRDRework_F3_T1T2_HistoricalCountsSurviveFailedMigration(t *testing.T) {
 	resetA3TestLedger(t)
 	c, ch := testCollector(t)
-	src := netip.MustParseAddr("192.0.2.10")
-	dst := netip.MustParseAddr("203.0.113.7")
-	s1 := c.open(testBase.Add(time.Second), 77, src, dst, false, 443)
-	s1.closeReason(testBase.Add(2*time.Second), ReasonDialFail)
-	s2 := c.open(testBase.Add(3*time.Second), 77, src, dst, false, 443)
-	s2.closeReason(testBase.Add(4*time.Second), ReasonEstablished)
-	s3 := c.open(testBase.Add(5*time.Second), 78, src, dst, false, 443)
-	s3.closeReason(testBase.Add(6*time.Second), ReasonPolicy)
+	rd2A2Activity(c, testBase, 77, ReasonDialFail)
+	rd2A2Activity(c, testBase, 77, ReasonEstablished)
+	rd2A2Activity(c, testBase, 78, ReasonPolicy)
+	a, foundA := c.forensicUsers.Get(77)
+	b, foundB := c.forensicUsers.Get(78)
+	if !foundA || !foundB || a.top == nil || b.top == nil {
+		t.Fatal("both users must hold real sketches before migration")
+	}
+	wantA, wantB := *a, *b
+	releaseSessions := rd2A2Exhaust(t, forensicSessionClass)
+	for id := 1; id <= MaxForensicOverflowUsers; id++ {
+		rd2A2Activity(c, testBase, 1000+id, ReasonEstablished)
+	}
+	if c.forensicOverflowUsers.Len() != MaxForensicOverflowUsers || c.forensicUntrackedDegraded {
+		t.Fatal("overflow registry must be full before the failed migration")
+	}
+	releaseCounts := rd2A2Exhaust(t, forensicCountsClass)
+	rd2A2Activity(c, testBase, 77, ReasonEstablished)
+	if _, exists := c.forensicCounts.Get(77); exists {
+		t.Fatal("failed migration created a counts-only replacement")
+	}
+	releaseCounts()
+	releaseSessions()
 	c.mu.Lock()
-	u77, _ := c.forensicUsers.Get(77)
-	if u77 == nil {
-		c.mu.Unlock()
-		t.Fatal("user 77 has no full sketch before migration")
-	}
-	wantDial, wantEst := u77.dialFail, u77.establishedClose
-	// Exhaust the counts budget so the counts-only migration must fail.
-	_, classes := agentForensicBudget.snapshot()
-	leave := forensicCountsBudget - classes[forensicCountsClass]
-	if leave <= 0 || !agentForensicBudget.reserve(forensicCountsClass, leave) {
-		c.mu.Unlock()
-		t.Fatal("could not exhaust counts budget")
-	}
-	c.markForensicDegraded(77)
-	if _, hasCounts := c.forensicCounts.Get(77); hasCounts {
-		c.mu.Unlock()
-		t.Fatal("test setup: counts-only row unexpectedly exists for 77")
-	}
-	c.sealForensic()
+	c.advance(testBase.Add(windowSize))
 	c.mu.Unlock()
-	agentForensicBudget.release(forensicCountsClass, leave)
-	var row77, row78 *ForensicRow
-	saturated := false
-	for {
-		r, ok := ch.forensicQueue.popForensic()
-		if !ok {
-			break
+	rows := rd2A2SaturatedRows(t, ch.forensicQueue)
+	total := uint64(0)
+	for id, want := range map[int]forensicUserWindow{77: wantA, 78: wantB} {
+		row, found := rows[id]
+		if !found {
+			t.Fatalf("user %d missing from seal", id)
 		}
-		saturated = saturated || r.SketchOverflowSaturated
-		for i := range r.Rows {
-			switch r.Rows[i].UserID {
-			case 77:
-				row77 = &r.Rows[i]
-			case 78:
-				row78 = &r.Rows[i]
-			}
+		rd2A2NoEstimates(t, row)
+		if row.TaxonomyDialFail != want.dialFail || row.TaxonomyPolicyClose != want.policyClose ||
+			row.TaxonomyEstablishedClose != want.establishedClose || row.PortWeb != want.histogram.Web {
+			t.Fatalf("user %d historical counts changed: %+v", id, row)
 		}
+		total += rd2A2RowCount(row)
 	}
-	if row77 == nil {
-		t.Fatal("user 77 missing from seal output: historical counts were discarded")
-	}
-	if row77.TaxonomyDialFail != wantDial || row77.TaxonomyEstablishedClose != wantEst {
-		t.Fatalf("user 77 counts=(dial %d, est %d), want historical (%d, %d)",
-			row77.TaxonomyDialFail, row77.TaxonomyEstablishedClose, wantDial, wantEst)
-	}
-	for name, field := range map[string]*uint64{
-		"ip4": row77.DestIPEstV4, "ip6": row77.DestIPEstV6,
-		"prefix4": row77.DestPrefixEstV4, "prefix6": row77.DestPrefixEstV6,
-		"port": row77.DestPortEst,
-	} {
-		if field != nil {
-			t.Fatalf("user 77 estimate field %s present after degradation", name)
-		}
-	}
-	if row77.DestTop1Share != nil || row77.DestTop5Share != nil {
-		t.Fatal("user 77 share estimates present after degradation")
-	}
-	if row78 == nil {
-		t.Fatal("user 78 missing from seal output")
-	}
-	if row78.DestIPEstV4 != nil || row78.DestTop1Share != nil {
-		t.Fatal("user 78 (real sketch holder) was not suppressed in the saturated window")
-	}
-	if !saturated {
-		t.Fatal("seal header saturated=false in a saturated window")
+	wantTotal := wantA.dialFail + wantA.policyClose + wantA.establishedClose + wantA.histogram.Web +
+		wantB.dialFail + wantB.policyClose + wantB.establishedClose + wantB.histogram.Web
+	if total != wantTotal || len(rows) != MaxForensicOverflowUsers+2 {
+		t.Fatalf("sealed %d unique users, historical count sum %d, want %d users and sum %d",
+			len(rows), total, MaxForensicOverflowUsers+2, wantTotal)
 	}
 }
 
-// F3-T3/T4: new activity that cannot be stored creates no fake row; budget
-// recovery applies only to the next window.
 func TestRDRework_F3_T3T4_NoFakeRowAndRecoveryNextWindowOnly(t *testing.T) {
 	resetA3TestLedger(t)
 	c, ch := testCollector(t)
-	c.mu.Lock()
-	c.forensicUntrackedDegraded = true
-	c.forensicOverflowSaturated = true
-	c.mu.Unlock()
-	src := netip.MustParseAddr("192.0.2.10")
-	dst := netip.MustParseAddr("203.0.113.7")
-	c.open(testBase.Add(time.Second), 88, src, dst, false, 443)
-	c.mu.Lock()
-	c.sealForensic()
-	c.mu.Unlock()
-	for {
-		r, ok := ch.forensicQueue.popForensic()
-		if !ok {
-			break
-		}
-		if !r.SketchOverflowSaturated {
-			t.Fatal("saturated window header not set")
-		}
-		for _, row := range r.Rows {
-			// Any row present must carry no estimate fields in a
-			// saturated window; new activity that could not be stored
-			// must not be dressed up with estimates or fake precision.
-			if row.DestIPEstV4 != nil || row.DestTop1Share != nil {
-				t.Fatal("estimate fields leaked in a saturated window")
-			}
-		}
+	rd2A2FillSaturatedWindow(t, c, testBase)
+	// Budget is back, but this window remains saturated and counts-only
+	// storage is still full. Neither retry can create a full sketch.
+	retry := c.open(testBase.Add(time.Second), rd2A2MissingUser, rd2A2Source, rd2A2Target, false, 443)
+	if _, ok := c.forensicSessions.Get(retry); !ok {
+		t.Fatal("released session budget did not restore session allocation")
 	}
-	// Next window: degradation facts reset at the legal new-window point.
-	c.mu.Lock()
-	c.reset(testBase.Add(windowSize), testBase.Add(windowSize))
-	c.mu.Unlock()
-	if c.forensicUntrackedDegraded {
-		t.Fatal("new window inherited the old window's degradation fact")
-	}
-	s := c.open(testBase.Add(windowSize+time.Second), 88, src, dst, false, 443)
-	if s == nil {
-		t.Fatal("session not opened in recovered window")
+	retry.closeReason(testBase.Add(time.Second), ReasonEstablished)
+	if _, ok := c.forensicUsers.Get(rd2A2MissingUser); ok || !c.forensicUntrackedDegraded {
+		t.Fatal("budget recovery reversed same-window suppression")
 	}
 	c.mu.Lock()
-	u, _ := c.forensicUsers.Get(88)
+	c.advance(testBase.Add(windowSize))
 	c.mu.Unlock()
-	if u == nil {
-		t.Fatal("recovered window did not allocate a full sketch")
+	rows := rd2A2SaturatedRows(t, ch.forensicQueue)
+	if _, found := rows[rd2A2MissingUser]; found {
+		t.Fatal("unstorable new user appeared in the saturated window")
+	}
+	for id, row := range rows {
+		if (id != rd2A2SketchUser && (id < 1 || id > MaxForensicCountsOnlyUsers)) || rd2A2RowCount(row) == 0 {
+			t.Fatalf("unexpected or fake zero row for user %d", id)
+		}
+		rd2A2NoEstimates(t, row)
+	}
+	if len(rows) != MaxForensicCountsOnlyUsers+1 {
+		t.Fatalf("sealed %d users, want %d", len(rows), MaxForensicCountsOnlyUsers+1)
+	}
+	rd2A2Activity(c, testBase.Add(windowSize+time.Second), rd2A2MissingUser, ReasonEstablished)
+	c.mu.Lock()
+	c.advance(testBase.Add(2 * windowSize))
+	c.mu.Unlock()
+	r, ok := ch.forensicQueue.popForensic()
+	if !ok || r.SketchOverflowSaturated || !r.Start.Equal(testBase.Add(windowSize)) || len(r.Rows) != 1 {
+		t.Fatalf("unexpected recovered window: %+v", r)
+	}
+	row := r.Rows[0]
+	if row.UserID != rd2A2MissingUser || row.DestIPEstV4 == nil || row.DestTop1Share == nil ||
+		row.TaxonomyEstablishedClose != 1 || row.PortWeb != 1 {
+		t.Fatalf("new window did not recover normal collection: %+v", row)
 	}
 }
 
@@ -1145,28 +1111,54 @@ func TestRDRework_F4_T1_ForensicControlledFairPeriod(t *testing.T) {
 // the backing array never exceeds the charged capacity.
 func TestRDRework_F4_T4_HardCapBackingNeverExceedsCharged(t *testing.T) {
 	resetA3TestLedger(t)
+	// This boundary exceeds the production queue class cap during backing
+	// growth. Give this test enough class headroom for both ownerships
+	// while keeping the real queue limits and global ledger ceiling.
+	originalCap := forensicBudgetCaps[forensicQueueClass]
+	t.Cleanup(func() { forensicBudgetCaps[forensicQueueClass] = originalCap })
+	reportCost := int(unsafe.Sizeof(ForensicReport{}))
+	slotCost := int(unsafe.Sizeof(queuedReport{}))
+	half := maxQueueReports / 2
+	forensicBudgetCaps[forensicQueueClass] = queueTablesCharge() + queueAuxCharge() + max(
+		(maxQueueReports+half)*slotCost+half*reportCost,
+		maxQueueReports*slotCost+(maxQueueReports+1)*reportCost)
 	q := newReportQueue()
-	q.maxReports = 2
-	q.maxBytes = 1 << 20
 	dropped := 0
 	onDrop := func() { dropped++ }
-	q.enqueueForensic(ForensicReport{NodeID: 1, Start: testBase}, time.Now(), onDrop)
-	q.enqueueForensic(ForensicReport{NodeID: 2, Start: testBase}, time.Now(), onDrop)
-	q.mu.Lock()
-	capBefore := cap(q.items)
-	q.mu.Unlock()
-	if capBefore > q.maxReports {
-		t.Fatalf("backing cap=%d exceeds maxReports=%d before candidate", capBefore, q.maxReports)
+	q.enqueueForensic(ForensicReport{NodeID: 1, Start: testBase}, testBase, onDrop)
+	// Drive the existing observed-node soft limit through M1 push/pop.
+	// Leave only forensic reports in the queue for hard-cap selection.
+	for id := 1; q.softLimit() < maxQueueReports; id++ {
+		q.push(Report{NodeID: id, Start: testBase}, testBase, onDrop)
+		if r, ok := q.pop(); !ok || r.NodeID != id {
+			t.Fatalf("could not observe node %d via M1", id)
+		}
 	}
-	q.enqueueForensic(ForensicReport{NodeID: 3, Start: testBase}, time.Now(), onDrop)
-	q.mu.Lock()
-	capAfter, lenAfter := cap(q.items), len(q.items)
-	q.mu.Unlock()
-	if capAfter > q.maxReports {
-		t.Fatalf("backing cap=%d exceeded charged capacity %d after candidate admission", capAfter, q.maxReports)
+	for id := 2; id <= maxQueueReports; id++ {
+		q.enqueueForensic(ForensicReport{NodeID: id, Start: testBase}, testBase, onDrop)
 	}
-	if lenAfter > q.maxReports || dropped != 1 {
-		t.Fatalf("len=%d dropped=%d, want len<=2 and exactly one eviction/rejection", lenAfter, dropped)
+	check := func(wantDrops int) {
+		t.Helper()
+		if q.len() != maxQueueReports || dropped != wantDrops || cap(q.items) != maxQueueReports {
+			t.Fatalf("len=%d cap=%d drops=%d, want %d/%d/%d", q.len(), cap(q.items), dropped,
+				maxQueueReports, maxQueueReports, wantDrops)
+		}
+		if cap(q.scratchNodes) != maxQueueReports+1 || cap(q.scratchCounts) != maxQueueReports+1 {
+			t.Fatalf("scratch caps=%d/%d, want %d", cap(q.scratchNodes), cap(q.scratchCounts), maxQueueReports+1)
+		}
+		rd2A2ReconcileQueue(t, q)
+	}
+	check(0)
+	q.enqueueForensic(ForensicReport{NodeID: maxQueueReports + 1, Start: testBase}, testBase, onDrop)
+	check(1)
+	if len(q.scratchNodes) != maxQueueReports+1 || len(q.scratchCounts) != maxQueueReports+1 {
+		t.Fatal("full-capacity selector did not count the distinct candidate")
+	}
+	// With no rotation, the last identity has the lowest retention priority.
+	for i, item := range q.items {
+		if item.forensic == nil || item.forensic.NodeID != i+1 {
+			t.Fatalf("candidate was not the fair victim: queue slot %d holds node %d", i, item.nodeID())
+		}
 	}
 }
 
@@ -1289,52 +1281,85 @@ func TestRDRework_F5_C_SessionTableFullRealDegradation(t *testing.T) {
 // never lapses, live sessions stay findable, audit equals ledger afterwards.
 func TestRDRework_F5_D_RolloverLiveSessionsCoverageContinuous(t *testing.T) {
 	resetA3TestLedger(t)
-	c, _ := testCollector(t)
-	// Arrange an oversized session table (capacity 64) with live sessions,
-	// charged through the real ledger path.
-	oldTable := newSessionOpenTable[*forensicSessionState](64)
+	c, ch := testCollector(t)
+	// Production starts at capacity eight. Provision oversized backing
+	// through the same charged constructor to exercise rollover shrink.
+	if !c.installForensicSessionTable(64) {
+		t.Fatal("could not provision the oversized session table")
+	}
+	live := make(map[*Session]*forensicSessionState)
+	for id := 1; id <= 3; id++ {
+		s := c.open(testBase, id, rd2A2Source, rd2A2Target, false, 443)
+		state, ok := c.forensicSessions.Get(s)
+		if !ok {
+			t.Fatalf("session %d missing before rollover", id)
+		}
+		live[s] = state
+	}
+	oldTable := c.forensicSessions
 	oldCost := oldTable.Cost()
-	if !agentForensicBudget.reserve(forensicSessionClass, oldCost) {
-		t.Fatal("reserve old table")
+	newCost := sessionOpenTableCost[*forensicSessionState](8)
+	entryCost := len(live) * forensicSessionCharge()
+	beforeTotal, before := agentForensicBudget.snapshot()
+	if before[forensicSessionClass] != oldCost+entryCost ||
+		beforeTotal != auditCollectorMemory(c)+rd2A2ScheduleCost(ch.queue)+auditReportQueueMemory(ch.forensicQueue) {
+		t.Fatalf("initial ledger total=%d classes=%v", beforeTotal, before)
 	}
-	agentForensicBudget.commit(forensicSessionClass, oldCost)
-	c.mu.Lock()
-	c.forensicSessions = oldTable
-	c.forensicSessionMapCharge = oldCost
-	c.forensicSessionCapacity = 64
-	live := make([]*Session, 0, 3)
-	for i := 0; i < 3; i++ {
-		s := &Session{collector: c, user: 4000 + i}
-		if c.addForensicSession(s) == nil {
-			c.mu.Unlock()
-			t.Fatal("live session registration failed")
+	checkLive := func(stage string) {
+		t.Helper()
+		for session, want := range live {
+			if state, ok := c.forensicSessions.Get(session); !ok || state != want {
+				t.Fatalf("%s: live session %d lost its state across the probe chain", stage, session.user)
+			}
 		}
-		live = append(live, s)
-		c.active[s] = struct{}{}
 	}
-	beforeLedger, _ := agentForensicBudget.snapshot()
-	// Real rollover: advance seals and resets, which compacts.
+	var stages []string
+	forensicCompactionHook = func(stage string) {
+		stages = append(stages, stage)
+		total, used := agentForensicBudget.snapshot()
+		reservedTotal, reserved := agentForensicBudget.reservedSnapshot()
+		if used[forensicSessionClass] != oldCost+newCost+entryCost ||
+			total != used[forensicSessionClass]+auditReportQueueMemory(ch.forensicQueue)+rd2A2ScheduleCost(ch.queue) {
+			t.Fatalf("%s: ledger total=%d classes=%v, want both capacity charges plus live entries", stage, total, used)
+		}
+		switch stage {
+		case "reserved":
+			if reservedTotal != newCost || reserved[forensicSessionClass] != newCost || c.forensicSessions != oldTable {
+				t.Fatalf("reserved: open reservations=%v or old table already replaced", reserved)
+			}
+		case "migrated":
+			if reservedTotal != 0 || reserved[forensicSessionClass] != 0 || c.forensicSessions == oldTable ||
+				c.forensicSessions.Cost() != newCost {
+				t.Fatalf("migrated: open reservations=%v or new table not installed", reserved)
+			}
+		}
+		checkLive(stage)
+	}
+	t.Cleanup(func() { forensicCompactionHook = nil })
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.advance(testBase.Add(windowSize))
-	c.mu.Unlock()
-	for i, s := range live {
-		if _, ok := c.forensicSessions.Get(s); !ok {
-			t.Fatalf("live session %d lost across rollover compaction", i)
-		}
+	if len(stages) != 2 || stages[0] != "reserved" || stages[1] != "migrated" {
+		t.Fatalf("compaction stages=%v, want reserved then migrated", stages)
 	}
-	costs := auditCollectorMemoryByClass(c)
-	ledgerTotal, ledgerByClass := agentForensicBudget.snapshot()
-	_ = beforeLedger
-	if costs[forensicSessionClass] != ledgerByClass[forensicSessionClass] {
-		t.Fatalf("session audit=%d ledger=%d after rollover (coverage lapsed or double-counted)",
-			costs[forensicSessionClass], ledgerByClass[forensicSessionClass])
+	checkLive("complete")
+	if ch.queue.len() != 1 {
+		t.Fatal("rollover did not seal its M1 report")
 	}
-	_ = ledgerTotal
-	if c.forensicSessionCapacity != 8 {
-		t.Fatalf("capacity=%d, want compacted 8", c.forensicSessionCapacity)
+	audit := AuditMemory{Allocated: auditCollectorMemoryByClass(c)}
+	// M1's existing uncharged report backing is outside LOG-2 ownership.
+	audit.Allocated[forensicQueueClass] = rd2A2ScheduleCost(ch.queue) + auditReportQueueMemory(ch.forensicQueue)
+	// Rollover rebuilds sketches for the carried sessions. Their existing
+	// size-based allocation path keeps its reservations open.
+	audit.Reserved[forensicSketchClass] = audit.Allocated[forensicSketchClass]
+	audit.Allocated[forensicSketchClass] = 0
+	afterTotal, after := agentForensicBudget.snapshot()
+	if after[forensicSessionClass] != newCost+entryCost ||
+		before[forensicSessionClass]-after[forensicSessionClass] != oldCost-newCost ||
+		after[forensicSessionClass] != audit.Allocated[forensicSessionClass] ||
+		afterTotal != audit.TotalAllocated()+audit.TotalReserved() || !AuditMemoryReconcile(audit, &agentForensicBudget) {
+		t.Fatalf("completed compaction: before=%v after=%v total=%d audit=%+v", before, after, afterTotal, audit)
 	}
-	c.mu.Lock()
-	c.releaseForensicSessions()
-	c.mu.Unlock()
 }
 
 // F5-T4: forensic pop clears the vacated tail slot in the backing array.
@@ -1515,41 +1540,40 @@ func TestRDRework_BUD_T3_CategoryCoverageCharged(t *testing.T) {
 func TestRDRework_F5_T3_CompactionReserveFailureKeepsLedgerAndSessions(t *testing.T) {
 	resetA3TestLedger(t)
 	c, _ := testCollector(t)
-	table := newSessionOpenTable[*forensicSessionState](64)
-	cost := table.Cost()
-	if !agentForensicBudget.reserve(forensicSessionClass, cost) {
-		t.Fatal("failed to reserve session table")
+	if !c.installForensicSessionTable(64) {
+		t.Fatal("failed to provision session backing")
 	}
-	agentForensicBudget.commit(forensicSessionClass, cost)
-	c.forensicSessions = table
-	c.forensicSessionMapCharge = cost
-	c.forensicSessionCapacity = table.Capacity()
-	var live []*Session
-	for i := 0; i < 3; i++ {
-		s := &Session{}
-		if c.addForensicSession(s) == nil {
-			t.Fatal("failed to register live session")
+	old := c.forensicSessions
+	live := make(map[*Session]*forensicSessionState)
+	for id := 1; id <= 3; id++ {
+		session := c.open(testBase, id, rd2A2Source, rd2A2Target, false, 443)
+		state, ok := old.Get(session)
+		if !ok {
+			t.Fatalf("failed to register live session %d", id)
 		}
-		live = append(live, s)
+		live[session] = state
 	}
-	_, classes := agentForensicBudget.snapshot()
-	leave := forensicSessionBudget - classes[forensicSessionClass]
-	if leave <= 0 || !agentForensicBudget.reserve(forensicSessionClass, leave) {
-		t.Fatal("failed to exhaust the session budget")
+	release := rd2A2Exhaust(t, forensicSessionClass)
+	beforeTotal, before := agentForensicBudget.snapshot()
+	beforeReservedTotal, beforeReserved := agentForensicBudget.reservedSnapshot()
+	c.mu.Lock()
+	c.advance(testBase.Add(windowSize))
+	c.mu.Unlock()
+	if c.forensicSessions != old || c.forensicSessions.Capacity() != 64 {
+		t.Fatalf("table changed on failed compaction: capacity=%d, want original table at 64",
+			c.forensicSessions.Capacity())
 	}
-	before, _ := agentForensicBudget.snapshot()
-	c.reset(testBase.Add(windowSize), testBase.Add(windowSize))
-	if c.forensicSessionCapacity != 64 {
-		t.Fatalf("capacity changed on failed compaction: %d, want 64", c.forensicSessionCapacity)
+	afterTotal, after := agentForensicBudget.snapshot()
+	afterReservedTotal, afterReserved := agentForensicBudget.reservedSnapshot()
+	if after[forensicSessionClass] != before[forensicSessionClass] ||
+		afterReserved[forensicSessionClass] != beforeReserved[forensicSessionClass] {
+		t.Fatalf("failed compaction changed session ownership: used=%v to %v (total %d to %d), reserved=%v to %v (total %d to %d)",
+			before, after, beforeTotal, afterTotal, beforeReserved, afterReserved, beforeReservedTotal, afterReservedTotal)
 	}
-	if after, _ := agentForensicBudget.snapshot(); after != before {
-		t.Fatalf("ledger changed on failed compaction: before=%d after=%d", before, after)
-	}
-	for i, s := range live {
-		if _, ok := c.forensicSessions.Get(s); !ok {
-			t.Fatalf("live session %d lost on failed compaction", i)
+	for session, want := range live {
+		if state, ok := c.forensicSessions.Get(session); !ok || state != want {
+			t.Fatalf("live session %d lost on failed compaction", session.user)
 		}
 	}
-	agentForensicBudget.release(forensicSessionClass, leave)
-	c.releaseForensicSessions()
+	release()
 }

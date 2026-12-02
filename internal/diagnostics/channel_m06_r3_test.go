@@ -1,6 +1,7 @@
 package diagnostics
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -50,32 +51,33 @@ func TestM06R2R1RotationSweep(t *testing.T) {
 	}
 	base := time.Now().Add(-20 * windowSize).Truncate(windowSize)
 	for _, combo := range combos {
-		ch := &Channel{queue: newReportQueue()}
-		defer ch.queue.drain()
-	defer ch.queue.drain()
-		ch.queue.maxReports = combo.cap
-		union := make(map[int]bool)
-		// Step-1 rotation sweeps the retained set by one node per
-		// window, so full coverage needs nodes-cap+1 windows; 20
-		// covers every combo here.
-		for w := 0; w < 20; w++ {
-			start := base.Add(time.Duration(w) * windowSize)
-			for n := 1; n <= combo.nodes; n++ {
-				ch.enqueue(windowReport(n, start))
+		t.Run(fmt.Sprintf("nodes=%d/cap=%d", combo.nodes, combo.cap), func(t *testing.T) {
+			ch := &Channel{queue: newReportQueue()}
+			defer ch.queue.drain()
+			ch.queue.maxReports = combo.cap
+			union := make(map[int]bool)
+			// Step-1 rotation sweeps the retained set by one node per
+			// window, so full coverage needs nodes-cap+1 windows; 20
+			// covers every combo here.
+			for w := 0; w < 20; w++ {
+				start := base.Add(time.Duration(w) * windowSize)
+				for n := 1; n <= combo.nodes; n++ {
+					ch.enqueue(windowReport(n, start))
+				}
+				ch.queue.mu.Lock()
+				for _, item := range ch.queue.items {
+					union[item.report.NodeID] = true
+				}
+				ch.queue.mu.Unlock()
 			}
-			ch.queue.mu.Lock()
-			for _, item := range ch.queue.items {
-				union[item.report.NodeID] = true
+			if len(union) != combo.nodes {
+				t.Fatalf("nodes=%d cap=%d: survivor union covers %d nodes, want %d (fixed starvation remains)",
+					combo.nodes, combo.cap, len(union), combo.nodes)
 			}
-			ch.queue.mu.Unlock()
-		}
-		if len(union) != combo.nodes {
-			t.Fatalf("nodes=%d cap=%d: survivor union covers %d nodes, want %d (fixed starvation remains)",
-				combo.nodes, combo.cap, len(union), combo.nodes)
-		}
-		if got := ch.drops.Load(); got == 0 {
-			t.Fatalf("nodes=%d cap=%d: drops = 0, eviction never triggered", combo.nodes, combo.cap)
-		}
+			if got := ch.drops.Load(); got == 0 {
+				t.Fatalf("nodes=%d cap=%d: drops = 0, eviction never triggered", combo.nodes, combo.cap)
+			}
+		})
 	}
 }
 

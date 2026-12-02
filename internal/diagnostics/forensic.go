@@ -179,17 +179,21 @@ func forensicSessionCharge() int {
 	return int(unsafe.Sizeof(forensicSessionState{}))
 }
 
+func (c *Collector) installForensicSessionTable(capacity int) bool {
+	charge := sessionOpenTableCost[*forensicSessionState](capacity)
+	if !agentForensicBudget.reserve(forensicSessionClass, charge) {
+		return false
+	}
+	c.forensicSessions = newSessionOpenTable[*forensicSessionState](capacity)
+	c.forensicSessionCapacity = capacity
+	c.forensicSessionMapCharge = charge
+	agentForensicBudget.commit(forensicSessionClass, charge)
+	return true
+}
+
 func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
-	if c.forensicSessions == nil {
-		charge := sessionOpenTableCost[*forensicSessionState](8)
-		if !agentForensicBudget.reserve(forensicSessionClass, charge) {
-			return nil
-		}
-		table := newSessionOpenTable[*forensicSessionState](8)
-		c.forensicSessionMapCharge = charge
-		c.forensicSessionCapacity = 8
-		c.forensicSessions = table
-		agentForensicBudget.commit(forensicSessionClass, charge)
+	if c.forensicSessions == nil && !c.installForensicSessionTable(8) {
+		return nil
 	}
 	if !agentForensicBudget.reserve(forensicSessionClass, forensicSessionCharge()) {
 		if c.forensicSessions.Len() == 0 {
@@ -249,6 +253,9 @@ func (c *Collector) releaseForensicSessionLedger() {
 func (c *Collector) reserveForensicSessionLedger() {
 }
 
+// forensicCompactionHook observes rollover ownership transitions in tests.
+var forensicCompactionHook func(stage string)
+
 // compactForensicSessions executes capacity ownership migration at rollover:
 // RESERVE the new capacity first, migrate live objects, and only then
 // release the old capacity ownership. Entry charges belong to the same
@@ -272,10 +279,16 @@ func (c *Collector) compactForensicSessions() bool {
 	if !agentForensicBudget.reserve(forensicSessionClass, newCharge) {
 		return false
 	}
+	if forensicCompactionHook != nil {
+		forensicCompactionHook("reserved")
+	}
 	migrated := c.forensicSessions.Repack(next)
 	c.forensicSessions = migrated
 	c.forensicSessionCapacity = next
 	agentForensicBudget.commit(forensicSessionClass, newCharge)
+	if forensicCompactionHook != nil {
+		forensicCompactionHook("migrated")
+	}
 	agentForensicBudget.release(forensicSessionClass, oldCharge)
 	c.forensicSessionMapCharge = newCharge
 	// Entry charges are high-water between compactions; at compaction

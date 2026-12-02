@@ -253,7 +253,7 @@ func queueTablesCharge() int {
 // aux objects are still never allocated uncharged in production.
 func queueAuxCharge() int {
 	return maxTrackedNodes*int(unsafe.Sizeof(int(0))) +
-		2*maxQueueReports*int(unsafe.Sizeof(int(0)))
+		2*(maxQueueReports+1)*int(unsafe.Sizeof(int(0)))
 }
 
 func newReportQueue() *reportQueue {
@@ -265,74 +265,63 @@ func newReportQueue() *reportQueue {
 	return q
 }
 
-// installScheduleTables allocates the schedule tables and their aux
-// slices, reserving each charge BEFORE allocating it. The three tables
-// are shared M1 infrastructure (their original cost is not LOG-2's,
-// REDESIGN-SPEC §7.1): if a RESERVE fails the M1 queue stays functional
-// but the queue is marked uncovered, and forensic admission must
-// re-RESERVE and refuse while uncovered (no uncharged LOG-2 object may
-// serve forensic traffic, RD-06).
-func (q *reportQueue) installScheduleTables() {
-	tablesCharge := queueTablesCharge()
-	tablesCovered := agentForensicBudget.reserve(forensicQueueClass, tablesCharge)
+func (q *reportQueue) installTablesLocked() {
+	if q.tablesCovered {
+		return
+	}
+	charge := queueTablesCharge()
+	if !agentForensicBudget.reserve(forensicQueueClass, charge) {
+		return
+	}
 	q.nodes = newIntOpenTable[time.Time](maxTrackedNodes)
 	q.pos = newIntOpenTable[int](maxTrackedNodes)
 	q.forensicNodeCounts = newIntOpenTable[int](maxTrackedNodes)
-	if tablesCovered {
-		q.forensicNodeMapCharge = q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost()
-		agentForensicBudget.commit(forensicQueueClass, tablesCharge)
+	agentForensicBudget.commit(forensicQueueClass, charge)
+	q.forensicNodeMapCharge = charge
+	q.tablesCovered = true
+}
+
+func (q *reportQueue) installAuxLocked() {
+	if q.auxCovered {
+		return
 	}
-	auxCharge := queueAuxCharge()
-	auxCovered := agentForensicBudget.reserve(forensicQueueClass, auxCharge)
-	if q.order == nil {
-		q.order = make([]int, 0, maxTrackedNodes)
+	charge := queueAuxCharge()
+	if !agentForensicBudget.reserve(forensicQueueClass, charge) {
+		return
 	}
-	if q.scratchNodes == nil {
-		q.scratchNodes = make([]int, 0, maxQueueReports)
-		q.scratchCounts = make([]int, 0, maxQueueReports)
-	}
-	if auxCovered {
-		q.forensicAuxCharge = auxCharge
-		agentForensicBudget.commit(forensicQueueClass, auxCharge)
-	}
-	q.budgetCovered = tablesCovered && auxCovered
-	q.tablesCovered = tablesCovered
-	q.auxCovered = auxCovered
+	q.order = make([]int, q.pos.Len(), maxTrackedNodes)
+	q.pos.Range(func(node, position int) bool {
+		q.order[position] = node
+		return true
+	})
+	q.scratchNodes = make([]int, 0, maxQueueReports+1)
+	q.scratchCounts = make([]int, 0, maxQueueReports+1)
+	agentForensicBudget.commit(forensicQueueClass, charge)
+	q.forensicAuxCharge = charge
+	q.auxCovered = true
+}
+
+func (q *reportQueue) installScheduleTables() {
+	q.installTablesLocked()
+	q.installAuxLocked()
+	q.budgetCovered = q.tablesCovered && q.auxCovered
 }
 
 func (q *reportQueue) ensureScheduleTablesLocked() {
-	if q.nodes != nil && q.pos != nil && q.forensicNodeCounts != nil {
-		return
+	if !q.budgetCovered {
+		q.installScheduleTables()
 	}
-	q.installScheduleTables()
 }
 
-// ensureForensicCoverage retries any missing RESERVE for a queue whose
-// tables were installed uncovered; forensic admission requires coverage.
 func (q *reportQueue) ensureForensicCoverage() bool {
-	if q.budgetCovered {
-		return true
-	}
-	if !q.tablesCovered {
-		charge := queueTablesCharge()
-		if !agentForensicBudget.reserve(forensicQueueClass, charge) {
-			return false
-		}
-		q.forensicNodeMapCharge = q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost()
-		agentForensicBudget.commit(forensicQueueClass, charge)
-		q.tablesCovered = true
-	}
-	if !q.auxCovered {
-		charge := queueAuxCharge()
-		if !agentForensicBudget.reserve(forensicQueueClass, charge) {
-			return false
-		}
-		q.forensicAuxCharge = charge
-		agentForensicBudget.commit(forensicQueueClass, charge)
-		q.auxCovered = true
-	}
-	q.budgetCovered = q.tablesCovered && q.auxCovered
+	q.ensureScheduleTablesLocked()
 	return q.budgetCovered
+}
+
+func (q *reportQueue) registerNodeLocked(node int) {
+	if _, ok := q.pos.Get(node); !ok && q.pos.Set(node, q.pos.Len()) && q.auxCovered {
+		q.order = append(q.order, node)
+	}
 }
 
 func estimateReportSize(r Report) int {
@@ -372,12 +361,8 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.ensureScheduleTablesLocked()
-	if q.pos == nil || q.nodes == nil {
-		onDrop()
-		return
-	}
 	q.observeWindowLocked(r.Start)
-	if q.nodes.Len() >= q.nodes.Capacity() {
+	if q.nodes != nil && q.nodes.Len() >= q.nodes.Capacity() {
 		oldest, oldestSeen := 0, time.Time{}
 		found := false
 		q.nodes.Range(func(id int, seen time.Time) bool {
@@ -391,12 +376,7 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 		}
 	}
 	q.nodes.Set(r.NodeID, now)
-	if _, ok := q.pos.Get(r.NodeID); !ok {
-		// Bounded identity state: a failed Set must not grow order.
-		if q.pos.Set(r.NodeID, len(q.order)) {
-			q.order = append(q.order, r.NodeID)
-		}
-	}
+	q.registerNodeLocked(r.NodeID)
 	pruned := false
 	var stale [maxTrackedNodes]int
 	staleCount := 0
@@ -422,7 +402,23 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 		q.nodes.Delete(oldest)
 		pruned = true
 	}
-	if pruned {
+	if pruned && !q.auxCovered {
+		// The position table still owns the stable order. Close each
+		// deleted position in place until the auxiliary slices fit.
+		q.pos.Range(func(node, position int) bool {
+			if _, ok := q.nodes.Get(node); !ok {
+				q.pos.Delete(node)
+				q.pos.Range(func(other, index int) bool {
+					if index > position {
+						q.pos.Set(other, index-1)
+					}
+					return true
+				})
+			}
+			return true
+		})
+	}
+	if pruned && q.auxCovered {
 		kept := q.order[:0]
 		for _, id := range q.order {
 			if _, ok := q.nodes.Get(id); ok {
@@ -471,7 +467,7 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 // Ranks are a cyclic rotation of first-appearance positions, so a
 // node's rank cycles through every value as windows advance.
 func (q *reportQueue) rank(node int) int {
-	n := len(q.order)
+	n := q.pos.Len()
 	if n == 0 {
 		return 0
 	}
@@ -505,6 +501,9 @@ func (q *reportQueue) evictionIndex(incoming int) int {
 // highest backlog first; ties are decided by cross-window retention rotation;
 // the victim node itself is then sacrificed from oldest to newest.
 func (q *reportQueue) fairEvictionIndexLocked() int {
+	if q.scratchNodes == nil {
+		return q.scanEvictionIndexLocked(0, false)
+	}
 	nodes := q.scratchNodes[:0]
 	counts := q.scratchCounts[:0]
 	defer func() { q.scratchNodes, q.scratchCounts = nodes, counts }()
@@ -617,21 +616,12 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		len(r.Rows)*int(unsafe.Sizeof(ForensicRow{}))
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.ensureScheduleTablesLocked()
 	if !q.ensureForensicCoverage() {
 		onDrop()
 		return
 	}
 	q.observeWindowLocked(r.Start)
-	if q.pos == nil {
-		onDrop()
-		return
-	}
-	if _, ok := q.pos.Get(r.NodeID); !ok {
-		if q.pos.Set(r.NodeID, len(q.order)) {
-			q.order = append(q.order, r.NodeID)
-		}
-	}
+	q.registerNodeLocked(r.NodeID)
 	growing := false
 	nextCap := cap(q.items)
 	oldCharge := 0
@@ -687,18 +677,8 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	}
 	q.items = append(q.items, queuedReport{forensic: &r, size: size, budgetBytes: budgetBytes})
 	q.bytes += size
-	if q.forensicNodeCounts == nil {
-		q.forensicNodeCounts = newIntOpenTable[int](maxTrackedNodes)
-	}
-	count, exists := q.forensicNodeCounts.Get(r.NodeID)
-	if !exists || count == 0 {
-	}
-	count, exists = q.forensicNodeCounts.Get(r.NodeID)
-	if exists {
-		q.forensicNodeCounts.Set(r.NodeID, count+1)
-	} else {
-		q.forensicNodeCounts.Set(r.NodeID, 1)
-	}
+	count, _ := q.forensicNodeCounts.Get(r.NodeID)
+	q.forensicNodeCounts.Set(r.NodeID, count+1)
 	limit := q.softLimit()
 	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
 		idx := q.evictIndexForensicLocked()
@@ -724,6 +704,9 @@ func (q *reportQueue) evictIndexForensicLocked() int {
 // report of the victim node. It returns -1 when the victim node has no
 // queued report, i.e. the candidate itself is the selected victim.
 func (q *reportQueue) evictionIndexWithCandidate(candidate int) int {
+	if q.scratchNodes == nil {
+		return q.scanEvictionIndexLocked(candidate, true)
+	}
 	nodes := q.scratchNodes[:0]
 	counts := q.scratchCounts[:0]
 	defer func() { q.scratchNodes, q.scratchCounts = nodes, counts }()
@@ -777,6 +760,40 @@ func (q *reportQueue) evictionIndexWithCandidate(candidate int) int {
 		}
 	}
 	return -1
+}
+
+func (r queuedReport) nodeID() int {
+	if r.forensic != nil {
+		return r.forensic.NodeID
+	}
+	return r.report.NodeID
+}
+
+// scanEvictionIndexLocked counts backlog by scanning the queue when scratch
+// could not be reserved. Equal reports for the victim node keep FIFO order.
+func (q *reportQueue) scanEvictionIndexLocked(candidate int, includeCandidate bool) int {
+	victim, victimNode, bestCount, bestRank := -1, candidate, 0, -1
+	if includeCandidate {
+		bestCount, bestRank = 1, q.rank(candidate)
+	}
+	for i, item := range q.items {
+		node := item.nodeID()
+		count := 0
+		if includeCandidate && node == candidate {
+			count++
+		}
+		for _, queued := range q.items {
+			if queued.nodeID() == node {
+				count++
+			}
+		}
+		rank := q.rank(node)
+		if count > bestCount || (count == bestCount &&
+			(rank > bestRank || (rank == bestRank && node < victimNode))) {
+			victim, victimNode, bestCount, bestRank = i, node, count, rank
+		}
+	}
+	return victim
 }
 
 func (q *reportQueue) popForensic() (*ForensicReport, bool) {
@@ -1634,18 +1651,8 @@ func (c *Channel) observeForensicWindow(start time.Time, node int) {
 	}
 	c.forensicQueue.mu.Lock()
 	c.forensicQueue.observeWindowLocked(start)
-	if c.forensicQueue.pos == nil {
-		c.forensicQueue.mu.Unlock()
-		c.forensicQueue.mu.Lock()
-		c.forensicQueue.ensureScheduleTablesLocked()
-	}
-	if c.forensicQueue.pos != nil {
-		if _, ok := c.forensicQueue.pos.Get(node); !ok {
-			if c.forensicQueue.pos.Set(node, len(c.forensicQueue.order)) {
-				c.forensicQueue.order = append(c.forensicQueue.order, node)
-			}
-		}
-	}
+	c.forensicQueue.ensureScheduleTablesLocked()
+	c.forensicQueue.registerNodeLocked(node)
 	c.forensicQueue.mu.Unlock()
 }
 
