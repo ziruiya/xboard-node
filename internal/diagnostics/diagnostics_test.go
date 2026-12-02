@@ -305,6 +305,8 @@ func TestDroppedCounterPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer first.queue.drain()
+	defer first.forensicQueue.drain()
 	first.drop()
 	first.drop()
 	first.drop()
@@ -322,6 +324,8 @@ func TestDroppedCounterPersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer second.queue.drain()
+	defer second.forensicQueue.drain()
 	if got := second.drops.Load(); got != 3 {
 		t.Fatalf("drops after restart = %d, want 3 (monotonic)", got)
 	}
@@ -333,6 +337,7 @@ func TestDroppedCounterPersistsAcrossRestart(t *testing.T) {
 
 func TestQueueFullCountsDrop(t *testing.T) {
 	channel := &Channel{queue: newReportQueue()}
+	defer channel.queue.drain()
 	channel.queue.maxReports = 1
 	channel.enqueue(Report{NodeID: 1})
 	channel.enqueue(Report{NodeID: 2}) // over capacity -> oldest evicted + counted
@@ -391,6 +396,8 @@ func TestCorruptForensicDropStateDegradesWithoutBlockingM1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("corrupt forensic state prevented channel creation: %v", err)
 	}
+	defer ch.queue.drain()
+	defer ch.forensicQueue.drain()
 	if got := ch.forensicDrops.Load(); got != 0 {
 		t.Fatalf("corrupt forensic state loaded as %d, want 0", got)
 	}
@@ -412,6 +419,7 @@ func TestCorruptForensicDropStateDegradesWithoutBlockingM1(t *testing.T) {
 
 func TestForensicNodeFairEviction(t *testing.T) {
 	q := newReportQueue()
+	defer q.drain()
 	q.maxReports = 3
 	start := testBase
 	for round := 0; round < 30; round++ {
@@ -436,6 +444,7 @@ func TestForensicNodeFairEviction(t *testing.T) {
 
 func TestR3ForensicFairEvictionMoreNodesThanCapacity(t *testing.T) {
 	q := newReportQueue()
+	defer q.drain()
 	q.maxReports = 3
 	base := testBase
 	dropped := make(map[int]int)

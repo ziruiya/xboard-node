@@ -547,7 +547,7 @@ func TestDomainIPSketchesUseOnlyKnownRealAddresses(t *testing.T) {
 
 func TestForensicEvictionPriority(t *testing.T) {
 	ch := &Channel{queue: newReportQueue(), forensicQueue: newReportQueue()}
-	t.Cleanup(func() { ch.forensicQueue.drain() })
+	t.Cleanup(func() { ch.queue.drain(); ch.forensicQueue.drain() })
 	ch.queue.maxReports = 1
 	ch.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}})
 	ch.enqueue(Report{NodeID: 1})

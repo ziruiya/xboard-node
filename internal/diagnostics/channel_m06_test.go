@@ -447,6 +447,7 @@ func TestM06DynamicNodeCounts(t *testing.T) {
 // reports, and every eviction is counted.
 func TestM06ByteBoundEvictsAndCounts(t *testing.T) {
 	ch := &Channel{queue: newReportQueue()}
+	defer ch.queue.drain()
 	ch.queue.maxBytes = 40000
 	big := Report{NodeID: 1, Users: make([]UserRow, 100)} // ~16.5KB estimated
 	enqueued := 0

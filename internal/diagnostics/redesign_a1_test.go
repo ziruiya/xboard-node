@@ -319,6 +319,7 @@ func TestLIFE_L3DrainingRejectsNewSketch(t *testing.T) {
 }
 
 func TestLIFE_L5SealedQueueSetReconciliation(t *testing.T) {
+	resetA3TestLedger(t)
 	q := newReportQueue()
 	q.maxReports = 2
 	q.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}},

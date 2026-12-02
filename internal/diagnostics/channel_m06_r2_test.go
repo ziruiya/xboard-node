@@ -74,6 +74,7 @@ func TestM06R2SustainedOverloadEvictionFairness(t *testing.T) {
 // survivor sets must rotate and their union must cover every node.
 func TestM06R2CapacityBelowNodeCountRotation(t *testing.T) {
 	ch := &Channel{queue: newReportQueue()}
+	defer ch.queue.drain()
 	ch.queue.maxReports = 10
 	base := time.Now().Add(-10 * windowSize).Truncate(windowSize)
 	const nodes = 17
@@ -129,6 +130,7 @@ func TestM06R2CapacityBelowNodeCountRotation(t *testing.T) {
 // entries are actually pruned.
 func TestM06R3NodeMapBoundedAndPruned(t *testing.T) {
 	q := newReportQueue()
+	defer q.drain()
 	now := time.Now()
 	drops := 0
 	onDrop := func() { drops++ }

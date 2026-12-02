@@ -13,6 +13,7 @@ import (
 // least once over six windows.
 func TestM06R2R1GPTCounterexampleRotation(t *testing.T) {
 	ch := &Channel{queue: newReportQueue()}
+	defer ch.queue.drain()
 	ch.queue.maxReports = 1
 	base := time.Now().Add(-6 * windowSize).Truncate(windowSize)
 	survivors := make(map[int]int)
@@ -50,6 +51,8 @@ func TestM06R2R1RotationSweep(t *testing.T) {
 	base := time.Now().Add(-20 * windowSize).Truncate(windowSize)
 	for _, combo := range combos {
 		ch := &Channel{queue: newReportQueue()}
+		defer ch.queue.drain()
+	defer ch.queue.drain()
 		ch.queue.maxReports = combo.cap
 		union := make(map[int]bool)
 		// Step-1 rotation sweeps the retained set by one node per
@@ -84,6 +87,7 @@ func TestM06R2R1RotationSweep(t *testing.T) {
 // 1, retention must alternate and both nodes must be retained.
 func TestM06R2R1R1ByteCapRotation(t *testing.T) {
 	ch := &Channel{queue: newReportQueue()}
+	defer ch.queue.drain()
 	ch.queue.maxBytes = 1000 // one 512B report fits; two do not
 	base := time.Now().Add(-4 * windowSize).Truncate(windowSize)
 	retained := make(map[int]int)
@@ -113,6 +117,7 @@ func TestM06R2R1R1ByteCapRotation(t *testing.T) {
 // array does not retain the removed report's data.
 func TestM06R3R1PopZeroesSlot(t *testing.T) {
 	q := newReportQueue()
+	defer q.drain()
 	r := Report{NodeID: 7, Users: make([]UserRow, 3)}
 	q.push(r, time.Now(), func() {})
 	backing := q.items[:cap(q.items)]
@@ -127,6 +132,7 @@ func TestM06R3R1PopZeroesSlot(t *testing.T) {
 // GPT M-06-R3-R1: eviction removal must clear the vacated tail slot.
 func TestM06R3R1RemoveAtZeroesTail(t *testing.T) {
 	q := newReportQueue()
+	defer q.drain()
 	for n := 1; n <= 3; n++ {
 		q.push(Report{NodeID: n, Users: make([]UserRow, n)}, time.Now(), func() {})
 	}
@@ -148,6 +154,7 @@ func TestM06R3R1RemoveAtZeroesTail(t *testing.T) {
 // a within-cap report is still admitted.
 func TestM06R3R1OversizedSingleReportRejected(t *testing.T) {
 	ch := &Channel{queue: newReportQueue()}
+	defer ch.queue.drain()
 	ch.queue.maxBytes = 1000
 	ch.enqueue(Report{NodeID: 1}) // ~512B estimated: admitted
 	if got := ch.queue.len(); got != 1 {

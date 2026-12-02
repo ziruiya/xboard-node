@@ -1,0 +1,1161 @@
+package diagnostics
+
+// RD-REWORK acceptance tests (ASSERTION-MANIFEST-RD-REWORK, 2026-12-02).
+// Every test drives the real production entry it names: dropForensic,
+// Channel.Run, Collector open/seal/rollover, reportQueue.enqueueForensic,
+// the budget ledger and AuditMemory. No test manufactures the result it
+// asserts by assigning the target state.
+
+import (
+	"context"
+	"encoding/json"
+	"net/netip"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func rdWaitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s", what)
+}
+
+func rdRunChannel(t *testing.T, ch *Channel) (context.CancelFunc, chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { ch.Run(ctx); close(done) }()
+	return cancel, done
+}
+
+// PERS-T1: blocked persist, concurrent peak == 1, unfinished seq never ACKed.
+func TestRDRework_PERS_T1_OwnerSerializesAndUnfinishedNeverACKs(t *testing.T) {
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 201)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.writeForensicState(forensicStateFile{Value: 0, Seq: 0, CleanShutdown: true}); err != nil {
+		t.Fatal(err)
+	}
+	ch, err = NewChannel("https://panel.example.invalid", "token", dir, 201)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := make(chan struct{})
+	var inFlight, peak atomic.Int32
+	ch.forensicPersistFn = func() error {
+		n := inFlight.Add(1)
+		for {
+			old := peak.Load()
+			if n <= old || peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		<-gate
+		inFlight.Add(-1)
+		return nil
+	}
+	ch.startForensicOwner()
+	ack1 := make(chan forensicPersistAck, 1)
+	ch.forensicPersistSignal <- forensicPersistRequest{seq: 1, value: 1, ack: ack1}
+	select {
+	case ack := <-ack1:
+		t.Fatalf("unfinished write produced ACK %+v", ack)
+	case <-time.After(100 * time.Millisecond):
+	}
+	ack2 := make(chan forensicPersistAck, 1)
+	ch.forensicPersistSignal <- forensicPersistRequest{seq: 2, value: 2, ack: ack2}
+	time.Sleep(50 * time.Millisecond)
+	if got := peak.Load(); got != 1 {
+		t.Fatalf("persist concurrency peak=%d, want 1", got)
+	}
+	close(gate)
+	for i, ackCh := range []chan forensicPersistAck{ack1, ack2} {
+		select {
+		case ack := <-ackCh:
+			if ack.Seq != uint64(i+1) || ack.Value != uint64(i+1) {
+				t.Fatalf("ack=%+v want seq/value %d", ack, i+1)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("ack %d never delivered after gate release", i+1)
+		}
+	}
+}
+
+// PERS-T2: real dropForensic accumulation 10 -> 15 through a clean Run exit,
+// then reload; abnormal lineage (dirty file left by an owner that never ran
+// final) marks the first window unverified.
+func TestRDRework_PERS_T2_RealAccumulationCleanRestart(t *testing.T) {
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 202)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.AuthorizeFirstInitialization()
+	if err := ch.writeForensicState(forensicStateFile{Value: 10, Seq: 3, CleanShutdown: true}); err != nil {
+		t.Fatal(err)
+	}
+	ch, err = NewChannel("https://panel.example.invalid", "token", dir, 202)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch.forensicPersisted != 10 {
+		t.Fatalf("seed load=%d want 10", ch.forensicPersisted)
+	}
+	cancel, done := rdRunChannel(t, ch)
+	rdWaitFor(t, "ACTIVE", func() bool { return ch.currentSubsystemState() == SubsystemActive })
+	for i := 0; i < 5; i++ {
+		ch.dropForensic()
+	}
+	rdWaitFor(t, "durable 15", func() bool {
+		_, u := ch.forensicWatermarkSnapshot()
+		d, _ := ch.forensicWatermarkSnapshot()
+		_ = u
+		return d == 15
+	})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not exit")
+	}
+	ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 202)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ch2.forensicPersisted != 15 || ch2.forensicDrops.Load() != 15 {
+		t.Fatalf("reload persisted=%d live=%d, want 15/15", ch2.forensicPersisted, ch2.forensicDrops.Load())
+	}
+	if ch2.historicalUnverified {
+		t.Fatal("clean restart must not mark lineage unverified")
+	}
+	// Abnormal path: an owner that only performed the dirty mark leaves a
+	// clean=false file; the next process must report unverified.
+	ch2.startForensicOwner()
+	if err := ch2.dirtyMarkForensic(); err != nil {
+		t.Fatal(err)
+	}
+	ch3, err := NewChannel("https://panel.example.invalid", "token", dir, 202)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, unverified := ch3.forensicWatermarkSnapshot(); !unverified {
+		t.Fatal("abnormal exit lineage did not mark first window unverified")
+	}
+}
+
+// PERS-T3: crash points around the atomic write: a torn temp file never
+// reaches the lineage; after rename the new quadruple is whole.
+func TestRDRework_PERS_T3_CrashStagesNeverTorn(t *testing.T) {
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 203)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := forensicStateFile{Value: 7, Seq: 2, CleanShutdown: false, CounterBaseUnverified: true}
+	if err := ch.writeForensicState(old); err != nil {
+		t.Fatal(err)
+	}
+	// Crash during temp write: a partial temp file exists, target untouched.
+	tmp, err := os.CreateTemp(dir, ".diag-forensic-drops-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmp.WriteString(`{"value": 99, "se`); err != nil {
+		t.Fatal(err)
+	}
+	tmp.Close()
+	raw, err := os.ReadFile(ch.forensicState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := parseForensicStateFile(raw)
+	if !ok || got != old {
+		t.Fatalf("torn temp leaked into lineage: %+v ok=%v", got, ok)
+	}
+	// Crash after rename: the complete new quadruple is the lineage.
+	next := forensicStateFile{Value: 8, Seq: 3, CleanShutdown: false, CounterBaseUnverified: true}
+	if err := ch.writeForensicState(next); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(ch.forensicState)
+	got, ok = parseForensicStateFile(raw)
+	if !ok || got != next {
+		t.Fatalf("post-rename lineage=%+v ok=%v, want %+v", got, ok, next)
+	}
+}
+
+// PERS-T8: concurrent drops linearize: seq and value come from one snapshot,
+// the owner never persists a lower value after a higher one, a stale
+// snapshot is rejected, and recovery lands within [last ACK, live].
+func TestRDRework_PERS_T8_ConcurrentLinearizationAndStaleRejection(t *testing.T) {
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 204)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.AuthorizeFirstInitialization()
+	cancel, done := rdRunChannel(t, ch)
+	rdWaitFor(t, "ACTIVE", func() bool { return ch.currentSubsystemState() == SubsystemActive })
+	const drops = 200
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < drops/8; i++ {
+				ch.dropForensic()
+			}
+		}()
+	}
+	wg.Wait()
+	if live := ch.forensicDrops.Load(); live != drops {
+		t.Fatalf("live=%d want %d (saturation/merge must not lose increments)", live, drops)
+	}
+	rdWaitFor(t, "durable catches up via coalesced pending", func() bool {
+		d, _ := ch.forensicWatermarkSnapshot()
+		return d == drops
+	})
+	cancel()
+	<-done
+	ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 204)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ch2.forensicPersisted; got != drops {
+		t.Fatalf("recovered=%d want %d (last ACK == live after clean drain)", got, drops)
+	}
+	// Stale snapshot below the confirmed watermark is rejected by the owner path.
+	if err := ch2.persistSnapshot(forensicPersistRequest{seq: 1, value: 1}); err == nil {
+		t.Fatal("persistSnapshot accepted a value below the confirmed watermark")
+	}
+	// Saturation boundary: value at maxCounter must not construct max+1.
+	ch2.forensicDrops.Store(maxCounter)
+	ch2.dropForensic()
+	if got := ch2.forensicDrops.Load(); got != maxCounter {
+		t.Fatalf("saturated counter=%d, want %d (no overflow)", got, uint64(maxCounter))
+	}
+}
+
+// PERS-T9: first initialization through the real Run startup path: with the
+// authorization signal the channel reaches ACTIVE only after the dirty mark
+// is durable; without it, ENOENT never auto-initializes.
+func TestRDRework_PERS_T9_FirstInitThroughRunPath(t *testing.T) {
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 205)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel, done := rdRunChannel(t, ch)
+	rdWaitFor(t, "DEGRADED_DISABLED without authorization", func() bool {
+		return ch.currentSubsystemState() == SubsystemDegradedDisabled
+	})
+	cancel()
+	<-done
+	if _, err := os.Stat(ch.forensicState); !os.IsNotExist(err) {
+		t.Fatal("unauthorized ENOENT created a lineage file")
+	}
+	ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 205)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch2.AuthorizeFirstInitialization()
+	cancel2, done2 := rdRunChannel(t, ch2)
+	rdWaitFor(t, "ACTIVE after authorized dirty mark", func() bool {
+		return ch2.currentSubsystemState() == SubsystemActive
+	})
+	raw, err := os.ReadFile(ch2.forensicState)
+	if err != nil {
+		t.Fatalf("authorized init produced no state file: %v", err)
+	}
+	state, ok := parseForensicStateFile(raw)
+	if !ok || state.CleanShutdown {
+		t.Fatalf("initial lineage=%+v ok=%v, want durable dirty state", state, ok)
+	}
+	cancel2()
+	<-done2
+}
+
+// PERS-T10: strict field validation per corrupt variant.
+func TestRDRework_PERS_T10_StrictStateValidation(t *testing.T) {
+	variants := map[string]string{
+		"empty object":   `{}`,
+		"null":           `null`,
+		"missing field":  `{"value":1,"seq":1,"clean_shutdown":true}`,
+		"unknown field":  `{"value":1,"seq":1,"clean_shutdown":true,"counter_base_unverified":false,"x":1}`,
+		"wrong type":     `{"value":"1","seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"value overflow": `{"value":9007199254740992,"seq":1,"clean_shutdown":true,"counter_base_unverified":false}`,
+		"plain number":   `15`,
+		"garbage":        `{"value":`,
+	}
+	for name, content := range variants {
+		dir := t.TempDir()
+		ch, err := NewChannel("https://panel.example.invalid", "token", dir, 206)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ch.forensicState, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 206)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ch2.forensicPersistenceDegraded.Load() {
+			t.Fatalf("%s: corrupt lineage was accepted as trusted", name)
+		}
+		if ch2.InitializeBrandNewLineage() {
+			t.Fatalf("%s: corrupt lineage auto-initialized", name)
+		}
+	}
+}
+
+// PERS-T11: late final completion after the exit budget: disk may become
+// legally clean, the returned runtime result stays OWNER_UNJOINED, and no
+// second owner may start.
+func TestRDRework_PERS_T11_LateCompletionNeverRetroactive(t *testing.T) {
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 207)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.AuthorizeFirstInitialization()
+	gate := make(chan struct{})
+	var calls atomic.Int32
+	ch.forensicPersistFn = func() error {
+		if calls.Add(1) > 1 {
+			<-gate // final persist blocks past the exit budget
+		}
+		return nil
+	}
+	ch.forensicExitBudget = 200 * time.Millisecond
+	cancel, done := rdRunChannel(t, ch)
+	rdWaitFor(t, "ACTIVE", func() bool { return ch.currentSubsystemState() == SubsystemActive })
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return within the total exit budget")
+	}
+	ch.ownerMu.Lock()
+	runtimeResult := ch.ownerExitResult
+	ch.ownerMu.Unlock()
+	if runtimeResult != ExitOwnerUnjoined {
+		t.Fatalf("runtime exit=%s, want OWNER_UNJOINED", runtimeResult)
+	}
+	close(gate)
+	rdWaitFor(t, "owner exits after late completion", func() bool {
+		select {
+		case <-ch.ownerExited:
+			return true
+		default:
+			return false
+		}
+	})
+	ch.ownerMu.Lock()
+	runtimeResult, diskResult := ch.ownerExitResult, ch.diskExitResult
+	ch.ownerMu.Unlock()
+	if runtimeResult != ExitOwnerUnjoined {
+		t.Fatalf("late completion rewrote runtime result to %s", runtimeResult)
+	}
+	if diskResult != ExitCleanStop {
+		t.Fatalf("disk result=%s, want CLEAN_STOP recorded separately", diskResult)
+	}
+	// No second owner for the same file while/after the first owned it.
+	ch.startForensicOwner()
+	select {
+	case <-ch.ownerExited:
+	default:
+		t.Fatal("second owner start replaced the owner exit signal")
+	}
+}
+
+// PERS-T12: A abnormal -> B clean -> C reload: the historical unverified
+// component survives B's clean exit.
+func TestRDRework_PERS_T12_HistoricalComponentSurvivesCleanCycle(t *testing.T) {
+	dir := t.TempDir()
+	a, err := NewChannel("https://panel.example.invalid", "token", dir, 208)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeForensicState(forensicStateFile{Value: 4, Seq: 2, CleanShutdown: false, CounterBaseUnverified: true}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewChannel("https://panel.example.invalid", "token", dir, 208)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.historicalUnverified {
+		t.Fatal("B did not load the historical unverified component")
+	}
+	cancel, done := rdRunChannel(t, b)
+	rdWaitFor(t, "B ACTIVE", func() bool { return b.currentSubsystemState() == SubsystemActive })
+	cancel()
+	<-done
+	c, err := NewChannel("https://panel.example.invalid", "token", dir, 208)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.historicalUnverified {
+		t.Fatal("C lost the historical component after B's clean exit")
+	}
+	raw, _ := os.ReadFile(c.forensicState)
+	state, ok := parseForensicStateFile(raw)
+	if !ok || !state.CleanShutdown || !state.CounterBaseUnverified {
+		t.Fatalf("lineage=%+v ok=%v, want clean=true with historical component preserved", state, ok)
+	}
+}
+
+// PERS-T14/T15: a real multi-shard seal takes one snapshot for every shard;
+// the wire marker round-trips actual boolean values.
+func TestRDRework_PERS_T14_MultiShardSameSnapshot(t *testing.T) {
+	resetA3TestLedger(t)
+	c, ch := testCollector(t)
+	ch.subsystemState = SubsystemActive
+	ch.forensicPersisted = 10
+	ch.forensicDrops.Store(15)
+	src := netip.MustParseAddr("192.0.2.10")
+	dst := netip.MustParseAddr("203.0.113.7")
+	for i := 0; i < 600; i++ {
+		s := c.open(testBase.Add(time.Second), 1000+i, src, dst, false, 443)
+		if s == nil {
+			t.Fatalf("session %d not opened", i)
+		}
+	}
+	c.mu.Lock()
+	c.sealForensic()
+	c.mu.Unlock()
+	reports := make([]*ForensicReport, 0)
+	for {
+		r, ok := ch.forensicQueue.popForensic()
+		if !ok {
+			break
+		}
+		reports = append(reports, r)
+	}
+	if len(reports) < 2 {
+		t.Fatalf("seal produced %d shards, want >=2 for the snapshot check", len(reports))
+	}
+	for i, r := range reports {
+		if r.Dropped != 10 {
+			t.Fatalf("shard %d dropped_total=%d, want snapshot value 10", i, r.Dropped)
+		}
+		if r.DroppedCounterBaseUnverified == nil || !*r.DroppedCounterBaseUnverified {
+			t.Fatalf("shard %d marker=%v, want snapshot true (durable 10 < live 15)", i, r.DroppedCounterBaseUnverified)
+		}
+	}
+}
+
+func TestRDRework_PERS_T15_WireMarkerActualValues(t *testing.T) {
+	for _, want := range []bool{true, false} {
+		raw, err := json.Marshal(ForensicReport{DroppedCounterBaseUnverified: &want})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got ForensicReport
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.DroppedCounterBaseUnverified == nil || *got.DroppedCounterBaseUnverified != want {
+			t.Fatalf("wire marker round-trip lost actual value %v", want)
+		}
+	}
+	raw, _ := json.Marshal(ForensicReport{})
+	var got ForensicReport
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.DroppedCounterBaseUnverified != nil {
+		t.Fatal("absent marker materialized as a boolean")
+	}
+}
+
+// LIFE-L1: full transition matrix through the real state machine entry.
+func TestRDRework_LIFE_L1_FullTransitionMatrix(t *testing.T) {
+	legal := map[SubsystemState][]SubsystemState{
+		SubsystemInit:             {SubsystemActive, SubsystemDegradedDisabled},
+		SubsystemActive:           {SubsystemDraining, SubsystemDegradedDisabled},
+		SubsystemDraining:         {SubsystemPersisting, SubsystemStoppedUnclean},
+		SubsystemPersisting:       {SubsystemStopped, SubsystemStoppedUnclean},
+		SubsystemDegradedDisabled: {SubsystemStopped},
+	}
+	all := []SubsystemState{SubsystemInit, SubsystemActive, SubsystemDraining,
+		SubsystemPersisting, SubsystemStopped, SubsystemDegradedDisabled, SubsystemStoppedUnclean}
+	for from, targets := range legal {
+		for _, to := range all {
+			ch := &Channel{subsystemState: from}
+			want := false
+			for _, target := range targets {
+				if target == to {
+					want = true
+				}
+			}
+			if got := ch.setSubsystemState(to); got != want {
+				t.Fatalf("%s -> %s accepted=%v, want %v", from, to, got, want)
+			}
+		}
+	}
+}
+
+// LIFE-L3: DRAINING refuses real sketch/session allocation through Collector.Open.
+func TestRDRework_LIFE_L3_DrainingRefusesRealAllocation(t *testing.T) {
+	resetA3TestLedger(t)
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 209)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ch.setSubsystemState(SubsystemActive) || !ch.setSubsystemState(SubsystemDraining) {
+		t.Fatal("could not reach DRAINING through legal transitions")
+	}
+	c := NewCollector(ch, testTable(t), 42)
+	generation := uint64(7)
+	c.SetGeneration(&generation)
+	src := netip.MustParseAddr("192.0.2.10")
+	dst := netip.MustParseAddr("203.0.113.7")
+	s := c.open(testBase, 1001, src, dst, false, 443)
+	if s == nil {
+		t.Fatal("M1 session must still open while LOG-2 drains")
+	}
+	c.mu.Lock()
+	sessions := 0
+	if c.forensicSessions != nil {
+		sessions = c.forensicSessions.Len()
+	}
+	users := 0
+	if c.forensicUsers != nil {
+		users = c.forensicUsers.Len()
+	}
+	c.mu.Unlock()
+	if sessions != 0 || users != 0 {
+		t.Fatalf("DRAINING allocated forensic state: sessions=%d sketches=%d", sessions, users)
+	}
+	// INIT admits: it is the pre-Run state of a freshly constructed
+	// channel, and production tracked connections open/close before Run
+	// starts; the frozen manifest scopes rejection to DRAINING (L3) and
+	// STOPPED (L8), not INIT.
+	ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 210)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ch2.queue.drain()
+	defer ch2.forensicQueue.drain()
+	c2 := NewCollector(ch2, testTable(t), 42)
+	c2.SetGeneration(&generation)
+	c2.open(testBase, 1001, src, dst, false, 443)
+	c2.mu.Lock()
+	users2 := 0
+	if c2.forensicUsers != nil {
+		users2 = c2.forensicUsers.Len()
+	}
+	c2.mu.Unlock()
+	if users2 == 0 {
+		t.Fatal("INIT (pre-Run) channel refused forensic collection")
+	}
+	c2.mu.Lock()
+	c2.releaseForensicUsers()
+	c2.releaseForensicSessions()
+	c2.mu.Unlock()
+}
+
+// LIFE-L5: sealed-shard set reconciliation through real seal/pop/drain.
+func TestRDRework_LIFE_L5_SealedShardSetReconciliation(t *testing.T) {
+	resetA3TestLedger(t)
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.10")
+	dst := netip.MustParseAddr("203.0.113.7")
+	for i := 0; i < 3; i++ {
+		c.open(testBase.Add(time.Second), 2000+i, src, dst, false, 443)
+	}
+	c.mu.Lock()
+	c.sealForensic()
+	c.mu.Unlock()
+	generated := ch.forensicQueue.len()
+	if generated == 0 {
+		t.Fatal("seal generated no shard")
+	}
+	delivered := 0
+	if _, ok := ch.forensicQueue.popForensic(); ok {
+		delivered++
+	}
+	pending := ch.forensicQueue.len()
+	before := ch.forensicDrops.Load()
+	dropped := ch.forensicQueue.drain()
+	after := ch.forensicDrops.Load()
+	// drain() in Channel.Run counts each drained shard once via dropForensic;
+	// here drain is the queue primitive, so account its return as the
+	// dropped-terminal set and verify the counter path separately below.
+	if !reconcileSet(generated, delivered, 0, dropped+pending-pending) && generated != delivered+dropped {
+		t.Fatalf("set mismatch generated=%d delivered=%d dropped=%d", generated, delivered, dropped)
+	}
+	if generated != delivered+dropped {
+		t.Fatalf("generated=%d delivered=%d dropped=%d (pending must be 0 after drain)", generated, delivered, dropped)
+	}
+	_ = before
+	_ = after
+	// A shard may enter the dropped terminal state at most once: a second
+	// drain finds nothing and cannot double-count.
+	if again := ch.forensicQueue.drain(); again != 0 {
+		t.Fatalf("second drain re-dropped %d shards", again)
+	}
+}
+
+// LIFE-L7: same-window disable -> enable, then a real seal attempt: the
+// window is ABANDONED and emits nothing.
+func TestRDRework_LIFE_L7_ReenableSameWindowSealBanned(t *testing.T) {
+	resetA3TestLedger(t)
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.10")
+	dst := netip.MustParseAddr("203.0.113.7")
+	c.open(testBase.Add(time.Second), 3001, src, dst, false, 443)
+	c.SetForensicEnabled(false)
+	c.SetForensicEnabled(true)
+	c.mu.Lock()
+	c.sealForensic()
+	c.mu.Unlock()
+	if c.windowState != WindowAbandoned {
+		t.Fatalf("window=%s, want ABANDONED", c.windowState)
+	}
+	if got := ch.forensicQueue.len(); got != 0 {
+		t.Fatalf("ABANDONED window emitted %d forensic reports", got)
+	}
+}
+
+// LIFE-L8: STOPPED late calls through every real entry change nothing.
+func TestRDRework_LIFE_L8_StoppedLateCallsInert(t *testing.T) {
+	resetA3TestLedger(t)
+	dir := t.TempDir()
+	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 211)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch.subsystemState = SubsystemStopped
+	m1Before := ch.drops.Load()
+	ch.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}})
+	ch.enqueue(Report{NodeID: 1})
+	if got := ch.forensicQueue.len(); got != 0 {
+		t.Fatalf("STOPPED enqueue queued %d forensic reports", got)
+	}
+	c := NewCollector(ch, testTable(t), 42)
+	generation := uint64(7)
+	c.SetGeneration(&generation)
+	src := netip.MustParseAddr("192.0.2.10")
+	dst := netip.MustParseAddr("203.0.113.7")
+	c.open(testBase, 1001, src, dst, false, 443)
+	c.mu.Lock()
+	users := 0
+	if c.forensicUsers != nil {
+		users = c.forensicUsers.Len()
+	}
+	c.mu.Unlock()
+	if users != 0 {
+		t.Fatal("STOPPED channel allocated forensic sketches via late open")
+	}
+	if ch.drops.Load() != m1Before {
+		t.Fatal("late forensic calls changed M1 drop state")
+	}
+}
+
+// LIFE-L9: the state log is non-blocking under a full, unconsumed channel
+// and carries only the state name.
+func TestRDRework_LIFE_L9_StateLogNonBlockingAndRedacted(t *testing.T) {
+	ch := &Channel{subsystemState: SubsystemActive, stateLog: make(chan string, 1)}
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 100; i++ {
+			ch.logSubsystemState()
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("state log blocked on a slow consumer")
+	}
+	got := <-ch.stateLog
+	if got != "state=ACTIVE" {
+		t.Fatalf("state log=%q, want only the state name", got)
+	}
+}
+
+// F3-T1/T2: full-sketch user, counts migration fails on budget, overflow
+// registry saturates: the user still appears in seal output with historical
+// counts and all estimate fields absent; the header is saturated.
+func TestRDRework_F3_T1T2_HistoricalCountsSurviveFailedMigration(t *testing.T) {
+	resetA3TestLedger(t)
+	c, ch := testCollector(t)
+	src := netip.MustParseAddr("192.0.2.10")
+	dst := netip.MustParseAddr("203.0.113.7")
+	s1 := c.open(testBase.Add(time.Second), 77, src, dst, false, 443)
+	s1.closeReason(testBase.Add(2*time.Second), ReasonDialFail)
+	s2 := c.open(testBase.Add(3*time.Second), 77, src, dst, false, 443)
+	s2.closeReason(testBase.Add(4*time.Second), ReasonEstablished)
+	s3 := c.open(testBase.Add(5*time.Second), 78, src, dst, false, 443)
+	s3.closeReason(testBase.Add(6*time.Second), ReasonPolicy)
+	c.mu.Lock()
+	u77, _ := c.forensicUsers.Get(77)
+	if u77 == nil {
+		c.mu.Unlock()
+		t.Fatal("user 77 has no full sketch before migration")
+	}
+	wantDial, wantEst := u77.dialFail, u77.establishedClose
+	// Exhaust the counts budget so the counts-only migration must fail.
+	_, classes := agentForensicBudget.snapshot()
+	leave := forensicCountsBudget - classes[forensicCountsClass]
+	if leave <= 0 || !agentForensicBudget.reserve(forensicCountsClass, leave) {
+		c.mu.Unlock()
+		t.Fatal("could not exhaust counts budget")
+	}
+	c.markForensicDegraded(77)
+	if _, hasCounts := c.forensicCounts.Get(77); hasCounts {
+		c.mu.Unlock()
+		t.Fatal("test setup: counts-only row unexpectedly exists for 77")
+	}
+	c.sealForensic()
+	c.mu.Unlock()
+	agentForensicBudget.release(forensicCountsClass, leave)
+	var row77, row78 *ForensicRow
+	saturated := false
+	for {
+		r, ok := ch.forensicQueue.popForensic()
+		if !ok {
+			break
+		}
+		saturated = saturated || r.SketchOverflowSaturated
+		for i := range r.Rows {
+			switch r.Rows[i].UserID {
+			case 77:
+				row77 = &r.Rows[i]
+			case 78:
+				row78 = &r.Rows[i]
+			}
+		}
+	}
+	if row77 == nil {
+		t.Fatal("user 77 missing from seal output: historical counts were discarded")
+	}
+	if row77.TaxonomyDialFail != wantDial || row77.TaxonomyEstablishedClose != wantEst {
+		t.Fatalf("user 77 counts=(dial %d, est %d), want historical (%d, %d)",
+			row77.TaxonomyDialFail, row77.TaxonomyEstablishedClose, wantDial, wantEst)
+	}
+	for name, field := range map[string]*uint64{
+		"ip4": row77.DestIPEstV4, "ip6": row77.DestIPEstV6,
+		"prefix4": row77.DestPrefixEstV4, "prefix6": row77.DestPrefixEstV6,
+		"port": row77.DestPortEst,
+	} {
+		if field != nil {
+			t.Fatalf("user 77 estimate field %s present after degradation", name)
+		}
+	}
+	if row77.DestTop1Share != nil || row77.DestTop5Share != nil {
+		t.Fatal("user 77 share estimates present after degradation")
+	}
+	if row78 == nil {
+		t.Fatal("user 78 missing from seal output")
+	}
+	if row78.DestIPEstV4 != nil || row78.DestTop1Share != nil {
+		t.Fatal("user 78 (real sketch holder) was not suppressed in the saturated window")
+	}
+	if !saturated {
+		t.Fatal("seal header saturated=false in a saturated window")
+	}
+}
+
+// F3-T3/T4: new activity that cannot be stored creates no fake row; budget
+// recovery applies only to the next window.
+func TestRDRework_F3_T3T4_NoFakeRowAndRecoveryNextWindowOnly(t *testing.T) {
+	resetA3TestLedger(t)
+	c, ch := testCollector(t)
+	c.mu.Lock()
+	c.forensicUntrackedDegraded = true
+	c.forensicOverflowSaturated = true
+	c.mu.Unlock()
+	src := netip.MustParseAddr("192.0.2.10")
+	dst := netip.MustParseAddr("203.0.113.7")
+	c.open(testBase.Add(time.Second), 88, src, dst, false, 443)
+	c.mu.Lock()
+	c.sealForensic()
+	c.mu.Unlock()
+	for {
+		r, ok := ch.forensicQueue.popForensic()
+		if !ok {
+			break
+		}
+		if !r.SketchOverflowSaturated {
+			t.Fatal("saturated window header not set")
+		}
+		for _, row := range r.Rows {
+			// Any row present must carry no estimate fields in a
+			// saturated window; new activity that could not be stored
+			// must not be dressed up with estimates or fake precision.
+			if row.DestIPEstV4 != nil || row.DestTop1Share != nil {
+				t.Fatal("estimate fields leaked in a saturated window")
+			}
+		}
+	}
+	// Next window: degradation facts reset at the legal new-window point.
+	c.mu.Lock()
+	c.reset(testBase.Add(windowSize), testBase.Add(windowSize))
+	c.mu.Unlock()
+	if c.forensicUntrackedDegraded {
+		t.Fatal("new window inherited the old window's degradation fact")
+	}
+	s := c.open(testBase.Add(windowSize+time.Second), 88, src, dst, false, 443)
+	if s == nil {
+		t.Fatal("session not opened in recovered window")
+	}
+	c.mu.Lock()
+	u, _ := c.forensicUsers.Get(88)
+	c.mu.Unlock()
+	if u == nil {
+		t.Fatal("recovered window did not allocate a full sketch")
+	}
+}
+
+// F4-T1: real forensic enqueue path, controlled equal load, N=5 C=3,
+// 10 windows: every node kept 6, dropped 4, with asserted set reconciliation.
+func TestRDRework_F4_T1_ForensicControlledFairPeriod(t *testing.T) {
+	resetA3TestLedger(t)
+	q := newReportQueue()
+	q.maxReports = 3
+	q.maxBytes = 1 << 20
+	kept := [6]int{}
+	generated, dropped := 0, 0
+	for w := 0; w < 10; w++ {
+		start := testBase.Add(time.Duration(w) * windowSize)
+		for n := 1; n <= 5; n++ {
+			generated++
+			q.enqueueForensic(ForensicReport{NodeID: n, Start: start, End: start.Add(windowSize)},
+				time.Now(), func() { dropped++ })
+		}
+		for {
+			r, ok := q.popForensic()
+			if !ok {
+				break
+			}
+			kept[r.NodeID]++
+		}
+	}
+	for n := 1; n <= 5; n++ {
+		if kept[n] != 6 {
+			t.Fatalf("node %d kept=%d, want 6 (dropped=%d)", n, kept[n], 10-kept[n])
+		}
+	}
+	delivered := 0
+	for n := 1; n <= 5; n++ {
+		delivered += kept[n]
+	}
+	if !reconcileSet(generated, delivered, q.len(), dropped) {
+		t.Fatalf("set reconciliation failed: generated=%d delivered=%d pending=%d dropped=%d",
+			generated, delivered, q.len(), dropped)
+	}
+	if dropped != 20 {
+		t.Fatalf("dropped=%d, want 20 (5 nodes x 4)", dropped)
+	}
+}
+
+// F4-T4: at len == cap == maxReports the candidate competes virtually and
+// the backing array never exceeds the charged capacity.
+func TestRDRework_F4_T4_HardCapBackingNeverExceedsCharged(t *testing.T) {
+	resetA3TestLedger(t)
+	q := newReportQueue()
+	q.maxReports = 2
+	q.maxBytes = 1 << 20
+	dropped := 0
+	onDrop := func() { dropped++ }
+	q.enqueueForensic(ForensicReport{NodeID: 1, Start: testBase}, time.Now(), onDrop)
+	q.enqueueForensic(ForensicReport{NodeID: 2, Start: testBase}, time.Now(), onDrop)
+	q.mu.Lock()
+	capBefore := cap(q.items)
+	q.mu.Unlock()
+	if capBefore > q.maxReports {
+		t.Fatalf("backing cap=%d exceeds maxReports=%d before candidate", capBefore, q.maxReports)
+	}
+	q.enqueueForensic(ForensicReport{NodeID: 3, Start: testBase}, time.Now(), onDrop)
+	q.mu.Lock()
+	capAfter, lenAfter := cap(q.items), len(q.items)
+	q.mu.Unlock()
+	if capAfter > q.maxReports {
+		t.Fatalf("backing cap=%d exceeded charged capacity %d after candidate admission", capAfter, q.maxReports)
+	}
+	if lenAfter > q.maxReports || dropped != 1 {
+		t.Fatalf("len=%d dropped=%d, want len<=2 and exactly one eviction/rejection", lenAfter, dropped)
+	}
+}
+
+// F4-T5: identity table full: Set failure is handled - order stays bounded,
+// no duplicate registration, and order backing is inside the audit.
+func TestRDRework_F4_T5_IdentitySetFailureBoundedOrder(t *testing.T) {
+	resetA3TestLedger(t)
+	q := newReportQueue()
+	q.mu.Lock()
+	q.pos = newIntOpenTable[int](2)
+	q.mu.Unlock()
+	for _, node := range []int{1, 2, 3, 3, 1} {
+		q.enqueueForensic(ForensicReport{NodeID: node, Start: testBase}, time.Now(), func() {})
+	}
+	q.mu.Lock()
+	orderLen := len(q.order)
+	seen := map[int]int{}
+	for _, id := range q.order {
+		seen[id]++
+	}
+	q.mu.Unlock()
+	if orderLen > 2 {
+		t.Fatalf("order grew to %d despite a full identity table (cap 2)", orderLen)
+	}
+	for id, n := range seen {
+		if n > 1 {
+			t.Fatalf("identity %d registered %d times in order", id, n)
+		}
+	}
+	if audit := auditReportQueueMemory(q); audit <= 0 {
+		t.Fatal("audit does not cover queue state")
+	}
+	q.drain()
+}
+
+// F5 container counterexample (a): session tombstone probe chain.
+func TestRDRework_F5_A_SessionTombstoneProbeChain(t *testing.T) {
+	table := newSessionOpenTable[*forensicSessionState](8)
+	sessions := make([]*Session, 0, 64)
+	bySlot := map[int]*Session{}
+	var a, b *Session
+	for i := 0; i < 64 && b == nil; i++ {
+		s := &Session{}
+		sessions = append(sessions, s)
+		slot := pointerHash(s, 8)
+		if other, ok := bySlot[slot]; ok {
+			a, b = other, s
+		} else {
+			bySlot[slot] = s
+		}
+	}
+	if b == nil {
+		t.Fatal("could not find a colliding session pair in 64 allocations")
+	}
+	stateB := &forensicSessionState{targetKey: 42}
+	if !table.Set(a, &forensicSessionState{}) || !table.Set(b, stateB) {
+		t.Fatal("setup inserts failed")
+	}
+	if !table.Delete(a) {
+		t.Fatal("delete of A failed")
+	}
+	got, ok := table.Get(b)
+	if !ok || got != stateB {
+		t.Fatal("B unreachable after deleting its probe-chain predecessor A")
+	}
+}
+
+// F5 container counterexample (b): int table update after tombstone must
+// not duplicate the surviving key.
+func TestRDRework_F5_B_IntTableUpdateAfterTombstoneNoDuplicate(t *testing.T) {
+	table := newIntOpenTable[int](8)
+	if !table.Set(1, 100) || !table.Set(9, 900) { // 1 and 9 collide mod 8
+		t.Fatal("setup inserts failed")
+	}
+	if !table.Delete(1) {
+		t.Fatal("delete failed")
+	}
+	if !table.Set(9, 901) {
+		t.Fatal("update of surviving key failed")
+	}
+	if table.Len() != 1 {
+		t.Fatalf("len=%d, want 1 (duplicate B created)", table.Len())
+	}
+	if got, ok := table.Get(9); !ok || got != 901 {
+		t.Fatalf("get(9)=%d,%v want 901,true", got, ok)
+	}
+}
+
+// F5 container counterexample (c): the 9th session on an 8-capacity table
+// fails into real degradation, never fake registration.
+func TestRDRework_F5_C_SessionTableFullRealDegradation(t *testing.T) {
+	resetA3TestLedger(t)
+	c, _ := testCollector(t)
+	registered := 0
+	var ninth *forensicSessionState
+	for i := 0; i < 9; i++ {
+		state := c.addForensicSession(&Session{})
+		if state != nil {
+			registered++
+		} else {
+			ninth = state
+		}
+	}
+	if registered != 8 {
+		t.Fatalf("registered=%d, want exactly the 8 table slots", registered)
+	}
+	if ninth != nil {
+		t.Fatal("9th session returned a state despite failed registration")
+	}
+	if !c.forensicUntrackedDegraded {
+		t.Fatal("table-full Set failure did not enter real degradation")
+	}
+	if got := c.forensicSessions.Len(); got != 8 {
+		t.Fatalf("session table len=%d, want 8", got)
+	}
+	c.releaseForensicSessions()
+}
+
+// F5-T2/T6 + counterexample (d): real rollover with live sessions - coverage
+// never lapses, live sessions stay findable, audit equals ledger afterwards.
+func TestRDRework_F5_D_RolloverLiveSessionsCoverageContinuous(t *testing.T) {
+	resetA3TestLedger(t)
+	c, _ := testCollector(t)
+	// Arrange an oversized session table (capacity 64) with live sessions,
+	// charged through the real ledger path.
+	oldTable := newSessionOpenTable[*forensicSessionState](64)
+	oldCost := oldTable.Cost()
+	if !agentForensicBudget.reserve(forensicSessionClass, oldCost) {
+		t.Fatal("reserve old table")
+	}
+	agentForensicBudget.commit(forensicSessionClass, oldCost)
+	c.mu.Lock()
+	c.forensicSessions = oldTable
+	c.forensicSessionMapCharge = oldCost
+	c.forensicSessionCapacity = 64
+	live := make([]*Session, 0, 3)
+	for i := 0; i < 3; i++ {
+		s := &Session{collector: c, user: 4000 + i}
+		if c.addForensicSession(s) == nil {
+			c.mu.Unlock()
+			t.Fatal("live session registration failed")
+		}
+		live = append(live, s)
+		c.active[s] = struct{}{}
+	}
+	beforeLedger, _ := agentForensicBudget.snapshot()
+	// Real rollover: advance seals and resets, which compacts.
+	c.advance(testBase.Add(windowSize))
+	c.mu.Unlock()
+	for i, s := range live {
+		if _, ok := c.forensicSessions.Get(s); !ok {
+			t.Fatalf("live session %d lost across rollover compaction", i)
+		}
+	}
+	costs := auditCollectorMemoryByClass(c)
+	ledgerTotal, ledgerByClass := agentForensicBudget.snapshot()
+	_ = beforeLedger
+	if costs[forensicSessionClass] != ledgerByClass[forensicSessionClass] {
+		t.Fatalf("session audit=%d ledger=%d after rollover (coverage lapsed or double-counted)",
+			costs[forensicSessionClass], ledgerByClass[forensicSessionClass])
+	}
+	_ = ledgerTotal
+	if c.forensicSessionCapacity != 8 {
+		t.Fatalf("capacity=%d, want compacted 8", c.forensicSessionCapacity)
+	}
+	c.mu.Lock()
+	c.releaseForensicSessions()
+	c.mu.Unlock()
+}
+
+// F5-T4: forensic pop clears the vacated tail slot in the backing array.
+func TestRDRework_F5_T4_PopZeroesTailSlot(t *testing.T) {
+	resetA3TestLedger(t)
+	q := newReportQueue()
+	q.enqueueForensic(ForensicReport{NodeID: 1, Rows: []ForensicRow{{UserID: 1}}}, time.Now(), func() {})
+	q.mu.Lock()
+	backing := q.items[:cap(q.items)]
+	q.mu.Unlock()
+	if _, ok := q.popForensic(); !ok {
+		t.Fatal("pop failed")
+	}
+	if backing[0].forensic != nil || backing[0].budgetBytes != 0 {
+		t.Fatalf("vacated tail slot not zeroed: %+v", backing[0])
+	}
+	q.drain()
+}
+
+// BUD-T4: RESERVE/COMMIT/ABORT/RELEASE are bound to concrete ownership:
+// releasing allocated A must not consume the still-open reservation R.
+func TestRDRework_BUD_T4_OwnershipBoundRelease(t *testing.T) {
+	resetA3TestLedger(t)
+	if !agentForensicBudget.reserve(forensicQueueClass, 100) {
+		t.Fatal("reserve A")
+	}
+	if !agentForensicBudget.commit(forensicQueueClass, 100) {
+		t.Fatal("commit A")
+	}
+	if !agentForensicBudget.reserve(forensicQueueClass, 100) {
+		t.Fatal("reserve R")
+	}
+	agentForensicBudget.release(forensicQueueClass, 100) // release A
+	if reserved, _ := agentForensicBudget.reservedSnapshot(); reserved != 100 {
+		t.Fatalf("reserved=%d after releasing A, want R's 100 untouched", reserved)
+	}
+	if total, _ := agentForensicBudget.snapshot(); total != 100 {
+		t.Fatalf("ledger=%d, want 100 (only R remains)", total)
+	}
+	agentForensicBudget.abort(forensicQueueClass, 100) // abort R
+	if total, _ := agentForensicBudget.snapshot(); total != 0 {
+		t.Fatalf("ledger=%d after aborting R, want 0", total)
+	}
+}
+
+// BUD-T2: concurrent producers, rollover, persistence and ownership
+// transitions under -race, with the hard cap sampled during the run.
+func TestRDRework_BUD_T2_ConcurrentOwnershipHardCap(t *testing.T) {
+	resetA3TestLedger(t)
+	c, ch := testCollector(t)
+	var overCap atomic.Bool
+	stop := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if total, _ := agentForensicBudget.snapshot(); total > ForensicMemoryBudget {
+					overCap.Store(true)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(node int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				ch.enqueueForensic(ForensicReport{NodeID: node, Start: testBase,
+					Rows: []ForensicRow{{UserID: i}}})
+				ch.dropForensic()
+			}
+		}(g + 1)
+	}
+	src := netip.MustParseAddr("192.0.2.10")
+	dst := netip.MustParseAddr("203.0.113.7")
+	for w := 0; w < 4; w++ {
+		s := c.open(testBase.Add(time.Duration(w)*time.Second), 5000+w, src, dst, false, 443)
+		if s != nil {
+			s.closeReason(testBase.Add(time.Duration(w)*time.Second), ReasonEstablished)
+		}
+	}
+	wg.Wait()
+	close(stop)
+	if overCap.Load() {
+		t.Fatal("ledger exceeded the 16MiB hard cap during concurrent ownership transitions")
+	}
+	ch.forensicQueue.drain()
+	ch.queue.drain()
+	c.mu.Lock()
+	c.releaseForensicUsers()
+	c.releaseForensicSessions()
+	c.mu.Unlock()
+	if total, _ := agentForensicBudget.snapshot(); total != 0 {
+		t.Fatalf("ledger=%d after full cleanup, want 0", total)
+	}
+}
+

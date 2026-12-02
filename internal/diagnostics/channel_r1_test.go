@@ -372,9 +372,11 @@ func TestForensicQueueBudgetTracksReportAndBackingArray(t *testing.T) {
 		t.Fatal("queue unexpectedly dropped the report")
 	})
 	total, classes := agentForensicBudget.snapshot()
+	// RD-06/B06: the order slice and eviction scratch slices are charged
+	// too (forensicAuxCharge), on top of the schedule-table charge.
 	want := cap(q.items)*int(unsafe.Sizeof(queuedReport{})) +
 		int(unsafe.Sizeof(ForensicReport{})) + int(unsafe.Sizeof(ForensicRow{})) +
-		q.forensicNodeMapCharge
+		q.forensicNodeMapCharge + q.forensicAuxCharge
 	if classes[forensicQueueClass] != want || total != want {
 		t.Fatalf("queue charge=%d total=%d, want report+row+backing allocation %d",
 			classes[forensicQueueClass], total, want)
