@@ -1310,6 +1310,8 @@ type TruncatedGroup struct {
 
 type AggregatorStats struct {
 	TruncatedGroups            []TruncatedGroup `json:"truncated_groups"`
+	SpillGroup                 TruncatedGroup   `json:"spill_group"`
+	SpilledOmittedKeys         int64            `json:"spilled_omitted_keys"`
 	MemoryBytes                int              `json:"memory_bytes"`
 	MemoryBudgetBytes          int              `json:"memory_budget_bytes"`
 	FlushWorkspaceReserveBytes int              `json:"flush_workspace_reserve_bytes"`
@@ -1327,10 +1329,11 @@ type Aggregator struct {
 	recordErr       error
 	// Rows, overflow accumulators, folded keys, and folded-log metadata are charged
 	// from Record until their successful Append or final drop.
-	memoryBytes     int
-	spillGroup      groupKey
-	nodeID          int
-	agentGeneration int
+	memoryBytes        int
+	spillGroup         groupKey
+	spilledOmittedKeys int64
+	nodeID             int
+	agentGeneration    int
 }
 
 func NewAggregator(ring *Ring, nodeID, agentGeneration int) *Aggregator {
@@ -1352,14 +1355,17 @@ func (a *Aggregator) Stats() AggregatorStats {
 	if a == nil {
 		return AggregatorStats{
 			TruncatedGroups: []TruncatedGroup{}, MemoryBudgetBytes: MemoryBudget,
+			SpillGroup:                 spillGroupStats(sharedSpillGroup),
 			FlushWorkspaceReserveBytes: FlushWorkspaceReserve,
 		}
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	stats := AggregatorStats{
-		TruncatedGroups: make([]TruncatedGroup, 0, len(a.truncatedGroups)),
-		MemoryBytes:     a.memoryBytes, MemoryBudgetBytes: MemoryBudget,
+		TruncatedGroups:    make([]TruncatedGroup, 0, len(a.truncatedGroups)),
+		SpillGroup:         spillGroupStats(a.spillGroup),
+		SpilledOmittedKeys: a.spilledOmittedKeys,
+		MemoryBytes:        a.memoryBytes, MemoryBudgetBytes: MemoryBudget,
 		FlushWorkspaceReserveBytes: FlushWorkspaceReserve,
 	}
 	truncated := make(map[groupKey]struct{}, len(a.truncatedGroups))
@@ -1398,6 +1404,14 @@ func (a *Aggregator) Stats() AggregatorStats {
 		return left.AgentGeneration < right.AgentGeneration
 	})
 	return stats
+}
+
+func spillGroupStats(g groupKey) TruncatedGroup {
+	return TruncatedGroup{
+		NodeID: g.Node, UserID: g.User, WindowStartUTC: g.Hour,
+		EntryMappingID: g.EntryMappingID, EntryMappingVer: g.EntryMappingVer,
+		AgentGeneration: g.AgentGeneration,
+	}
 }
 
 func (a *Aggregator) chargeLocked(cost int) bool {
@@ -1678,6 +1692,8 @@ func (a *Aggregator) Flush() error {
 		}
 		omittedCounts[g] = int64(len(distinct))
 	}
+	a.spilledOmittedKeys = omittedCounts[a.spillGroup]
+	hasSpilledKeys := a.spilledOmittedKeys > 0
 	overflowRows := a.overflowRows
 	foldedKeys := a.foldedKeys
 	foldedLogGroups := make(map[groupKey]bool, len(a.foldedLogGroups))
@@ -1690,6 +1706,10 @@ func (a *Aggregator) Flush() error {
 	a.foldedKeys = make(map[groupKey]map[key]struct{})
 	a.recordErr = nil
 	a.mu.Unlock()
+	if hasSpilledKeys {
+		nlog.Core().Warn("destlog folded keys omitted from evidence rows due to spill group",
+			"spilled_omitted_keys", omittedCounts[a.spillGroup])
+	}
 
 	type appendItem struct {
 		row             Row
@@ -1702,6 +1722,9 @@ func (a *Aggregator) Flush() error {
 	}
 	var appends []appendItem
 	for g := range groups {
+		if g.spill {
+			continue
+		}
 		kept := keptRows[g]
 		omittedRows := omittedRowsByGroup[g]
 		for _, r := range kept {

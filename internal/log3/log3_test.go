@@ -1471,6 +1471,44 @@ func TestAggregatorChargeCapSpillsLogAndTruncationMarker(t *testing.T) {
 	}
 }
 
+func TestAggregatorSpillFoldedKeysAreNotSerialized(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewAggregator(r, 1, 1)
+	fillAggregatorMemoryToCap(t, a)
+	h := HourStart(time.Now())
+	for _, domain := range []string{"spill-one.example", "spill-two.example"} {
+		a.Record(Observation{Window: h, UserID: 1, DestDomain: domain, FactSource: "requested_domain"})
+	}
+
+	if _, ok := a.foldedLogGroups[a.spillGroup]; !ok {
+		t.Fatal("folded keys were not redirected to the shared spill group")
+	}
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := r.ReadSlice(nil, time.Time{}, h.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.NodeID == 0 || row.UserID == 0 || row.WindowStartUTC == a.spillGroup.Hour {
+			t.Fatalf("spill group was serialized as evidence: %+v", row)
+		}
+	}
+	stats := a.Stats()
+	if stats.SpilledOmittedKeys != 2 {
+		t.Fatalf("spilled omitted-key count=%d, want 2", stats.SpilledOmittedKeys)
+	}
+	if stats.SpillGroup.NodeID != a.spillGroup.Node || stats.SpillGroup.UserID != a.spillGroup.User ||
+		stats.SpillGroup.WindowStartUTC != a.spillGroup.Hour ||
+		stats.SpillGroup.EntryMappingID != a.spillGroup.EntryMappingID {
+		t.Fatalf("spill group identity missing from Stats: %+v", stats.SpillGroup)
+	}
+}
+
 func fillAggregatorMemoryToCap(t *testing.T, a *Aggregator) {
 	t.Helper()
 	for a.memoryBytes < MemoryBudget {
@@ -1483,7 +1521,7 @@ func fillAggregatorMemoryToCap(t *testing.T, a *Aggregator) {
 	}
 }
 
-func TestAggregatorFoldedHashLogDeduplicatesAndSurvivesFlushRetry(t *testing.T) {
+func TestAggregatorFoldedHashLogDeduplicatesAcrossFlush(t *testing.T) {
 	dir := t.TempDir()
 	r, err := NewRing(dir, 1, "token")
 	if err != nil {
@@ -1511,34 +1549,32 @@ func TestAggregatorFoldedHashLogDeduplicatesAndSurvivesFlushRetry(t *testing.T) 
 		t.Fatalf("folded log/accounting: size=%d ring bytes=%d", info.Size(), r.DiskBytes())
 	}
 
-	r.renameFile = func(string, string) error { return errors.New("injected append rename failure") }
-	if err := a.Flush(); err == nil {
-		t.Fatal("Flush unexpectedly succeeded with injected append failure")
-	}
-	if got, err := os.Stat(logPath); err != nil || got.Size() != 3*foldedHashSize {
-		t.Fatalf("failed Flush did not preserve the folded log: stat=%v err=%v", got, err)
-	}
-	if len(a.foldedLogGroups) != 1 {
-		t.Fatal("failed Flush did not retain the log group for retry")
-	}
-
-	r.renameFile = nil
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
+	}
+	if got, err := os.Stat(logPath); err != nil || got.Size() != 3*foldedHashSize {
+		t.Fatalf("Flush did not preserve the spill folded log: stat=%v err=%v", got, err)
+	}
+	if len(a.foldedLogGroups) != 1 {
+		t.Fatal("Flush did not retain the spill log group")
+	}
+	stats := a.Stats()
+	if stats.SpilledOmittedKeys != 2 {
+		t.Fatalf("spilled omitted-key count=%d, want 2", stats.SpilledOmittedKeys)
 	}
 	spillStart := time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
 	rows, err := r.ReadSlice([]int{a.spillGroup.User}, spillStart, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || !rows[0].Overflow || rows[0].OmittedCount != 2 {
-		t.Fatalf("retry overflow=%+v, want exactly 2 distinct folded keys", rows)
+	if len(rows) != 0 {
+		t.Fatalf("spill log produced evidence rows: %+v", rows)
 	}
-	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("successful overflow append did not remove folded log: %v", err)
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("Flush removed the spill log: %v", err)
 	}
-	if got := r.DiskBytes(); got <= 0 {
-		t.Fatalf("ring byte accounting lost the appended overflow row: %d", got)
+	if got := r.DiskBytes(); got != 3*foldedHashSize {
+		t.Fatalf("ring byte accounting for spill log=%d, want %d", got, 3*foldedHashSize)
 	}
 }
 
@@ -1564,15 +1600,23 @@ func TestFoldedLogTruncationIsReportedAndMarked(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	stats = a.Stats()
+	if stats.SpilledOmittedKeys != 2 {
+		t.Fatalf("spilled omitted-key count=%d, want 2", stats.SpilledOmittedKeys)
+	}
 	spillStart := time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
 	rows, err := r.ReadSlice([]int{a.spillGroup.User}, spillStart, h.Add(time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 1 || !rows[0].Overflow || rows[0].OmittedCount != 2 {
-		t.Fatalf("truncated overflow row=%+v, want an overflow row and lower-bound omitted_count=2", rows)
+	if len(rows) != 0 {
+		t.Fatalf("truncated spill log produced evidence rows: %+v", rows)
 	}
-	canonical, err := CanonicalRows(rows)
+	canonical, err := CanonicalRows([]Row{{
+		WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1,
+		EntryMappingID: 17, EntryMappingVer: 4, AgentGeneration: 1,
+		Overflow: true, OmittedCount: 2,
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
