@@ -1,0 +1,8 @@
+=== RUN   TestM06R2SustainedOverloadEvictionFairness
+--- PASS: TestM06R2SustainedOverloadEvictionFairness (38.26s)
+=== RUN   TestM06R2CapacityBelowNodeCountRotation
+--- PASS: TestM06R2CapacityBelowNodeCountRotation (0.00s)
+=== RUN   TestM06R3NodeMapBoundedAndPruned
+signal: terminated
+FAIL	github.com/cedar2025/xboard-node/internal/diagnostics	46.533s
+FAIL

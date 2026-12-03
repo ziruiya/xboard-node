@@ -1080,6 +1080,8 @@ type forensicDeliveryResult struct {
 // FirstInitMarkerName is the live deployment authorization filename.
 const FirstInitMarkerName = "diag-forensic-first-init.authorized"
 
+const firstInitMarkerVoid = "VOID"
+
 func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) {
 	url, err := url.Parse(baseURL)
 	if err != nil || url.Scheme != "https" || url.Hostname() == "" || url.User != nil ||
@@ -1180,14 +1182,23 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		// A live marker alongside an existing lineage is left over from
 		// an earlier deployment. Consume it before accepting the lineage.
 		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
-			if err != nil || consumeFirstInitMarker(marker) != nil {
+			if err != nil || voidResidualFirstInitMarker(marker) != nil {
 				c.disableForensicStartup()
 				return c, nil
 			}
 		}
-	} else if _, err := os.Stat(marker); err == nil {
+	} else if firstInitMarkerAuthorizes(marker) {
 		c.firstInitMarkerPath = marker
 		c.firstLineageAuth = true
+	} else if _, err := os.Lstat(marker); err == nil && !firstInitMarkerArtifactAbsent(marker+".consumed") {
+		// A live marker with an occupied consumption target cannot
+		// complete startup. Preserve the owner lifecycle of failed
+		// consumption without granting authorization.
+		if c.forensicPersistSignal != nil {
+			c.startForensicOwner()
+		}
+		c.disableForensicStartup()
+		return c, nil
 	}
 	switch {
 	case c.forensicLineageValid || c.firstLineageAuth:
@@ -1205,10 +1216,69 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	return c, nil
 }
 
+func firstInitMarkerArtifactAbsent(path string) bool {
+	_, err := os.Lstat(path)
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func firstInitMarkerAuthorizes(marker string) bool {
+	if !firstInitMarkerArtifactAbsent(marker+".spent") ||
+		!firstInitMarkerArtifactAbsent(marker+".consumed") {
+		return false
+	}
+	content, err := os.ReadFile(marker)
+	return err == nil && string(content) != firstInitMarkerVoid
+}
+
+func checkFirstInitMarkerConsumed(marker string) error {
+	if !firstInitMarkerArtifactAbsent(marker + ".spent") {
+		return errors.New("forensic first initialization marker was voided")
+	}
+	_, err := os.Stat(marker + ".consumed")
+	return err
+}
+
+func writeFirstInitMarkerSpent(marker string) error {
+	file, err := os.OpenFile(marker+".spent", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, err := file.WriteString("void: existing forensic lineage\n"); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	return syncFirstInitMarkerDirectory(marker)
+}
+
+func voidResidualFirstInitMarker(marker string) error {
+	spentErr := writeFirstInitMarkerSpent(marker)
+	renameErr := consumeFirstInitMarker(marker)
+	if spentErr != nil && renameErr != nil {
+		file, err := os.OpenFile(marker, os.O_WRONLY|os.O_TRUNC, 0)
+		if err == nil {
+			if _, err := file.WriteString(firstInitMarkerVoid); err == nil {
+				_ = file.Sync()
+			}
+			_ = file.Close()
+		}
+	}
+	return renameErr
+}
+
 func consumeFirstInitMarker(marker string) error {
 	if err := os.Rename(marker, marker+".consumed"); err != nil {
 		return err
 	}
+	return syncFirstInitMarkerDirectory(marker)
+}
+
+func syncFirstInitMarkerDirectory(marker string) error {
 	directory, err := os.Open(filepath.Dir(marker))
 	if err != nil {
 		return err
@@ -1235,7 +1305,7 @@ func (c *Channel) completeStartupDirtyMark(ownerStarted bool) {
 		marker := c.firstInitMarkerPath
 		// Recheck after acquiring ownership so a stale lookup cannot
 		// authorize another dirty mark.
-		if _, err := os.Stat(marker); err != nil {
+		if !firstInitMarkerAuthorizes(marker) {
 			c.disableForensicStartup()
 			return
 		}
@@ -1354,7 +1424,7 @@ func (c *Channel) AuthorizeFirstInitialization(markerPath ...string) {
 	if len(markerPath) > 0 && markerPath[0] != live {
 		return
 	}
-	if _, err := os.Stat(live); err != nil {
+	if !firstInitMarkerAuthorizes(live) {
 		return
 	}
 	c.firstInitMarkerPath = live
@@ -1367,10 +1437,17 @@ func (c *Channel) AuthorizeFirstInitialization(markerPath ...string) {
 // InitializeBrandNewLineage is an explicit, deployment-time API for RF-01.
 // It is the only supported path that creates a zero-valued lineage.
 func (c *Channel) InitializeBrandNewLineage() bool {
-	if c == nil || c.lineageStatePresent || c.firstLineageAuth {
-		return c != nil && c.firstLineageAuth && !c.lineageStatePresent
+	if c == nil || c.lineageStatePresent || !c.firstLineageAuth {
+		return false
 	}
-	return false
+	switch c.currentSubsystemState() {
+	case SubsystemActive:
+		return checkFirstInitMarkerConsumed(c.firstInitMarkerPath) == nil
+	case SubsystemInit:
+		return firstInitMarkerAuthorizes(c.firstInitMarkerPath)
+	default:
+		return false
+	}
 }
 
 // finalizeExitResult records the runtime exit result exactly once; a late
@@ -1644,7 +1721,7 @@ func (c *Channel) dirtyMarkForensic() error {
 		return errors.New("forensic lineage unavailable")
 	}
 	if c.firstLineageAuth && !c.lineageStatePresent {
-		if _, err := os.Stat(c.firstInitMarkerPath + ".consumed"); err != nil {
+		if err := checkFirstInitMarkerConsumed(c.firstInitMarkerPath); err != nil {
 			return err
 		}
 		if _, err := os.Lstat(c.forensicState); !errors.Is(err, os.ErrNotExist) {
