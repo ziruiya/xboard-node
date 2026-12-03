@@ -1,0 +1,583 @@
+=== RUN   TestM06R2SustainedOverloadEvictionFairness
+--- PASS: TestM06R2SustainedOverloadEvictionFairness (38.25s)
+=== RUN   TestM06R2CapacityBelowNodeCountRotation
+--- PASS: TestM06R2CapacityBelowNodeCountRotation (0.01s)
+=== RUN   TestM06R3NodeMapBoundedAndPruned
+--- PASS: TestM06R3NodeMapBoundedAndPruned (99.98s)
+=== RUN   TestM06R3EstimateCoversInMemoryFootprint
+--- PASS: TestM06R3EstimateCoversInMemoryFootprint (0.00s)
+=== RUN   TestM06R3ConcurrentProducersShutdownAccounting
+--- PASS: TestM06R3ConcurrentProducersShutdownAccounting (1.22s)
+=== RUN   TestM06R3FlappingPanelConcurrentAccounting
+--- PASS: TestM06R3FlappingPanelConcurrentAccounting (43.82s)
+=== RUN   TestM06R2R1GPTCounterexampleRotation
+--- PASS: TestM06R2R1GPTCounterexampleRotation (0.01s)
+=== RUN   TestM06R2R1RotationSweep
+=== RUN   TestM06R2R1RotationSweep/nodes=2/cap=1
+=== RUN   TestM06R2R1RotationSweep/nodes=3/cap=1
+=== RUN   TestM06R2R1RotationSweep/nodes=5/cap=2
+=== RUN   TestM06R2R1RotationSweep/nodes=17/cap=3
+=== RUN   TestM06R2R1RotationSweep/nodes=17/cap=10
+--- PASS: TestM06R2R1RotationSweep (0.04s)
+    --- PASS: TestM06R2R1RotationSweep/nodes=2/cap=1 (0.01s)
+    --- PASS: TestM06R2R1RotationSweep/nodes=3/cap=1 (0.00s)
+    --- PASS: TestM06R2R1RotationSweep/nodes=5/cap=2 (0.01s)
+    --- PASS: TestM06R2R1RotationSweep/nodes=17/cap=3 (0.01s)
+    --- PASS: TestM06R2R1RotationSweep/nodes=17/cap=10 (0.02s)
+=== RUN   TestM06R2R1R1ByteCapRotation
+--- PASS: TestM06R2R1R1ByteCapRotation (0.00s)
+=== RUN   TestM06R3R1PopZeroesSlot
+--- PASS: TestM06R3R1PopZeroesSlot (0.00s)
+=== RUN   TestM06R3R1RemoveAtZeroesTail
+--- PASS: TestM06R3R1RemoveAtZeroesTail (0.00s)
+=== RUN   TestM06R3R1OversizedSingleReportRejected
+--- PASS: TestM06R3R1OversizedSingleReportRejected (0.00s)
+=== RUN   TestBlockedForensicPersistDoesNotStallM1
+--- PASS: TestBlockedForensicPersistDoesNotStallM1 (0.22s)
+=== RUN   TestM06WindowBurstAllNodesLand
+=== RUN   TestM06WindowBurstAllNodesLand/nodes=5
+=== PAUSE TestM06WindowBurstAllNodesLand/nodes=5
+=== RUN   TestM06WindowBurstAllNodesLand/nodes=8
+=== PAUSE TestM06WindowBurstAllNodesLand/nodes=8
+=== RUN   TestM06WindowBurstAllNodesLand/nodes=9
+=== PAUSE TestM06WindowBurstAllNodesLand/nodes=9
+=== RUN   TestM06WindowBurstAllNodesLand/nodes=10
+=== PAUSE TestM06WindowBurstAllNodesLand/nodes=10
+=== RUN   TestM06WindowBurstAllNodesLand/nodes=17
+=== PAUSE TestM06WindowBurstAllNodesLand/nodes=17
+=== RUN   TestM06WindowBurstAllNodesLand/nodes=19
+=== PAUSE TestM06WindowBurstAllNodesLand/nodes=19
+=== RUN   TestM06WindowBurstAllNodesLand/nodes=32
+=== PAUSE TestM06WindowBurstAllNodesLand/nodes=32
+=== RUN   TestM06WindowBurstAllNodesLand/nodes=64
+=== PAUSE TestM06WindowBurstAllNodesLand/nodes=64
+=== CONT  TestM06WindowBurstAllNodesLand/nodes=5
+=== CONT  TestM06WindowBurstAllNodesLand/nodes=19
+=== CONT  TestM06WindowBurstAllNodesLand/nodes=64
+=== CONT  TestM06WindowBurstAllNodesLand/nodes=32
+=== CONT  TestM06WindowBurstAllNodesLand/nodes=10
+=== CONT  TestM06WindowBurstAllNodesLand/nodes=17
+=== CONT  TestM06WindowBurstAllNodesLand/nodes=9
+=== CONT  TestM06WindowBurstAllNodesLand/nodes=8
+--- PASS: TestM06WindowBurstAllNodesLand (0.00s)
+    --- PASS: TestM06WindowBurstAllNodesLand/nodes=5 (1.02s)
+    --- PASS: TestM06WindowBurstAllNodesLand/nodes=19 (3.84s)
+    --- PASS: TestM06WindowBurstAllNodesLand/nodes=64 (12.85s)
+    --- PASS: TestM06WindowBurstAllNodesLand/nodes=32 (6.43s)
+    --- PASS: TestM06WindowBurstAllNodesLand/nodes=10 (2.03s)
+    --- PASS: TestM06WindowBurstAllNodesLand/nodes=17 (3.47s)
+    --- PASS: TestM06WindowBurstAllNodesLand/nodes=9 (1.86s)
+    --- PASS: TestM06WindowBurstAllNodesLand/nodes=8 (1.65s)
+=== RUN   TestM06ConsecutiveBurstsNoAccumulation
+--- PASS: TestM06ConsecutiveBurstsNoAccumulation (11.46s)
+=== RUN   TestM06SlowPanelDrainsWithinWindow
+--- PASS: TestM06SlowPanelDrainsWithinWindow (7.74s)
+=== RUN   TestM06OutageBoundedHonestRecoveryDrains
+--- PASS: TestM06OutageBoundedHonestRecoveryDrains (35.06s)
+=== RUN   TestM06SustainedOverloadNoStarvation
+--- PASS: TestM06SustainedOverloadNoStarvation (50.66s)
+=== RUN   TestM06DynamicNodeCounts
+--- PASS: TestM06DynamicNodeCounts (9.23s)
+=== RUN   TestM06ByteBoundEvictsAndCounts
+--- PASS: TestM06ByteBoundEvictsAndCounts (0.00s)
+=== RUN   TestR3BlockedPersistCancelDoesNotSecondPersist
+--- PASS: TestR3BlockedPersistCancelDoesNotSecondPersist (2.09s)
+=== RUN   TestR1DualChannelForensicFloodDoesNotBlockM1
+--- PASS: TestR1DualChannelForensicFloodDoesNotBlockM1 (2.44s)
+=== RUN   TestR1ForensicFailureDoesNotBlockM1AndShutdownAccountsPending
+--- PASS: TestR1ForensicFailureDoesNotBlockM1AndShutdownAccountsPending (0.41s)
+=== RUN   TestR1ForensicRetryPendingIsNotOverwritten
+--- PASS: TestR1ForensicRetryPendingIsNotOverwritten (0.82s)
+=== RUN   TestR1ForensicEnableSwitchLeavesM1Enabled
+--- PASS: TestR1ForensicEnableSwitchLeavesM1Enabled (0.00s)
+=== RUN   TestR1GlobalForensicBudgetAcrossCollectors
+=== RUN   TestR1GlobalForensicBudgetAcrossCollectors/collectors=17
+=== RUN   TestR1GlobalForensicBudgetAcrossCollectors/collectors=19
+--- PASS: TestR1GlobalForensicBudgetAcrossCollectors (0.54s)
+    --- PASS: TestR1GlobalForensicBudgetAcrossCollectors/collectors=17 (0.23s)
+    --- PASS: TestR1GlobalForensicBudgetAcrossCollectors/collectors=19 (0.31s)
+=== RUN   TestA02R2LedgerFourItemAssertions
+=== RUN   TestA02R2LedgerFourItemAssertions/independent_map_bases
+=== RUN   TestA02R2LedgerFourItemAssertions/session_entry_and_window_reset
+=== RUN   TestA02R2LedgerFourItemAssertions/forensic_node_counts_entry
+=== RUN   TestA02R2LedgerFourItemAssertions/queue_backing_array_doubling
+--- PASS: TestA02R2LedgerFourItemAssertions (0.00s)
+    --- PASS: TestA02R2LedgerFourItemAssertions/independent_map_bases (0.00s)
+    --- PASS: TestA02R2LedgerFourItemAssertions/session_entry_and_window_reset (0.00s)
+    --- PASS: TestA02R2LedgerFourItemAssertions/forensic_node_counts_entry (0.00s)
+    --- PASS: TestA02R2LedgerFourItemAssertions/queue_backing_array_doubling (0.00s)
+=== RUN   TestForensicQueueBudgetTracksReportAndBackingArray
+--- PASS: TestForensicQueueBudgetTracksReportAndBackingArray (0.00s)
+=== RUN   TestAggregationFixture
+--- PASS: TestAggregationFixture (0.00s)
+=== RUN   TestConnectErrorCountAndFailRatio
+--- PASS: TestConnectErrorCountAndFailRatio (0.00s)
+=== RUN   TestConnectErrorCountStaysZeroOnNormalCloses
+--- PASS: TestConnectErrorCountStaysZeroOnNormalCloses (0.00s)
+=== RUN   TestUnauthenticatedSeparation
+--- PASS: TestUnauthenticatedSeparation (0.00s)
+=== RUN   TestClassifyFixtures
+--- PASS: TestClassifyFixtures (0.00s)
+=== RUN   TestCategoryRowAtCloseAndNoDoubleCount
+--- PASS: TestCategoryRowAtCloseAndNoDoubleCount (0.01s)
+=== RUN   TestNoDestinationValuesInPayload
+--- PASS: TestNoDestinationValuesInPayload (0.02s)
+=== RUN   TestDroppedCounterPersistsAcrossRestart
+--- PASS: TestDroppedCounterPersistsAcrossRestart (0.01s)
+=== RUN   TestQueueFullCountsDrop
+--- PASS: TestQueueFullCountsDrop (0.00s)
+=== RUN   TestChannelIsolationUnreachablePanel
+--- PASS: TestChannelIsolationUnreachablePanel (1.50s)
+=== RUN   TestCorruptForensicDropStateDegradesWithoutBlockingM1
+--- PASS: TestCorruptForensicDropStateDegradesWithoutBlockingM1 (0.00s)
+=== RUN   TestForensicNodeFairEviction
+--- PASS: TestForensicNodeFairEviction (0.01s)
+=== RUN   TestR3ForensicFairEvictionMoreNodesThanCapacity
+--- PASS: TestR3ForensicFairEvictionMoreNodesThanCapacity (0.02s)
+=== RUN   TestEmbeddedASNTableLoads
+--- PASS: TestEmbeddedASNTableLoads (0.05s)
+=== RUN   TestHLLR1BFinalAcceptanceMatrix
+    forensic_test.go:24: A-05 seed=7813577343719007792 input=per-trial random odd-multiplier affine permutation over uint64; keys are distinct within each trial; each key goes through HyperLogLog.Add (SHA-256) and Estimate; no seed selection
+    forensic_test.go:73: A-05 p=10 small_cardinality=0 trials=20000 successes=20000 failures=0 pass_rate=1.0000 mean_signed_error=0.000000 pass_rate_95_CI_reporting_only={0.999808,1.000000} estimate_distribution={0:20000}
+    forensic_test.go:73: A-05 p=10 small_cardinality=1 trials=20000 successes=20000 failures=0 pass_rate=1.0000 mean_signed_error=0.000000 pass_rate_95_CI_reporting_only={0.999808,1.000000} estimate_distribution={1:20000}
+    forensic_test.go:73: A-05 p=10 small_cardinality=10 trials=20000 successes=20000 failures=0 pass_rate=1.0000 mean_signed_error=-0.044350 pass_rate_95_CI_reporting_only={0.999808,1.000000} estimate_distribution={8:13,9:861,10:19126}
+    forensic_test.go:73: A-05 p=10 small_cardinality=20 trials=20000 successes=19991 failures=9 pass_rate=0.9996 mean_signed_error=-0.178250 pass_rate_95_CI_reporting_only={0.999145,0.999763} estimate_distribution={16:1,17:8,18:262,19:3013,20:16716}
+    forensic_test.go:73: A-05 p=10 small_cardinality=50 trials=20000 successes=19462 failures=538 pass_rate=0.9731 mean_signed_error=-0.181150 pass_rate_95_CI_reporting_only={0.970765,0.975253} estimate_distribution={43:2,44:1,45:11,46:80,47:444,48:1673,49:4484,50:7371,51:5934}
+    forensic_test.go:98: A-05 p=10 cardinality=200 trials=20000 successes=20000 failures=0 pass_rate=1.0000 mean_signed_relative_error=0.000702 error_quantiles_signed_relative={p05:-0.035000,p50:0.000000,p95:0.040000} pass_rate_95_CI_reporting_only={0.999808,1.000000}
+    forensic_test.go:98: A-05 p=10 cardinality=500 trials=20000 successes=20000 failures=0 pass_rate=1.0000 mean_signed_relative_error=0.000470 error_quantiles_signed_relative={p05:-0.038000,p50:0.002000,p95:0.040000} pass_rate_95_CI_reporting_only={0.999808,1.000000}
+    forensic_test.go:98: A-05 p=10 cardinality=800 trials=20000 successes=20000 failures=0 pass_rate=1.0000 mean_signed_relative_error=0.000793 error_quantiles_signed_relative={p05:-0.041250,p50:0.000000,p95:0.043750} pass_rate_95_CI_reporting_only={0.999808,1.000000}
+    forensic_test.go:98: A-05 p=10 cardinality=1000 trials=20000 successes=19999 failures=1 pass_rate=1.0000 mean_signed_relative_error=0.000773 error_quantiles_signed_relative={p05:-0.043000,p50:0.002000,p95:0.045000} pass_rate_95_CI_reporting_only={0.999717,0.999991}
+    forensic_test.go:98: A-05 p=10 cardinality=1100 trials=20000 successes=20000 failures=0 pass_rate=1.0000 mean_signed_relative_error=0.001173 error_quantiles_signed_relative={p05:-0.041818,p50:0.001818,p95:0.045455} pass_rate_95_CI_reporting_only={0.999808,1.000000}
+    forensic_test.go:98: A-05 p=10 cardinality=1280 trials=20000 successes=19999 failures=1 pass_rate=1.0000 mean_signed_relative_error=0.001000 error_quantiles_signed_relative={p05:-0.043750,p50:0.000781,p95:0.046094} pass_rate_95_CI_reporting_only={0.999717,0.999991}
+    forensic_test.go:98: A-05 p=10 cardinality=1500 trials=20000 successes=19999 failures=1 pass_rate=1.0000 mean_signed_relative_error=0.000909 error_quantiles_signed_relative={p05:-0.045333,p50:0.002000,p95:0.050000} pass_rate_95_CI_reporting_only={0.999717,0.999991}
+    forensic_test.go:98: A-05 p=10 cardinality=1800 trials=20000 successes=19998 failures=2 pass_rate=0.9999 mean_signed_relative_error=0.001371 error_quantiles_signed_relative={p05:-0.047778,p50:0.001667,p95:0.052222} pass_rate_95_CI_reporting_only={0.999635,0.999973}
+    forensic_test.go:98: A-05 p=10 cardinality=2000 trials=20000 successes=19995 failures=5 pass_rate=0.9998 mean_signed_relative_error=0.001473 error_quantiles_signed_relative={p05:-0.049500,p50:0.001000,p95:0.056500} pass_rate_95_CI_reporting_only={0.999415,0.999893}
+    forensic_test.go:98: A-05 p=10 cardinality=2200 trials=20000 successes=19990 failures=10 pass_rate=0.9995 mean_signed_relative_error=0.001744 error_quantiles_signed_relative={p05:-0.053636,p50:0.001818,p95:0.060000} pass_rate_95_CI_reporting_only={0.999080,0.999728}
+    forensic_test.go:98: A-05 p=10 cardinality=2400 trials=20000 successes=19992 failures=8 pass_rate=0.9996 mean_signed_relative_error=0.001077 error_quantiles_signed_relative={p05:-0.055833,p50:0.001250,p95:0.057083} pass_rate_95_CI_reporting_only={0.999211,0.999797}
+    forensic_test.go:98: A-05 p=10 cardinality=2560 trials=20000 successes=19996 failures=4 pass_rate=0.9998 mean_signed_relative_error=0.006457 error_quantiles_signed_relative={p05:-0.057422,p50:0.007422,p95:0.065234} pass_rate_95_CI_reporting_only={0.999486,0.999922}
+    forensic_test.go:98: A-05 p=10 cardinality=2800 trials=20000 successes=19995 failures=5 pass_rate=0.9998 mean_signed_relative_error=0.015965 error_quantiles_signed_relative={p05:-0.025714,p50:0.015714,p95:0.059286} pass_rate_95_CI_reporting_only={0.999415,0.999893}
+    forensic_test.go:98: A-05 p=10 cardinality=3000 trials=20000 successes=20000 failures=0 pass_rate=1.0000 mean_signed_relative_error=0.011354 error_quantiles_signed_relative={p05:-0.031000,p50:0.010667,p95:0.055667} pass_rate_95_CI_reporting_only={0.999808,1.000000}
+    forensic_test.go:98: A-05 p=10 cardinality=5000 trials=20000 successes=19999 failures=1 pass_rate=1.0000 mean_signed_relative_error=0.000423 error_quantiles_signed_relative={p05:-0.046200,p50:-0.000200,p95:0.049400} pass_rate_95_CI_reporting_only={0.999717,0.999991}
+    forensic_test.go:98: A-05 p=10 cardinality=10000 trials=20000 successes=19998 failures=2 pass_rate=0.9999 mean_signed_relative_error=0.000044 error_quantiles_signed_relative={p05:-0.049800,p50:-0.000700,p95:0.053200} pass_rate_95_CI_reporting_only={0.999635,0.999973}
+--- PASS: TestHLLR1BFinalAcceptanceMatrix (306.26s)
+=== RUN   TestSpaceSavingTopK
+--- PASS: TestSpaceSavingTopK (0.00s)
+=== RUN   TestSpaceSavingConcentrationScenarios
+=== RUN   TestSpaceSavingConcentrationScenarios/uniform
+=== RUN   TestSpaceSavingConcentrationScenarios/single_hot_spot
+=== RUN   TestSpaceSavingConcentrationScenarios/multi_hot_spot
+=== RUN   TestSpaceSavingConcentrationScenarios/more_than_64_distinct_targets_with_replacement
+--- PASS: TestSpaceSavingConcentrationScenarios (0.01s)
+    --- PASS: TestSpaceSavingConcentrationScenarios/uniform (0.00s)
+    --- PASS: TestSpaceSavingConcentrationScenarios/single_hot_spot (0.00s)
+    --- PASS: TestSpaceSavingConcentrationScenarios/multi_hot_spot (0.00s)
+    --- PASS: TestSpaceSavingConcentrationScenarios/more_than_64_distinct_targets_with_replacement (0.00s)
+=== RUN   TestSpaceSavingProductionShareReconciliation
+=== RUN   TestSpaceSavingProductionShareReconciliation/no_replacement_exact_top_shares
+=== RUN   TestSpaceSavingProductionShareReconciliation/replacement_classic_error_bound
+--- PASS: TestSpaceSavingProductionShareReconciliation (0.00s)
+    --- PASS: TestSpaceSavingProductionShareReconciliation/no_replacement_exact_top_shares (0.00s)
+    --- PASS: TestSpaceSavingProductionShareReconciliation/replacement_classic_error_bound (0.00s)
+=== RUN   TestPortCategoryBoundaries
+--- PASS: TestPortCategoryBoundaries (0.00s)
+=== RUN   TestForensicTaxonomyAndSaltRotation
+--- PASS: TestForensicTaxonomyAndSaltRotation (0.00s)
+=== RUN   TestForensicHLLInputsAreSaltedAndStable
+--- PASS: TestForensicHLLInputsAreSaltedAndStable (0.00s)
+=== RUN   TestOpenDomainForensicIdentity
+--- PASS: TestOpenDomainForensicIdentity (0.00s)
+=== RUN   TestForensicCarryoverRekeysIPPortAndOmitsDomainIdentity
+--- PASS: TestForensicCarryoverRekeysIPPortAndOmitsDomainIdentity (0.01s)
+=== RUN   TestUnresolvedCarriedDomainIsAbsentFromDestinationSketches
+--- PASS: TestUnresolvedCarriedDomainIsAbsentFromDestinationSketches (0.01s)
+=== RUN   TestDomainIPSketchesUseOnlyKnownRealAddresses
+=== RUN   TestDomainIPSketchesUseOnlyKnownRealAddresses/two_domains_resolve_to_one_IP
+=== RUN   TestDomainIPSketchesUseOnlyKnownRealAddresses/direct_IP_and_domain_resolve_to_same_IP
+=== RUN   TestDomainIPSketchesUseOnlyKnownRealAddresses/unresolved_domain_is_absent_from_IP_sketches_but_in_concentration
+--- PASS: TestDomainIPSketchesUseOnlyKnownRealAddresses (0.02s)
+    --- PASS: TestDomainIPSketchesUseOnlyKnownRealAddresses/two_domains_resolve_to_one_IP (0.00s)
+    --- PASS: TestDomainIPSketchesUseOnlyKnownRealAddresses/direct_IP_and_domain_resolve_to_same_IP (0.01s)
+    --- PASS: TestDomainIPSketchesUseOnlyKnownRealAddresses/unresolved_domain_is_absent_from_IP_sketches_but_in_concentration (0.01s)
+=== RUN   TestForensicEvictionPriority
+--- PASS: TestForensicEvictionPriority (0.00s)
+=== RUN   TestClockStateThresholdsAndAbsent
+--- PASS: TestClockStateThresholdsAndAbsent (0.00s)
+=== RUN   TestForensicClockSamplesAreWindowFresh
+=== RUN   TestForensicClockSamplesAreWindowFresh/previous_window_only
+=== RUN   TestForensicClockSamplesAreWindowFresh/future_window_only
+=== RUN   TestForensicClockSamplesAreWindowFresh/sample_at_window_start
+=== RUN   TestForensicClockSamplesAreWindowFresh/sample_at_window_end
+=== RUN   TestForensicClockSamplesAreWindowFresh/one_current_sample
+=== RUN   TestForensicClockSamplesAreWindowFresh/current_median_excludes_previous
+--- PASS: TestForensicClockSamplesAreWindowFresh (0.06s)
+    --- PASS: TestForensicClockSamplesAreWindowFresh/previous_window_only (0.01s)
+    --- PASS: TestForensicClockSamplesAreWindowFresh/future_window_only (0.02s)
+    --- PASS: TestForensicClockSamplesAreWindowFresh/sample_at_window_start (0.01s)
+    --- PASS: TestForensicClockSamplesAreWindowFresh/sample_at_window_end (0.00s)
+    --- PASS: TestForensicClockSamplesAreWindowFresh/one_current_sample (0.00s)
+    --- PASS: TestForensicClockSamplesAreWindowFresh/current_median_excludes_previous (0.01s)
+=== RUN   TestForensicClockDelayedSealAndMultiWindowCatchup
+=== RUN   TestForensicClockDelayedSealAndMultiWindowCatchup/delayed_seal_excludes_next-window_sample
+=== RUN   TestForensicClockDelayedSealAndMultiWindowCatchup/catch-up_assigns_a_sample_only_to_its_window
+--- PASS: TestForensicClockDelayedSealAndMultiWindowCatchup (0.01s)
+    --- PASS: TestForensicClockDelayedSealAndMultiWindowCatchup/delayed_seal_excludes_next-window_sample (0.00s)
+    --- PASS: TestForensicClockDelayedSealAndMultiWindowCatchup/catch-up_assigns_a_sample_only_to_its_window (0.00s)
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/valid_queued_ack/m1
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/valid_queued_ack/forensic
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/success_without_valid_ack/m1
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/success_without_valid_ack/forensic
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/proxy_error_with_plausible_ack/m1
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/proxy_error_with_plausible_ack/forensic
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/service_unavailable/m1
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/service_unavailable/forensic
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/high_round_trip/m1
+=== RUN   TestClockSamplesRequireAcceptedAckAndBoundRTT/high_round_trip/forensic
+--- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT (4.13s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/valid_queued_ack/m1 (0.00s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/valid_queued_ack/forensic (0.00s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/success_without_valid_ack/m1 (0.00s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/success_without_valid_ack/forensic (0.00s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/proxy_error_with_plausible_ack/m1 (0.00s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/proxy_error_with_plausible_ack/forensic (0.00s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/service_unavailable/m1 (0.00s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/service_unavailable/forensic (0.00s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/high_round_trip/m1 (2.06s)
+    --- PASS: TestClockSamplesRequireAcceptedAckAndBoundRTT/high_round_trip/forensic (2.06s)
+=== RUN   TestMonotonicDegradedUserRegistry
+--- PASS: TestMonotonicDegradedUserRegistry (0.00s)
+=== RUN   TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts
+=== RUN   TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts/counts_unavailable_then_storage_recovered
+=== RUN   TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts/live_sketch_migrates_on_degradation
+--- PASS: TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts (0.01s)
+    --- PASS: TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts/counts_unavailable_then_storage_recovered (0.00s)
+    --- PASS: TestF3T2MigrationFailureHistoricalCountsPreservedAndF3T3NoFabricatedCounts/live_sketch_migrates_on_degradation (0.00s)
+=== RUN   TestDegradedUserRegistrySaturation
+--- PASS: TestDegradedUserRegistrySaturation (0.01s)
+=== RUN   TestF3T4RegistryCountsRecoveryOnlyAppliesNextWindow
+--- PASS: TestF3T4RegistryCountsRecoveryOnlyAppliesNextWindow (0.01s)
+=== RUN   TestSketchOverflowLimit
+--- PASS: TestSketchOverflowLimit (0.07s)
+=== RUN   TestForensicSealSnapshotsClockHeaderAcrossShards
+--- PASS: TestForensicSealSnapshotsClockHeaderAcrossShards (0.07s)
+=== RUN   TestForensicRowWireUsesFlatPortFields
+--- PASS: TestForensicRowWireUsesFlatPortFields (0.00s)
+=== RUN   TestEmptyForensicWindowHasSingleExistenceReport
+--- PASS: TestEmptyForensicWindowHasSingleExistenceReport (0.00s)
+=== RUN   TestForensicShardJSONSizeBound
+--- PASS: TestForensicShardJSONSizeBound (0.01s)
+=== RUN   TestP02T1ResolvedDomainConnectionEntersIPSketchWithZeroDomainCount
+--- PASS: TestP02T1ResolvedDomainConnectionEntersIPSketchWithZeroDomainCount (0.00s)
+=== RUN   TestP02T2UnresolvedCountAtObservationDoesNotRollBack
+--- PASS: TestP02T2UnresolvedCountAtObservationDoesNotRollBack (0.00s)
+=== RUN   TestF3T1ExistingSketchWholeWindowSealSuppression
+--- PASS: TestF3T1ExistingSketchWholeWindowSealSuppression (0.01s)
+=== RUN   TestP02T3UnresolvedSessionAliveAtSealIsNotMissed
+--- PASS: TestP02T3UnresolvedSessionAliveAtSealIsNotMissed (0.00s)
+=== RUN   TestP02T4CarriedDomainClosingLaterDoesNotReaddDomainCount
+--- PASS: TestP02T4CarriedDomainClosingLaterDoesNotReaddDomainCount (0.01s)
+=== RUN   TestP02T5SpanningThreeWindowsCarriedFactPerWindow
+--- PASS: TestP02T5SpanningThreeWindowsCarriedFactPerWindow (0.00s)
+=== RUN   TestP02T6ResolvedCarriedDomainCoexistsWithCarriedFact
+--- PASS: TestP02T6ResolvedCarriedDomainCoexistsWithCarriedFact (0.01s)
+=== RUN   TestP02T7BudgetFailureDoesNotImpersonateIPUnavailability
+--- PASS: TestP02T7BudgetFailureDoesNotImpersonateIPUnavailability (0.00s)
+=== RUN   TestRD2GatePTailWindowExact
+    gatep_rd2_test.go:150: Gate-P tail smoke {Opened:4000 ReportedObserved:1000 TailOpened:3000 TailState:ABANDONED TailShards:0 Dropped:0 CPUOneCore:8.810166534688044 CPU8Thread:1.1012708168360055 LoadSeconds:3.99906175 Rate:1000.2346175324749 PeakHeap:16064512 PeakLedger:7963760 PeakRSSKiB:32220}
+--- PASS: TestRD2GatePTailWindowExact (4.00s)
+=== RUN   TestRD2GateP600s
+    gatep_rd2_test.go:156: set RD2_GATEP=off or on for an isolated 600-second measurement
+--- SKIP: TestRD2GateP600s (0.00s)
+=== RUN   TestPERS_T1BlockedWriteMidFlightCancel
+--- PASS: TestPERS_T1BlockedWriteMidFlightCancel (0.17s)
+=== RUN   TestPERS_T2CleanRestartAndAbnormalMarker
+--- PASS: TestPERS_T2CleanRestartAndAbnormalMarker (0.00s)
+=== RUN   TestPERS_T3AtomicStateRoundTrip
+--- PASS: TestPERS_T3AtomicStateRoundTrip (0.00s)
+=== RUN   TestPERS_T4DirtyMarkFailureDegradesLog2
+--- PASS: TestPERS_T4DirtyMarkFailureDegradesLog2 (0.00s)
+=== RUN   TestPERS_T6ProcessLineageMarkerPersistsAcrossWindows
+--- PASS: TestPERS_T6ProcessLineageMarkerPersistsAcrossWindows (0.00s)
+=== RUN   TestPERS_T5ReportUsesDurableWatermark
+--- PASS: TestPERS_T5ReportUsesDurableWatermark (0.00s)
+=== RUN   TestPERS_T7SecondOwnerForbidden
+--- PASS: TestPERS_T7SecondOwnerForbidden (0.01s)
+=== RUN   TestPERS_T8CoalescingRecoveryBounds
+--- PASS: TestPERS_T8CoalescingRecoveryBounds (0.00s)
+=== RUN   TestPERS_T11LateCompletionOwnershipAndNoSecondOwner
+--- PASS: TestPERS_T11LateCompletionOwnershipAndNoSecondOwner (0.00s)
+=== RUN   TestPERS_T15OptionalWireMarkerTrueFalseAbsent
+--- PASS: TestPERS_T15OptionalWireMarkerTrueFalseAbsent (0.00s)
+=== RUN   TestPERS_T9FirstInitializationAuthorization
+--- PASS: TestPERS_T9FirstInitializationAuthorization (0.00s)
+=== RUN   TestPERS_T10LineageLossNeverAutoInitializes
+--- PASS: TestPERS_T10LineageLossNeverAutoInitializes (0.00s)
+=== RUN   TestPERS_T12HistoricalDistrustSurvivesCleanWrite
+--- PASS: TestPERS_T12HistoricalDistrustSurvivesCleanWrite (0.00s)
+=== RUN   TestPERS_T13WatermarkLagRecoverable
+--- PASS: TestPERS_T13WatermarkLagRecoverable (0.00s)
+=== RUN   TestPERS_T14SameWindowSnapshot
+--- PASS: TestPERS_T14SameWindowSnapshot (0.00s)
+=== RUN   TestLIFE_L1LegalTransitions
+--- PASS: TestLIFE_L1LegalTransitions (0.00s)
+=== RUN   TestLIFE_L4AbandonedWindowNoReport
+--- PASS: TestLIFE_L4AbandonedWindowNoReport (0.00s)
+=== RUN   TestLIFE_L6DegradationResetAtNewWindow
+--- PASS: TestLIFE_L6DegradationResetAtNewWindow (0.00s)
+=== RUN   TestLIFE_L2ShutdownConcurrentSessionAndRollover
+--- PASS: TestLIFE_L2ShutdownConcurrentSessionAndRollover (0.00s)
+=== RUN   TestLIFE_L3DrainingRejectsNewSketch
+--- PASS: TestLIFE_L3DrainingRejectsNewSketch (0.00s)
+=== RUN   TestLIFE_L5SealedQueueSetReconciliation
+--- PASS: TestLIFE_L5SealedQueueSetReconciliation (0.00s)
+=== RUN   TestLIFE_L7SameWindowDisableEnableAbandonsWindow
+--- PASS: TestLIFE_L7SameWindowDisableEnableAbandonsWindow (0.00s)
+=== RUN   TestLIFE_L8StoppedLateCallDoesNotChangeM1
+--- PASS: TestLIFE_L8StoppedLateCallDoesNotChangeM1 (0.00s)
+=== RUN   TestLIFE_L9StateLogRedactedAndNonBlocking
+--- PASS: TestLIFE_L9StateLogRedactedAndNonBlocking (0.00s)
+=== RUN   TestRD_A3_F4_T1_ControlledFairPeriod
+--- PASS: TestRD_A3_F4_T1_ControlledFairPeriod (0.01s)
+=== RUN   TestRD_A3_F4_T2_PureForensicRotationOncePerWindow
+--- PASS: TestRD_A3_F4_T2_PureForensicRotationOncePerWindow (0.00s)
+=== RUN   TestRD_A3_F4_T3_LargestBacklogVictim
+--- PASS: TestRD_A3_F4_T3_LargestBacklogVictim (0.01s)
+=== RUN   TestRD_A3_F4_T4_FullCapacityCandidateCompetes
+--- PASS: TestRD_A3_F4_T4_FullCapacityCandidateCompetes (0.00s)
+=== RUN   TestRD_A3_F4_T5_CrossWindowBacklogByteCapsNoIdentityStarvation
+--- PASS: TestRD_A3_F4_T5_CrossWindowBacklogByteCapsNoIdentityStarvation (0.00s)
+=== RUN   TestRD_A3_F4_T6_LateJoinLeaveRetriesPreserveRotation
+--- PASS: TestRD_A3_F4_T6_LateJoinLeaveRetriesPreserveRotation (0.00s)
+=== RUN   TestRD_A3_F5_T1_HighWaterDeleteNoEarlyCapacityDrop
+--- PASS: TestRD_A3_F5_T1_HighWaterDeleteNoEarlyCapacityDrop (0.00s)
+=== RUN   TestRD_A3_F5_T2_CompactionMigration
+--- PASS: TestRD_A3_F5_T2_CompactionMigration (0.00s)
+=== RUN   TestRD_A3_F5_T3_CompactionBudgetInsufficient
+--- PASS: TestRD_A3_F5_T3_CompactionBudgetInsufficient (0.00s)
+=== RUN   TestRD_A3_F5_T4_QueueRejectionTailSlotZero
+--- PASS: TestRD_A3_F5_T4_QueueRejectionTailSlotZero (0.00s)
+=== RUN   TestRD_A3_F5_T5_QueuePendingInflightTransfer
+--- PASS: TestRD_A3_F5_T5_QueuePendingInflightTransfer (0.00s)
+=== RUN   TestRD_A3_F5_T6_AuditMemoryReconciliation
+--- PASS: TestRD_A3_F5_T6_AuditMemoryReconciliation (0.00s)
+=== RUN   TestRD2_LIFE_L2_ConcurrentShutdown
+--- PASS: TestRD2_LIFE_L2_ConcurrentShutdown (0.01s)
+=== RUN   TestRD2_LIFE_L4_UnsealedWindowAbandoned
+--- PASS: TestRD2_LIFE_L4_UnsealedWindowAbandoned (0.00s)
+=== RUN   TestRD2_LIFE_L6_RolloverOrder
+--- PASS: TestRD2_LIFE_L6_RolloverOrder (0.00s)
+=== RUN   TestRD2A2_F3_T5_SaturatedWireWithCompleteShardCoverage
+--- PASS: TestRD2A2_F3_T5_SaturatedWireWithCompleteShardCoverage (0.13s)
+=== RUN   TestRD2A2_F4_T2_ForensicOnlyRotation
+--- PASS: TestRD2A2_F4_T2_ForensicOnlyRotation (0.00s)
+=== RUN   TestRD2A2_F4_T3_LargestBacklogIsFirstVictim
+--- PASS: TestRD2A2_F4_T3_LargestBacklogIsFirstVictim (0.00s)
+=== RUN   TestRD2A2_F4_T6_LateJoinLeaveAndRetry
+--- PASS: TestRD2A2_F4_T6_LateJoinLeaveAndRetry (0.00s)
+=== RUN   TestRD2A2_F5_T5_ChannelSendRetainsChargeUntilACKOrTTL
+--- PASS: TestRD2A2_F5_T5_ChannelSendRetainsChargeUntilACKOrTTL (0.43s)
+=== RUN   TestRD2A2_QueueScheduleReserveFailureAndRecovery
+=== RUN   TestRD2A2_QueueScheduleReserveFailureAndRecovery/neither
+=== RUN   TestRD2A2_QueueScheduleReserveFailureAndRecovery/tables_only
+=== RUN   TestRD2A2_QueueScheduleReserveFailureAndRecovery/aux_only
+--- PASS: TestRD2A2_QueueScheduleReserveFailureAndRecovery (0.00s)
+    --- PASS: TestRD2A2_QueueScheduleReserveFailureAndRecovery/neither (0.00s)
+    --- PASS: TestRD2A2_QueueScheduleReserveFailureAndRecovery/tables_only (0.00s)
+    --- PASS: TestRD2A2_QueueScheduleReserveFailureAndRecovery/aux_only (0.00s)
+=== RUN   TestRDRework_BUD_T4_OwnershipBoundRelease
+--- PASS: TestRDRework_BUD_T4_OwnershipBoundRelease (0.00s)
+=== RUN   TestRD2A3_BUD_RecordGrowthHardCap
+--- PASS: TestRD2A3_BUD_RecordGrowthHardCap (0.00s)
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/1
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/2
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/3
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/4
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/5
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/6
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/7
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/8
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/9
+=== RUN   TestRD_A3_BUD_T1_PropertySeeds/10
+--- PASS: TestRD_A3_BUD_T1_PropertySeeds (6.11s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/1 (0.71s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/2 (0.78s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/3 (0.70s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/4 (0.57s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/5 (0.52s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/6 (0.54s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/7 (0.47s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/8 (0.54s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/9 (0.67s)
+    --- PASS: TestRD_A3_BUD_T1_PropertySeeds/10 (0.61s)
+=== RUN   TestRDRework_BUD_T2_ConcurrentOwnershipHardCap
+    redesign_rd2_a3_test.go:332: 48 samples, peak 3011504 bytes, durable watermark 2004
+--- PASS: TestRDRework_BUD_T2_ConcurrentOwnershipHardCap (0.07s)
+=== RUN   TestRDRework_BUD_T3_CategoryCoverageCharged
+--- PASS: TestRDRework_BUD_T3_CategoryCoverageCharged (0.00s)
+=== RUN   TestRD2A3_BUD_FailedReserveLeavesNoObjects
+--- PASS: TestRD2A3_BUD_FailedReserveLeavesNoObjects (0.00s)
+=== RUN   TestRD2A3_BUD_UnsentStartupACKReleased
+--- PASS: TestRD2A3_BUD_UnsentStartupACKReleased (0.00s)
+=== RUN   TestRD3_PERS_A_ConsumedBeforeWriteFailure
+--- PASS: TestRD3_PERS_A_ConsumedBeforeWriteFailure (0.01s)
+=== RUN   TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker
+=== RUN   TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker/valid
+=== RUN   TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker/corrupt
+=== RUN   TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker/unreadable
+=== RUN   TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker/rename_conflict
+--- PASS: TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker (0.05s)
+    --- PASS: TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker/valid (0.01s)
+    --- PASS: TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker/corrupt (0.01s)
+    --- PASS: TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker/unreadable (0.00s)
+    --- PASS: TestRD3_PERS_B_ExistingLineageNeutralizesLiveMarker/rename_conflict (0.02s)
+=== RUN   TestRD3_PERS_C_NormalFirstInitialization
+--- PASS: TestRD3_PERS_C_NormalFirstInitialization (0.00s)
+=== RUN   TestRD3_PERS_D_RenameFailureDisablesFirstInitialization
+--- PASS: TestRD3_PERS_D_RenameFailureDisablesFirstInitialization (0.00s)
+=== RUN   TestRD3_LIFE_A_FinalPersistWithAdmittedDrop
+--- PASS: TestRD3_LIFE_A_FinalPersistWithAdmittedDrop (0.00s)
+=== RUN   TestRD3_LIFE_B_FinalPersistWithProducersJoined
+--- PASS: TestRD3_LIFE_B_FinalPersistWithProducersJoined (0.01s)
+=== RUN   TestRD3_LIFE_C_ConcurrentReportProducersAndShutdown
+--- PASS: TestRD3_LIFE_C_ConcurrentReportProducersAndShutdown (0.00s)
+=== RUN   TestRD3_BUD_A_MigrationPeakRejectsWithoutMutation
+--- PASS: TestRD3_BUD_A_MigrationPeakRejectsWithoutMutation (0.00s)
+=== RUN   TestRD3_BUD_B_ReadsMigrationPeak
+--- PASS: TestRD3_BUD_B_ReadsMigrationPeak (0.00s)
+=== RUN   TestRD3_BUD_C_ExactMigrationHeadroomAdmits
+--- PASS: TestRD3_BUD_C_ExactMigrationHeadroomAdmits (0.00s)
+=== RUN   TestRD4_PERS_E_ResidualMarkerCannotAuthorizeAfterRenameFailure
+--- PASS: TestRD4_PERS_E_ResidualMarkerCannotAuthorizeAfterRenameFailure (0.01s)
+=== RUN   TestRD4_PERS_F_FirstInitializationMarkerGate
+=== RUN   TestRD4_PERS_F_FirstInitializationMarkerGate/fresh_live_marker
+=== RUN   TestRD4_PERS_F_FirstInitializationMarkerGate/spent_marker
+--- PASS: TestRD4_PERS_F_FirstInitializationMarkerGate (0.01s)
+    --- PASS: TestRD4_PERS_F_FirstInitializationMarkerGate/fresh_live_marker (0.00s)
+    --- PASS: TestRD4_PERS_F_FirstInitializationMarkerGate/spent_marker (0.00s)
+=== RUN   TestRD5_PERS_G_AtomicVoidSurvivesRestart
+--- PASS: TestRD5_PERS_G_AtomicVoidSurvivesRestart (0.01s)
+=== RUN   TestRD5_PERS_H_VoidTempOpenFailurePreservesLiveMarker
+--- PASS: TestRD5_PERS_H_VoidTempOpenFailurePreservesLiveMarker (0.00s)
+=== RUN   TestRD5_PERS_I_SpentMarkerDurability
+=== RUN   TestRD5_PERS_I_SpentMarkerDurability/I-1_existing_regular_file
+=== RUN   TestRD5_PERS_I_SpentMarkerDurability/I-2_directory_at_spent_path
+=== RUN   TestRD5_PERS_I_SpentMarkerDurability/I-3_create_and_confirm
+--- PASS: TestRD5_PERS_I_SpentMarkerDurability (0.00s)
+    --- PASS: TestRD5_PERS_I_SpentMarkerDurability/I-1_existing_regular_file (0.00s)
+    --- PASS: TestRD5_PERS_I_SpentMarkerDurability/I-2_directory_at_spent_path (0.00s)
+    --- PASS: TestRD5_PERS_I_SpentMarkerDurability/I-3_create_and_confirm (0.00s)
+=== RUN   TestRDRework_PERS_T1_OwnerSerializesAndUnfinishedNeverACKs
+--- PASS: TestRDRework_PERS_T1_OwnerSerializesAndUnfinishedNeverACKs (0.31s)
+=== RUN   TestRDRework_PERS_T2_RealAccumulationCleanRestart
+--- PASS: TestRDRework_PERS_T2_RealAccumulationCleanRestart (0.01s)
+=== RUN   TestRDRework_PERS_T3_CrashStagesNeverTorn
+=== RUN   TestRDRework_PERS_T3_CrashStagesNeverTorn/before_file_sync
+=== RUN   TestRDRework_PERS_T3_CrashStagesNeverTorn/before_rename
+=== RUN   TestRDRework_PERS_T3_CrashStagesNeverTorn/before_directory_sync
+--- PASS: TestRDRework_PERS_T3_CrashStagesNeverTorn (0.02s)
+    --- PASS: TestRDRework_PERS_T3_CrashStagesNeverTorn/before_file_sync (0.01s)
+    --- PASS: TestRDRework_PERS_T3_CrashStagesNeverTorn/before_rename (0.01s)
+    --- PASS: TestRDRework_PERS_T3_CrashStagesNeverTorn/before_directory_sync (0.01s)
+=== RUN   TestRDRework_PERS_T8_ConcurrentLinearizationAndStaleRejection
+--- PASS: TestRDRework_PERS_T8_ConcurrentLinearizationAndStaleRejection (0.01s)
+=== RUN   TestRDRework_PERS_T9_FirstInitThroughRunPath
+=== RUN   TestRDRework_PERS_T9_FirstInitThroughRunPath/construction
+=== RUN   TestRDRework_PERS_T9_FirstInitThroughRunPath/machine_authorization
+=== RUN   TestRDRework_PERS_T9_FirstInitThroughRunPath/marker_rename_failure
+=== RUN   TestRDRework_PERS_T9_FirstInitThroughRunPath/ENOENT_alone
+--- PASS: TestRDRework_PERS_T9_FirstInitThroughRunPath (0.01s)
+    --- PASS: TestRDRework_PERS_T9_FirstInitThroughRunPath/construction (0.00s)
+    --- PASS: TestRDRework_PERS_T9_FirstInitThroughRunPath/machine_authorization (0.00s)
+    --- PASS: TestRDRework_PERS_T9_FirstInitThroughRunPath/marker_rename_failure (0.00s)
+    --- PASS: TestRDRework_PERS_T9_FirstInitThroughRunPath/ENOENT_alone (0.01s)
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/unknown_field
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/wrong_type
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/garbage
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/null_clean_flag
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/fraction
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/sequence_overflow
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/numeric_flag
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/plain_number
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/null_value
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/null_history_flag
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/exponent
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/null_sequence
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/negative
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/string_flag
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/duplicate_field
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/empty_object
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/missing_field
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/value_overflow
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/string_five
+=== RUN   TestRDRework_PERS_T10_StrictStateValidation/null
+--- PASS: TestRDRework_PERS_T10_StrictStateValidation (0.02s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/unknown_field (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/wrong_type (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/garbage (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/null_clean_flag (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/fraction (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/sequence_overflow (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/numeric_flag (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/plain_number (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/null_value (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/null_history_flag (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/exponent (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/null_sequence (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/negative (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/string_flag (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/duplicate_field (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/empty_object (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/missing_field (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/value_overflow (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/string_five (0.00s)
+    --- PASS: TestRDRework_PERS_T10_StrictStateValidation/null (0.00s)
+=== RUN   TestRDRework_PERS_T11_LateCompletionNeverRetroactive
+=== RUN   TestRDRework_PERS_T11_LateCompletionNeverRetroactive/late_success
+=== RUN   TestRDRework_PERS_T11_LateCompletionNeverRetroactive/late_failure
+--- PASS: TestRDRework_PERS_T11_LateCompletionNeverRetroactive (4.03s)
+    --- PASS: TestRDRework_PERS_T11_LateCompletionNeverRetroactive/late_success (2.01s)
+    --- PASS: TestRDRework_PERS_T11_LateCompletionNeverRetroactive/late_failure (2.02s)
+=== RUN   TestRDRework_PERS_T12_HistoricalComponentSurvivesCleanCycle
+--- PASS: TestRDRework_PERS_T12_HistoricalComponentSurvivesCleanCycle (0.00s)
+=== RUN   TestRDRework_PERS_T14_MultiShardSameSnapshot
+--- PASS: TestRDRework_PERS_T14_MultiShardSameSnapshot (0.02s)
+=== RUN   TestRDRework_PERS_T15_WireMarkerActualValues
+--- PASS: TestRDRework_PERS_T15_WireMarkerActualValues (0.00s)
+=== RUN   TestRDRework_LIFE_L1_FullTransitionMatrix
+--- PASS: TestRDRework_LIFE_L1_FullTransitionMatrix (0.00s)
+=== RUN   TestRDRework_LIFE_L3_DrainingRefusesRealAllocation
+--- PASS: TestRDRework_LIFE_L3_DrainingRefusesRealAllocation (0.00s)
+=== RUN   TestRDRework_LIFE_L5_SealedShardSetReconciliation
+--- PASS: TestRDRework_LIFE_L5_SealedShardSetReconciliation (1.03s)
+=== RUN   TestRDRework_LIFE_L7_ReenableSameWindowSealBanned
+--- PASS: TestRDRework_LIFE_L7_ReenableSameWindowSealBanned (0.00s)
+=== RUN   TestRDRework_LIFE_L8_StoppedLateCallsInert
+--- PASS: TestRDRework_LIFE_L8_StoppedLateCallsInert (0.01s)
+=== RUN   TestRDRework_LIFE_L9_StateLogNonBlockingAndRedacted
+--- PASS: TestRDRework_LIFE_L9_StateLogNonBlockingAndRedacted (0.00s)
+=== RUN   TestRDRework_F3_T1T2_HistoricalCountsSurviveFailedMigration
+--- PASS: TestRDRework_F3_T1T2_HistoricalCountsSurviveFailedMigration (0.06s)
+=== RUN   TestRDRework_F3_T3T4_NoFakeRowAndRecoveryNextWindowOnly
+--- PASS: TestRDRework_F3_T3T4_NoFakeRowAndRecoveryNextWindowOnly (0.09s)
+=== RUN   TestRDRework_F4_T1_ForensicControlledFairPeriod
+--- PASS: TestRDRework_F4_T1_ForensicControlledFairPeriod (0.00s)
+=== RUN   TestRDRework_F4_T4_HardCapBackingNeverExceedsCharged
+--- PASS: TestRDRework_F4_T4_HardCapBackingNeverExceedsCharged (0.10s)
+=== RUN   TestRDRework_F4_T5_IdentitySetFailureBoundedOrder
+--- PASS: TestRDRework_F4_T5_IdentitySetFailureBoundedOrder (0.00s)
+=== RUN   TestRDRework_F5_A_SessionTombstoneProbeChain
+--- PASS: TestRDRework_F5_A_SessionTombstoneProbeChain (0.00s)
+=== RUN   TestRDRework_F5_B_IntTableUpdateAfterTombstoneNoDuplicate
+--- PASS: TestRDRework_F5_B_IntTableUpdateAfterTombstoneNoDuplicate (0.00s)
+=== RUN   TestRDRework_F5_C_SessionTableFullRealDegradation
+--- PASS: TestRDRework_F5_C_SessionTableFullRealDegradation (0.00s)
+=== RUN   TestRDRework_F5_D_RolloverLiveSessionsCoverageContinuous
+--- PASS: TestRDRework_F5_D_RolloverLiveSessionsCoverageContinuous (0.00s)
+=== RUN   TestRDRework_F5_T4_PopZeroesTailSlot
+--- PASS: TestRDRework_F5_T4_PopZeroesTailSlot (0.00s)
+=== RUN   TestRDRework_F5_T3_CompactionReserveFailureKeepsLedgerAndSessions
+--- PASS: TestRDRework_F5_T3_CompactionReserveFailureKeepsLedgerAndSessions (0.01s)
+PASS
+ok  	github.com/cedar2025/xboard-node/internal/diagnostics	666.416s

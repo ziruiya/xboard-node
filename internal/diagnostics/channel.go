@@ -1241,7 +1241,22 @@ func checkFirstInitMarkerConsumed(marker string) error {
 func writeFirstInitMarkerSpent(marker string) error {
 	file, err := os.OpenFile(marker+".spent", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
-		return nil
+		file, err := os.Open(marker + ".spent")
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("forensic first initialization tombstone is not a regular file")
+		}
+		if err := file.Sync(); err != nil {
+			return err
+		}
+		return syncFirstInitMarkerDirectory(marker)
 	}
 	if err != nil {
 		return err
@@ -1260,15 +1275,31 @@ func voidResidualFirstInitMarker(marker string) error {
 	spentErr := writeFirstInitMarkerSpent(marker)
 	renameErr := consumeFirstInitMarker(marker)
 	if spentErr != nil && renameErr != nil {
-		file, err := os.OpenFile(marker, os.O_WRONLY|os.O_TRUNC, 0)
-		if err == nil {
-			if _, err := file.WriteString(firstInitMarkerVoid); err == nil {
-				_ = file.Sync()
-			}
-			_ = file.Close()
-		}
+		_ = replaceFirstInitMarkerWithVoid(marker)
 	}
 	return renameErr
+}
+
+func replaceFirstInitMarkerWithVoid(marker string) error {
+	tmp := marker + ".voidtmp"
+	// Exclusive creation prevents a preexisting link from aliasing the live marker.
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|os.O_EXCL, 0o600)
+	if err == nil {
+		if _, err = file.WriteString(firstInitMarkerVoid); err == nil {
+			err = file.Sync()
+		}
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			err = os.Rename(tmp, marker)
+		}
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncFirstInitMarkerDirectory(marker)
 }
 
 func consumeFirstInitMarker(marker string) error {
