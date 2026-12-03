@@ -62,3 +62,10 @@ Existing regressions updated in this batch are `TestPERS_T2CleanRestartAndAbnorm
 - `internal/machine/machine.go` documents marker consumption only when lineage state is absent. Construction now also consumes leftovers alongside an existing lineage. The startup and stop ordering in machine code was outside the batch scope.
 - Collector-local preparation of a seal precedes channel observation and shard submission and has no channel producer token. Its channel mutations each pass through the counted entries above. A collector-wide join remains a responsibility of machine shutdown.
 - `persistForensic` is a legacy uncalled helper with separate sequence mutation. The live persistence owner uses `persistSnapshot`.
+
+## RD3-A1 kernel fixture fix
+
+`TestTrackedCloseKeepsM1SetupFailureAndForensicReasonIndependent` now provisions the live first-initialization marker in its channel state directory before calling `diagnostics.NewChannel`. Construction consumes the marker and completes the startup dirty mark, so the explicit `AuthorizeFirstInitialization()` call was redundant and was removed.
+
+- `go test -count=1 -run TestTrackedCloseKeepsM1SetupFailureAndForensicReasonIndependent ./internal/kernel/singbox/` passed in 1.256s.
+- `go test -count=1 ./internal/kernel/singbox/` passed in 18.051s.

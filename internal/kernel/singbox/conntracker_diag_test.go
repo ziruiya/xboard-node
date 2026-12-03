@@ -59,18 +59,16 @@ func TestTrackedCloseKeepsM1SetupFailureAndForensicReasonIndependent(t *testing.
 				t.Fatal(err)
 			}
 			t.Setenv("SSL_CERT_FILE", caPath)
-			channel, err := diagnostics.NewChannel(server.URL, "token", t.TempDir(), 99)
+			stateDir := t.TempDir()
+			// Provision the deployment marker before construction so NewChannel
+			// consumes it and completes the startup dirty mark before tracking opens.
+			if err := os.WriteFile(filepath.Join(stateDir, diagnostics.FirstInitMarkerName), []byte("authorization"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			channel, err := diagnostics.NewChannel(server.URL, "token", stateDir, 99)
 			if err != nil {
 				t.Fatal(err)
 			}
-			// Fresh state directory = first deployment of the LOG-2
-			// lineage: production authorizes this through the
-			// diag-forensic-first-init.authorized marker checked by
-			// machine startup; the test uses the same authorization
-			// entry point, which completes the startup dirty mark
-			// synchronously so the channel is ACTIVE before the
-			// tracked connection below opens (frozen spec 2.2).
-			channel.AuthorizeFirstInitialization()
 			tablePath := filepath.Join(t.TempDir(), "asn.json")
 			if err := os.WriteFile(tablePath, []byte(`{"version":1,"groups":{},"ranges":{}}`), 0o600); err != nil {
 				t.Fatal(err)
