@@ -1082,6 +1082,8 @@ const FirstInitMarkerName = "diag-forensic-first-init.authorized"
 
 const firstInitMarkerVoid = "VOID"
 
+var firstInitMarkerRenameHook atomic.Pointer[func(string, string) error]
+
 func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) {
 	url, err := url.Parse(baseURL)
 	if err != nil || url.Scheme != "https" || url.Hostname() == "" || url.User != nil ||
@@ -1272,7 +1274,14 @@ func voidResidualFirstInitMarker(marker string) error {
 }
 
 func consumeFirstInitMarker(marker string) error {
-	if err := os.Rename(marker, marker+".consumed"); err != nil {
+	if err := writeFirstInitMarkerSpent(marker); err != nil {
+		return err
+	}
+	if hook := firstInitMarkerRenameHook.Load(); hook != nil {
+		if err := (*hook)(marker, marker+".consumed"); err != nil {
+			return err
+		}
+	} else if err := os.Rename(marker, marker+".consumed"); err != nil {
 		return err
 	}
 	return syncFirstInitMarkerDirectory(marker)
