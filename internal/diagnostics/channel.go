@@ -55,10 +55,28 @@ type queuedReport struct {
 	budgetHandle uint64
 }
 
+// forensicDropHook can block an admitted drop before it takes the watermark lock.
+var forensicDropHook atomic.Pointer[func(*Channel)]
+
 func (c *Channel) dropForensic() {
-	if c.forensicFrozen.Load() {
+	c.subsystemStateMu.Lock()
+	if (c.subsystemState != SubsystemActive && c.subsystemState != "") || c.forensicFrozen.Load() {
+		c.subsystemStateMu.Unlock()
 		return
 	}
+	c.forensicProducers.Add(1)
+	c.subsystemStateMu.Unlock()
+	defer c.forensicProducers.Add(-1)
+
+	if hook := forensicDropHook.Load(); hook != nil {
+		(*hook)(c)
+	}
+	c.recordForensicDrop()
+}
+
+// recordForensicDrop is used for shard settlement by the delivery owner and
+// by already-admitted queue operations. Settlement continues during draining.
+func (c *Channel) recordForensicDrop() {
 	c.persistenceMu.Lock()
 	if c.forensicFrozen.Load() {
 		c.persistenceMu.Unlock()
@@ -940,6 +958,7 @@ type Channel struct {
 	drops                       atomic.Uint64
 	forensicDrops               atomic.Uint64
 	forensicFrozen              atomic.Bool
+	forensicProducers           atomic.Int64
 	forensicPending             atomic.Bool // includes the in-flight shard, if any
 	persisted                   uint64
 	forensicPersisted           uint64
@@ -1115,6 +1134,12 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		return nil, errors.New("cannot read diagnostic drop state")
 	}
 	raw, err = os.ReadFile(c.forensicState)
+	if errors.Is(err, os.ErrNotExist) {
+		// A dangling symlink is still a present, unusable lineage path.
+		if _, statErr := os.Lstat(c.forensicState); !errors.Is(statErr, os.ErrNotExist) {
+			err = errors.New("forensic lineage path cannot be read")
+		}
+	}
 	switch {
 	case err == nil:
 		c.lineageStatePresent = true
@@ -1150,27 +1175,27 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		c.forensicPersisted = 0
 		c.forensicPersistenceDegraded.Store(true)
 	}
-	// Deployment first-initialization signal (RF-01): the marker file in
-	// the state directory is the production authorization entry point;
-	// machine startup checks the same marker. It is honored only when
-	// no lineage state file exists.
-	if !c.lineageStatePresent {
-		marker := filepath.Join(stateDir, FirstInitMarkerName)
-		if _, err := os.Stat(marker); err == nil {
-			c.firstInitMarkerPath = marker
-			c.firstLineageAuth = true
+	marker := filepath.Join(stateDir, FirstInitMarkerName)
+	if c.lineageStatePresent {
+		// A live marker alongside an existing lineage is left over from
+		// an earlier deployment. Consume it before accepting the lineage.
+		if _, err := os.Lstat(marker); !errors.Is(err, os.ErrNotExist) {
+			if err != nil || consumeFirstInitMarker(marker) != nil {
+				c.disableForensicStartup()
+				return c, nil
+			}
 		}
+	} else if _, err := os.Stat(marker); err == nil {
+		c.firstInitMarkerPath = marker
+		c.firstLineageAuth = true
 	}
 	switch {
-	case c.forensicLineageValid:
-		c.completeStartupDirtyMark()
+	case c.forensicLineageValid || c.firstLineageAuth:
+		c.completeStartupDirtyMark(c.forensicPersistSignal != nil && c.startForensicOwner())
 	case c.lineageStatePresent:
 		// Corrupt or unreadable lineage: LOG-2 disabled from
 		// construction, never zeroed, never re-initialized.
-		c.setSubsystemState(SubsystemDegradedDisabled)
-		c.logSubsystemState()
-	case c.firstLineageAuth:
-		c.completeStartupDirtyMark()
+		c.disableForensicStartup()
 	default:
 		// ENOENT without authorization: stay INIT (admission refuses
 		// INIT) until Run resolves the channel to DEGRADED_DISABLED
@@ -1180,31 +1205,52 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 	return c, nil
 }
 
-// completeStartupDirtyMark performs the section 2.2 startup dirty mark
-// synchronously: start the single persistence owner, persist
-// clean_shutdown=false, and only then open the ACTIVE gate. On any
-// failure the channel is DEGRADED_DISABLED before it is handed out.
-func (c *Channel) completeStartupDirtyMark() {
-	if c.forensicPersistSignal == nil || !c.startForensicOwner() {
-		// The control budget is unavailable or another channel owns this file.
-		c.forensicPersistenceDegraded.Store(true)
-		c.setSubsystemState(SubsystemDegradedDisabled)
-		c.logSubsystemState()
+func consumeFirstInitMarker(marker string) error {
+	if err := os.Rename(marker, marker+".consumed"); err != nil {
+		return err
+	}
+	directory, err := os.Open(filepath.Dir(marker))
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return directory.Sync()
+}
+
+func (c *Channel) disableForensicStartup() {
+	c.forensicPersistenceDegraded.Store(true)
+	c.setSubsystemState(SubsystemDegradedDisabled)
+	c.logSubsystemState()
+}
+
+// completeStartupDirtyMark uses the persistence owner to mark the lineage
+// dirty before opening ACTIVE. A first initialization spends its marker
+// before dispatching any write to the owner.
+func (c *Channel) completeStartupDirtyMark(ownerStarted bool) {
+	if !ownerStarted {
+		c.disableForensicStartup()
 		return
 	}
-	if err := c.dirtyMarkForensic(); err != nil {
-		c.forensicPersistenceDegraded.Store(true)
-		c.setSubsystemState(SubsystemDegradedDisabled)
-		c.logSubsystemState()
-		return
-	}
-	if c.firstLineageAuth && !c.lineageStatePresent && c.firstInitMarkerPath != "" {
-		if err := os.Rename(c.firstInitMarkerPath, c.firstInitMarkerPath+".consumed"); err != nil {
-			c.forensicPersistenceDegraded.Store(true)
-			c.setSubsystemState(SubsystemDegradedDisabled)
-			c.logSubsystemState()
+	if c.firstLineageAuth && !c.lineageStatePresent {
+		marker := c.firstInitMarkerPath
+		// Recheck after acquiring ownership so a stale lookup cannot
+		// authorize another dirty mark.
+		if _, err := os.Stat(marker); err != nil {
+			c.disableForensicStartup()
 			return
 		}
+		if _, err := os.Lstat(c.forensicState); !errors.Is(err, os.ErrNotExist) {
+			c.disableForensicStartup()
+			return
+		}
+		if err := consumeFirstInitMarker(marker); err != nil {
+			c.disableForensicStartup()
+			return
+		}
+	}
+	if err := c.dirtyMarkForensic(); err != nil {
+		c.disableForensicStartup()
+		return
 	}
 	c.setSubsystemState(SubsystemActive)
 	c.logSubsystemState()
@@ -1298,25 +1344,23 @@ func parseForensicStateFile(raw []byte) (forensicStateFile, bool) {
 }
 
 // AuthorizeFirstInitialization explicitly authorizes creation of a brand-new
-// LOG-2 counter lineage.  ENOENT never implies this authorization.
+// LOG-2 counter lineage using the live marker in the state directory.
+// If supplied, markerPath must name that marker.
 func (c *Channel) AuthorizeFirstInitialization(markerPath ...string) {
-	if c == nil {
+	if c == nil || c.currentSubsystemState() != SubsystemInit || c.lineageStatePresent {
 		return
 	}
-	if len(markerPath) > 0 {
-		live := filepath.Join(filepath.Dir(c.forensicState), FirstInitMarkerName)
-		if markerPath[0] != live {
-			return
-		}
-		if _, err := os.Stat(live); err != nil {
-			return
-		}
-		c.firstInitMarkerPath = live
+	live := filepath.Join(filepath.Dir(c.forensicState), FirstInitMarkerName)
+	if len(markerPath) > 0 && markerPath[0] != live {
+		return
 	}
+	if _, err := os.Stat(live); err != nil {
+		return
+	}
+	c.firstInitMarkerPath = live
 	c.firstLineageAuth = true
-	if c.currentSubsystemState() == SubsystemInit && !c.lineageStatePresent &&
-		c.forensicPersistSignal != nil {
-		c.completeStartupDirtyMark()
+	if c.forensicPersistSignal != nil {
+		c.completeStartupDirtyMark(c.startForensicOwner())
 	}
 }
 
@@ -1600,15 +1644,11 @@ func (c *Channel) dirtyMarkForensic() error {
 		return errors.New("forensic lineage unavailable")
 	}
 	if c.firstLineageAuth && !c.lineageStatePresent {
-		if c.firstInitMarkerPath != "" {
-			// Recheck after acquiring ownership so a stale marker lookup
-			// cannot authorize a second dirty mark.
-			if _, err := os.Stat(c.firstInitMarkerPath); err != nil {
-				return err
-			}
-			if _, err := os.Stat(c.forensicState); !errors.Is(err, os.ErrNotExist) {
-				return errors.New("forensic lineage path changed before initialization")
-			}
+		if _, err := os.Stat(c.firstInitMarkerPath + ".consumed"); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(c.forensicState); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("forensic lineage path changed before initialization")
 		}
 		value = 0
 		c.forensicPersistenceDegraded.Store(false)
@@ -1660,26 +1700,34 @@ func (c *Channel) enqueue(r Report) {
 		return
 	}
 	c.queueMu.Lock()
-	c.evictForensicForM1(1, estimateReportSize(r))
+	if c.admitsForensic() {
+		c.forensicProducers.Add(1)
+		defer c.forensicProducers.Add(-1)
+		c.evictForensicForM1(1, estimateReportSize(r))
+	}
 	c.queue.push(r, time.Now(), c.drop)
 	c.queueMu.Unlock()
 }
 
 func (c *Channel) enqueueForensic(r ForensicReport) forensicForensicCallStatus {
 	c.queueMu.Lock()
-	defer c.queueMu.Unlock()
 	if !c.admitsForensic() {
-		switch c.currentSubsystemState() {
+		state := c.currentSubsystemState()
+		c.queueMu.Unlock()
+		switch state {
 		case SubsystemInit, SubsystemDegradedDisabled:
 			return ForensicDisabled
 		default:
 			return ForensicStopping
 		}
 	}
+	c.forensicProducers.Add(1)
+	defer c.forensicProducers.Add(-1)
+	defer c.queueMu.Unlock()
 	if c.forensicQueue == nil {
 		c.forensicQueue = newReportQueue()
 	}
-	c.forensicQueue.enqueueForensic(r, time.Now(), c.dropForensic)
+	c.forensicQueue.enqueueForensic(r, time.Now(), c.recordForensicDrop)
 	c.evictForensicForM1(0, 0)
 	return ForensicAccepted
 }
@@ -1688,10 +1736,13 @@ func (c *Channel) enqueueForensic(r ForensicReport) forensicForensicCallStatus {
 // stable node registration happen before any admission decision.
 func (c *Channel) observeForensicWindow(start time.Time, node int) {
 	c.queueMu.Lock()
-	defer c.queueMu.Unlock()
 	if !c.admitsForensic() {
+		c.queueMu.Unlock()
 		return
 	}
+	c.forensicProducers.Add(1)
+	defer c.forensicProducers.Add(-1)
+	defer c.queueMu.Unlock()
 	if c.forensicQueue == nil {
 		c.forensicQueue = newReportQueue()
 	}
@@ -1714,7 +1765,7 @@ func (c *Channel) evictForensicForM1(incomingReports, incomingBytes int) {
 			m1Bytes+forensicBytes+incomingBytes <= c.queue.maxBytes {
 			return
 		}
-		if !c.forensicQueue.evictOldestForensic(c.dropForensic) {
+		if !c.forensicQueue.evictOldestForensic(c.recordForensicDrop) {
 			return
 		}
 	}
@@ -1733,12 +1784,15 @@ func (c *Channel) prepareFinalPersist() (forensicPersistRequest, bool) {
 	if c.forensicFrozen.Load() {
 		return forensicPersistRequest{}, false
 	}
+	// Admission is closed, and the watermark lock excludes drop mutations.
+	// Sample producer completion at this snapshot's freeze point.
+	producersStopped := c.forensicProducers.Load() == 0
 	value := c.forensicDrops.Load()
 	c.forensicFrozen.Store(true)
 	c.forensicSeq++
 	return forensicPersistRequest{
 		final: true, seq: c.forensicSeq, value: value,
-		clean: shardsTerminal && !c.forensicPersistenceDegraded.Load(),
+		clean: shardsTerminal && !c.forensicPersistenceDegraded.Load() && producersStopped,
 	}, true
 }
 
@@ -1773,26 +1827,16 @@ func (c *Channel) Run(ctx context.Context) {
 		}
 	}
 	var startupDone chan struct{}
-	if c.forensicDirtyDone {
-		// The startup dirty mark already completed synchronously in
-		// NewChannel / AuthorizeFirstInitialization: the channel is
-		// ACTIVE (or DEGRADED_DISABLED) and must not be re-dirtied.
+	if c.forensicDirtyDone || c.currentSubsystemState() == SubsystemDegradedDisabled {
+		// Construction or explicit authorization already resolved startup.
 	} else if c.forensicPersistenceDegraded.Load() && !c.firstLineageAuth {
-		c.setSubsystemState(SubsystemDegradedDisabled)
-		c.logSubsystemState()
+		c.disableForensicStartup()
 	} else {
-		c.startForensicOwner()
+		ownerStarted := c.forensicPersistSignal != nil && c.startForensicOwner()
 		startupDone = make(chan struct{})
 		go func() {
 			defer close(startupDone)
-			if err := c.dirtyMarkForensic(); err != nil {
-				c.forensicPersistenceDegraded.Store(true)
-				c.setSubsystemState(SubsystemDegradedDisabled)
-				c.logSubsystemState()
-				return
-			}
-			c.setSubsystemState(SubsystemActive)
-			c.logSubsystemState()
+			c.completeStartupDirtyMark(ownerStarted)
 		}()
 	}
 	ticker := time.NewTicker(tickPeriod)
@@ -1813,7 +1857,7 @@ func (c *Channel) Run(ctx context.Context) {
 			return
 		}
 		if !result.accepted {
-			c.dropForensic()
+			c.recordForensicDrop()
 		}
 		agentForensicBudget.releaseHandle(pendingForensicHandle)
 		pendingForensic, pendingForensicHandle = nil, 0
@@ -1864,7 +1908,7 @@ func (c *Channel) Run(ctx context.Context) {
 				!now.Before(nextForensic) {
 				if now.Sub(pendingForensic.End) >= reportTTL {
 					agentForensicBudget.releaseHandle(pendingForensicHandle)
-					c.dropForensic()
+					c.recordForensicDrop()
 					pendingForensic, pendingForensicHandle = nil, 0
 					c.forensicPending.Store(false)
 					continue
@@ -1984,12 +2028,12 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 	}
 	if pendingForensic != nil {
 		agentForensicBudget.releaseHandle(pendingHandle)
-		c.dropForensic()
+		c.recordForensicDrop()
 		c.forensicPending.Store(false)
 	}
 	if c.forensicQueue != nil {
 		for n := c.forensicQueue.drain(); n > 0; n-- {
-			c.dropForensic()
+			c.recordForensicDrop()
 		}
 	}
 	if expired() {

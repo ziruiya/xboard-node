@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -47,20 +48,10 @@ func TestPERS_T1BlockedWriteMidFlightCancel(t *testing.T) {
 
 func TestPERS_T2CleanRestartAndAbnormalMarker(t *testing.T) {
 	dir := t.TempDir()
-	ch, err := NewChannel("https://panel.example.invalid", "token", dir, 92)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ch.AuthorizeFirstInitialization()
-	ch.forensicDrops.Store(15)
-	ch.forensicSeq = 1
-	if err := ch.writeForensicState(forensicStateFile{Value: 15, Seq: 1, CleanShutdown: true, CounterBaseUnverified: false}); err != nil {
-		t.Fatal(err)
-	}
-	ch2, err := NewChannel("https://panel.example.invalid", "token", dir, 92)
-	if err != nil {
-		t.Fatal(err)
-	}
+	rd2Write(t, filepath.Join(dir, "diag-forensic-dropped-92"),
+		`{"value":15,"seq":1,"clean_shutdown":true,"counter_base_unverified":false}`)
+	ch2 := rd2NewChannel(t, dir, 92)
+	rd2CleanupChannel(t, ch2)
 	if ch2.forensicPersisted != 15 {
 		t.Fatalf("loaded=%d want=15", ch2.forensicPersisted)
 	}
@@ -76,7 +67,7 @@ func TestPERS_T3AtomicStateRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch.AuthorizeFirstInitialization()
+	rd2CleanupChannel(t, ch)
 	want := forensicStateFile{Value: 10, Seq: 7, CleanShutdown: false, CounterBaseUnverified: true}
 	if err := ch.writeForensicState(want); err != nil {
 		t.Fatal(err)
@@ -98,10 +89,11 @@ func TestPERS_T4DirtyMarkFailureDegradesLog2(t *testing.T) {
 		t.Fatal(err)
 	}
 	ch.forensicPersistFn = func() error { return errors.New("dirty") }
-	ch.AuthorizeFirstInitialization()
-	go ch.Run(context.Background())
-	time.Sleep(30 * time.Millisecond)
-	if !ch.forensicPersistenceDegraded.Load() {
+	marker := filepath.Join(dir, FirstInitMarkerName)
+	rd2Write(t, marker, "authorization")
+	ch.AuthorizeFirstInitialization(marker)
+	rd2CleanupChannel(t, ch)
+	if ch.currentSubsystemState() != SubsystemDegradedDisabled || !ch.forensicPersistenceDegraded.Load() {
 		t.Fatal("dirty-mark failure did not degrade forensic")
 	}
 }
@@ -256,7 +248,10 @@ func TestPERS_T9FirstInitializationAuthorization(t *testing.T) {
 	if ch.InitializeBrandNewLineage() {
 		t.Fatal("ENOENT was inferred as authorized initialization")
 	}
-	ch.AuthorizeFirstInitialization()
+	rd2CleanupChannel(t, ch)
+	marker := filepath.Join(dir, FirstInitMarkerName)
+	rd2Write(t, marker, "authorization")
+	ch.AuthorizeFirstInitialization(marker)
 	if !ch.InitializeBrandNewLineage() {
 		t.Fatal("explicit authorization was not accepted")
 	}

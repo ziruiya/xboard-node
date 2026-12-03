@@ -227,7 +227,9 @@ func TestRDRework_PERS_T8_ConcurrentLinearizationAndStaleRejection(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ch.AuthorizeFirstInitialization()
+	marker := filepath.Join(dir, FirstInitMarkerName)
+	rd2Write(t, marker, "authorization")
+	ch.AuthorizeFirstInitialization(marker)
 	cancel, done := rdRunChannel(t, ch)
 	rdWaitFor(t, "ACTIVE", func() bool { return ch.currentSubsystemState() == SubsystemActive })
 	const drops = 200
@@ -333,8 +335,8 @@ func TestRDRework_PERS_T9_FirstInitThroughRunPath(t *testing.T) {
 			_, current := agentForensicBudget.snapshot()
 			return current[forensicBufferClass] == before[forensicBufferClass]
 		})
-		if state := rd2ReadState(t, ch.forensicState); state != (forensicStateFile{Seq: 1}) {
-			t.Fatalf("failed marker consumption rolled back dirty lineage: %+v", state)
+		if _, err := os.Stat(ch.forensicState); !os.IsNotExist(err) {
+			t.Fatalf("failed marker consumption produced a dirty lineage: %v", err)
 		}
 	})
 	t.Run("ENOENT alone", func(t *testing.T) {
