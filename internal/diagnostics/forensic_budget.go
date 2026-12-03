@@ -81,6 +81,9 @@ type forensicBudgetLedger struct {
 	used        [forensicBudgetClassCount]int
 	reserved    [forensicBudgetClassCount]int
 	records     [forensicBudgetClassCount][]ledgerRecord
+
+	// Optional test hook. Runs with mu held while both backings are owned.
+	recordMigrationHook func(class forensicBudgetClass, replacement []ledgerRecord)
 }
 
 var agentForensicBudget forensicBudgetLedger
@@ -110,10 +113,14 @@ func (b *forensicBudgetLedger) totalLocked() int {
 
 func (b *forensicBudgetLedger) growRecordsLocked(class forensicBudgetClass, capacity int) {
 	old := b.records[class]
+	b.selfBacking[class] += capacity * ledgerRecordSize
 	records := make([]ledgerRecord, len(old), capacity)
 	copy(records, old)
+	if b.recordMigrationHook != nil {
+		b.recordMigrationHook(class, records)
+	}
 	b.records[class] = records
-	b.selfBacking[class] += (capacity - cap(old)) * ledgerRecordSize
+	b.selfBacking[class] -= cap(old) * ledgerRecordSize
 }
 
 func (b *forensicBudgetLedger) reserveHandle(class forensicBudgetClass, size int) (uint64, bool) {
@@ -124,14 +131,17 @@ func (b *forensicBudgetLedger) reserveHandle(class forensicBudgetClass, size int
 	defer b.mu.Unlock()
 	records := b.records[class]
 	capacity := cap(records)
+	newBacking := 0
 	if len(records) == capacity {
 		capacity = max(2*capacity, 16)
+		newBacking = capacity * ledgerRecordSize
 	}
-	growth := (capacity - cap(records)) * ledgerRecordSize
-	if size > forensicBudgetCaps[class]-b.used[class] || size > ForensicMemoryBudget-b.totalLocked()-growth {
+	// B11 backing is covered by the global ceiling. Class partitions
+	// continue to limit the payload charged to each class.
+	if size > forensicBudgetCaps[class]-b.used[class] || size > ForensicMemoryBudget-b.totalLocked()-newBacking {
 		return 0, false
 	}
-	if growth > 0 {
+	if newBacking > 0 {
 		b.growRecordsLocked(class, capacity)
 		records = b.records[class]
 	}
@@ -315,6 +325,10 @@ func auditCollectorMemoryByClass(c *Collector) [forensicBudgetClassCount]int {
 func auditLedgerBacking(l *forensicBudgetLedger) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return auditLedgerBackingLocked(l)
+}
+
+func auditLedgerBackingLocked(l *forensicBudgetLedger) int {
 	total := 0
 	for _, records := range l.records {
 		total += cap(records) * int(unsafe.Sizeof(ledgerRecord{}))
@@ -329,11 +343,7 @@ func AuditMemoryReconcile(a AuditMemory, l *forensicBudgetLedger) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	actualBacking := 0
-	for _, records := range l.records {
-		actualBacking += cap(records) * ledgerRecordSize
-	}
-	if actualBacking != a.LedgerSelfBacking ||
+	if auditLedgerBackingLocked(l) != a.LedgerSelfBacking ||
 		l.totalLocked() != a.TotalAllocated()+a.TotalReserved()+a.LedgerSelfBacking {
 		return false
 	}
