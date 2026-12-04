@@ -341,3 +341,39 @@ func TestStringOrArrayDecodeHook_String(t *testing.T) {
 		t.Errorf("got %q, want %q", cfg.PaddingScheme, want)
 	}
 }
+
+func TestConfigValidatorAfterCommitAndFullPoll(t *testing.T) {
+	const oldTag, newTag = `"old"`, `"new"`
+	client := NewClient(config.PanelConfig{URL: "http://panel.test", NodeID: 1})
+	client.CommitETags(new(oldTag), nil)
+	expectedHeader := ""
+	client.httpClient.Transport = batch1aRoundTrip(func(r *http.Request) (*http.Response, error) {
+		got := r.Header.Get("If-None-Match")
+		if got != expectedHeader {
+			t.Errorf("If-None-Match = %q, want %q", got, expectedHeader)
+		}
+		w := httptest.NewRecorder()
+		if got == newTag {
+			w.WriteHeader(http.StatusNotModified)
+		} else {
+			w.Header().Set("ETag", newTag)
+			if err := json.NewEncoder(w).Encode(NodeConfig{Protocol: "vless", ServerPort: 1001}); err != nil {
+				return nil, err
+			}
+		}
+		return w.Result(), nil
+	})
+	var staged string
+	if cfg, err := client.FetchConfig(true, &staged); err != nil || cfg == nil || staged != newTag {
+		t.Fatalf("full fetch should stage %q, got config=%v tag=%q err=%v", newTag, cfg, staged, err)
+	}
+	expectedHeader = oldTag
+	if cfg, err := client.GetConfig(); err != nil || cfg == nil {
+		t.Fatalf("before commit, got config=%v err=%v", cfg, err)
+	}
+	client.CommitETags(&staged, nil)
+	expectedHeader = newTag
+	if cfg, err := client.GetConfig(); err != nil || cfg != nil {
+		t.Fatalf("after commit, expected 304, got config=%v err=%v", cfg, err)
+	}
+}

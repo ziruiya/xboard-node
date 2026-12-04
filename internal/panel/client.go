@@ -37,6 +37,7 @@ type Client struct {
 	machineID  int
 	httpClient *http.Client
 
+	etagMu     sync.Mutex
 	configETag string
 	userETag   string
 
@@ -80,6 +81,8 @@ func (c *Client) ForNode(nodeID int) *Client {
 // returns a full response instead of 304. Used by machine mode after a
 // pre-fetch to probe the transport type.
 func (c *Client) ResetConfigETag() {
+	c.etagMu.Lock()
+	defer c.etagMu.Unlock()
 	c.configETag = ""
 }
 
@@ -249,7 +252,18 @@ func (c *Client) userPath() string {
 // GetConfig fetches node configuration. Returns nil if not modified (304).
 // If provided, stage receives the response validator for later commit.
 func (c *Client) GetConfig(stage ...*string) (*NodeConfig, error) {
-	resp, err := c.doRequest("GET", c.configPath(), nil, c.configETag)
+	return c.FetchConfig(false, stage...)
+}
+
+// FetchConfig can bypass the committed validator for an unconditional request.
+func (c *Client) FetchConfig(full bool, stage ...*string) (*NodeConfig, error) {
+	var etag string
+	if !full {
+		c.etagMu.Lock()
+		etag = c.configETag
+		c.etagMu.Unlock()
+	}
+	resp, err := c.doRequest("GET", c.configPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get config: %w", err)
 	}
@@ -303,7 +317,18 @@ func (c *Client) GetUsers(stage ...*string) ([]User, error) {
 }
 
 func (c *Client) GetUsersWithRevision(revision **uint64, stage ...*string) ([]User, error) {
-	resp, err := c.doRequest("GET", c.userPath(), nil, c.userETag)
+	return c.FetchUsers(false, revision, stage...)
+}
+
+// FetchUsers can bypass the committed validator for an unconditional request.
+func (c *Client) FetchUsers(full bool, revision **uint64, stage ...*string) ([]User, error) {
+	var etag string
+	if !full {
+		c.etagMu.Lock()
+		etag = c.userETag
+		c.etagMu.Unlock()
+	}
+	resp, err := c.doRequest("GET", c.userPath(), nil, etag)
 	if err != nil {
 		return nil, fmt.Errorf("get users: %w", err)
 	}
@@ -368,6 +393,8 @@ func (c *Client) PushStatus(cpu float64, mem, swap, disk [2]uint64) error {
 
 // CommitETags records the validators for successfully applied resources.
 func (c *Client) CommitETags(config, users *string) {
+	c.etagMu.Lock()
+	defer c.etagMu.Unlock()
 	if config != nil {
 		c.configETag = *config
 	}
@@ -378,6 +405,8 @@ func (c *Client) CommitETags(config, users *string) {
 
 // ResetETags clears cached ETags, forcing full responses.
 func (c *Client) ResetETags() {
+	c.etagMu.Lock()
+	defer c.etagMu.Unlock()
 	c.configETag = ""
 	c.userETag = ""
 }

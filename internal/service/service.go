@@ -107,13 +107,14 @@ type Service struct {
 	// pullResults delivers async pullViaAPI results back to the main goroutine.
 	pullResults chan pullResult
 
-	wsClient        controlplane.PushClient        // Push client (nil if push is not enabled)
-	wsEvents        chan controlplane.Event        // receives data events from push transport
-	wsStatusCh      chan controlplane.StatusChange // receives push connectivity notifications
-	wsDone          chan struct{}
-	wsCancel        context.CancelFunc // cancels the WS client goroutine
-	wsDisconnectAt  time.Time          // when WS last disconnected (zero if connected)
-	wsResyncPending bool
+	wsClient             controlplane.PushClient        // Push client (nil if push is not enabled)
+	wsEvents             chan controlplane.Event        // receives data events from push transport
+	wsStatusCh           chan controlplane.StatusChange // receives push connectivity notifications
+	wsDone               chan struct{}
+	wsCancel             context.CancelFunc // cancels the WS client goroutine
+	wsDisconnectAt       time.Time          // when WS last disconnected (zero if connected)
+	wsResyncPending      bool
+	configFullSyncNeeded bool
 	// Local WS observations are ordered independently for each resource.
 	resyncRevision                              uint64
 	appliedConfigRevision, appliedUserRevision  *uint64
@@ -142,6 +143,8 @@ type certificateManager interface {
 // pullResult carries the outcome of an async pullViaAPI back to the main goroutine.
 type pullResult struct {
 	commit                                       func(bool, bool)
+	commitConfig, commitUsers                    func(bool)
+	configETag, userETag                         *string
 	configRevision, userRevision, resyncRevision uint64
 	failed                                       bool
 	config                                       *model.NodeSpec
@@ -421,7 +424,7 @@ func (s *Service) runEvents(ctx context.Context, trackTicker, reportTicker, pull
 		case <-renewalTicker.C:
 			s.applyCertificateRenewal()
 			s.checkWSDrops(ctx)
-			if s.wsResyncPending {
+			if (s.wsResyncPending || s.configFullSyncNeeded) && !s.hasPendingConfig() {
 				s.pullViaAPIAsync(ctx)
 			}
 
@@ -528,7 +531,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	}
 
 	s.updateUserState(bootstrap.Users)
-	if !s.applyConfig(ctx, bootstrap.Config, computeConfigHash(bootstrap.Config), nil) {
+	if s.applyConfig(ctx, bootstrap.Config, computeConfigHash(bootstrap.Config), nil, nil) != configApplyApplied {
 		return fmt.Errorf("apply initial configuration")
 	}
 	s.appliedConfigRevision, s.appliedUserRevision = bootstrap.ConfigRevision, bootstrap.UserRevision
@@ -794,15 +797,18 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 			s.wsConfigBaseline = event.Session
 			return
 		}
-		s.configRevision++
-		hash := computeConfigHash(event.Config)
-		if (hash != s.lastConfigHash || s.configNeedsApply) && !s.applyConfig(ctx, event.Config, hash, nil) {
-			s.requestWSResync(ctx, "config_apply_failed")
+		if revisionOlder(event.StateRevision, s.pendingConfigRevision()) {
 			return
 		}
-		s.appliedConfigRevision = event.StateRevision
-		s.updateDiagnosticsGeneration()
-		s.wsConfigBaseline = event.Session
+		s.configRevision++
+		binding := &configApplyBinding{wsRevision: event.StateRevision, wsSession: event.Session}
+		switch s.applyConfig(ctx, event.Config, computeConfigHash(event.Config), nil, binding) {
+		case configApplyApplied:
+			s.finishWSConfig(event.StateRevision, event.Session)
+		case configApplyFailed:
+			s.configFullSyncNeeded = true
+			s.requestWSResync(ctx, "config_apply_failed")
+		}
 
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
@@ -856,6 +862,20 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	}
 }
 
+func (s *Service) currentWSSession(session uint64) bool {
+	if session != s.wsSession {
+		return false
+	}
+	push, ok := s.wsClient.(controlplane.SessionDeviceReporter)
+	return session == 0 || !ok || push.Session() == session
+}
+
+func (s *Service) finishWSConfig(revision *uint64, session uint64) {
+	s.appliedConfigRevision = revision
+	s.updateDiagnosticsGeneration()
+	s.wsConfigBaseline = session
+}
+
 func revisionOlder(candidate, applied *uint64) bool {
 	return candidate != nil && applied != nil && *candidate < *applied
 }
@@ -881,7 +901,7 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		resyncRevision: s.resyncRevision, wsSession: s.wsSession,
 	}
 	pollCtx := ctx
-	if s.wsResyncPending || s.configRevision != s.polledConfigRevision || s.userRevision != s.polledUserRevision {
+	if s.configFullSyncNeeded || s.wsResyncPending || s.configRevision != s.polledConfigRevision || s.userRevision != s.polledUserRevision {
 		pollCtx = controlplane.FullPoll(ctx)
 	}
 	go func() {
@@ -893,6 +913,8 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		} else {
 			s.pullBackoff.onSuccess()
 			result.config, result.users, result.commit = snapshot.Config, snapshot.Users, snapshot.Commit
+			result.commitConfig, result.commitUsers = snapshot.CommitConfig, snapshot.CommitUsers
+			result.configETag, result.userETag = snapshot.ConfigETag, snapshot.UserETag
 			result.panelConfigRevision, result.panelUserRevision = snapshot.ConfigRevision, snapshot.UserRevision
 			if result.config != nil {
 				result.configHash = computeConfigHash(result.config)
@@ -909,6 +931,16 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 	}()
 }
 
+func (s *Service) pullConfigCurrent(result pullResult) bool {
+	return result.configRevision == s.configRevision &&
+		!revisionOlder(result.panelConfigRevision, s.appliedConfigRevision) &&
+		!revisionOlder(result.panelConfigRevision, s.pendingConfigRevision())
+}
+
+func (s *Service) pullUsersCurrent(result pullResult) bool {
+	return result.userRevision == s.userRevision && !revisionOlder(result.panelUserRevision, s.appliedUserRevision)
+}
+
 // applyPullResult rechecks both local revision domains at the commit point.
 func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	defer s.pullActive.Store(false)
@@ -916,44 +948,93 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 		return
 	}
 
-	configCurrent := result.configRevision == s.configRevision && !revisionOlder(result.panelConfigRevision, s.appliedConfigRevision)
-	usersCurrent := result.userRevision == s.userRevision && !revisionOlder(result.panelUserRevision, s.appliedUserRevision)
-	configApplied, usersApplied := configCurrent, usersCurrent
-	usersChanged := usersCurrent && result.users != nil && result.userHash != s.lastUserHash
+	configCurrent := s.pullConfigCurrent(result)
+	usersApplied := s.pullUsersCurrent(result)
+	usersChanged := usersApplied && result.users != nil && result.userHash != s.lastUserHash
 	configChanged := configCurrent && result.config != nil && (result.configHash != s.lastConfigHash || s.configNeedsApply)
-	if configChanged && usersChanged && len(result.users) != 0 {
-		// Restart or reload the candidate config with its matching authorization set.
-		configApplied = s.applyConfig(ctx, result.config, result.configHash, result.users)
-		usersApplied = configApplied
-		if !configApplied && s.kernel.IsRunning() {
-			// Config validation can fail while the previous listener is still serving.
-			s.applyUserUpdate(ctx, result.users, result.userHash)
-			usersApplied = result.userHash == s.lastUserHash
+	combined := configChanged && usersChanged && len(result.users) != 0
+	if usersChanged && !combined {
+		s.applyUserUpdate(ctx, result.users, result.userHash)
+		usersApplied = result.userHash == s.lastUserHash
+	}
+
+	outcome := configApplyResult(configCurrent)
+	if configCurrent && result.config != nil {
+		bound := result
+		var users []model.UserSpec
+		if combined {
+			users = result.users
+		} else {
+			bound.userETag = nil
 		}
-	} else {
-		if usersChanged {
-			s.applyUserUpdate(ctx, result.users, result.userHash)
-			usersApplied = result.userHash == s.lastUserHash
+		binding := &configApplyBinding{pull: &bound, usersApplied: !combined && usersApplied, userBaselineHash: s.lastUserHash}
+		outcome = s.applyConfig(ctx, result.config, result.configHash, users, binding)
+		if combined {
+			usersApplied = outcome == configApplyApplied
+			if outcome == configApplyFailed && s.kernel.IsRunning() {
+				// The previous listener may still serve after config validation fails.
+				s.applyUserUpdate(ctx, result.users, result.userHash)
+				usersApplied = result.userHash == s.lastUserHash
+			}
 		}
-		if configChanged {
-			configApplied = s.applyConfig(ctx, result.config, result.configHash, nil)
+		if outcome == configApplyFailed {
+			s.configFullSyncNeeded = true
 		}
 	}
-	if result.commit != nil {
+
+	// A 304 cannot acknowledge the pending config or clear a failed apply.
+	waitingForConfig := configCurrent && result.config == nil && (s.hasPendingConfig() || s.configFullSyncNeeded)
+	if outcome == configApplyQueued || waitingForConfig {
+		if !combined {
+			s.commitPullResources(result, false, usersApplied)
+			s.publishPullUsers(result, usersApplied)
+			if s.machineMailbox != nil && usersApplied && result.users != nil {
+				s.machineMailbox.SyncBaseline(s.lastUsers, nil)
+			}
+			if !usersApplied {
+				s.wsResyncPending = true
+			}
+		}
+		return
+	}
+	configApplied := outcome == configApplyApplied
+	s.commitPullResources(result, configApplied, usersApplied)
+	s.finishPull(result, configApplied, usersApplied, true)
+}
+
+func (s *Service) commitPullResources(result pullResult, configApplied, usersApplied bool) {
+	if result.commitConfig == nil && result.commitUsers == nil && result.commit != nil {
 		result.commit(configApplied, usersApplied)
+		return
 	}
-	if configApplied {
-		s.polledConfigRevision = result.configRevision
-		if result.config != nil {
-			s.appliedConfigRevision = result.panelConfigRevision
-			s.updateDiagnosticsGeneration()
-		}
+	if configApplied && result.config != nil && result.commitConfig != nil {
+		result.commitConfig(true)
 	}
+	if usersApplied && result.users != nil && result.commitUsers != nil {
+		result.commitUsers(true)
+	}
+}
+
+func (s *Service) publishPullUsers(result pullResult, usersApplied bool) {
 	if usersApplied {
 		s.polledUserRevision = result.userRevision
 		if result.users != nil {
 			s.appliedUserRevision = result.panelUserRevision
 		}
+	}
+}
+
+func (s *Service) finishPull(result pullResult, configApplied, usersApplied, publishUsers bool) {
+	if configApplied {
+		s.polledConfigRevision = result.configRevision
+		if result.config != nil {
+			s.configFullSyncNeeded = false
+			s.appliedConfigRevision = result.panelConfigRevision
+			s.updateDiagnosticsGeneration()
+		}
+	}
+	if publishUsers {
+		s.publishPullUsers(result, usersApplied)
 	}
 
 	// A full, versioned REST reconciliation can also establish the baseline
@@ -966,7 +1047,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	if s.machineMailbox != nil {
 		var users []model.UserSpec
 		var cfg *model.NodeSpec
-		if usersApplied && result.users != nil {
+		if publishUsers && usersApplied && result.users != nil {
 			users = s.lastUsers
 		}
 		if configApplied && result.config != nil {

@@ -20,6 +20,30 @@ import (
 // isSecuritySensitiveApply).
 const reloadDebounceWindow = 3 * time.Second
 
+type configApplyOutcome uint8
+
+const (
+	configApplyFailed configApplyOutcome = iota
+	configApplyApplied
+	configApplyQueued
+)
+
+func configApplyResult(ok bool) configApplyOutcome {
+	if ok {
+		return configApplyApplied
+	}
+	return configApplyFailed
+}
+
+// configApplyBinding carries the poll or WS identity of a queued snapshot.
+type configApplyBinding struct {
+	pull             *pullResult
+	usersApplied     bool
+	userBaselineHash string
+	wsRevision       *uint64
+	wsSession        uint64
+}
+
 // pendingConfigApply is a deferred ordinary config apply. Applies are
 // full-state snapshots, so a newer snapshot safely supersedes an older
 // pending one. epoch is the config-intent generation at store time
@@ -33,6 +57,7 @@ type pendingConfigApply struct {
 	hash      string
 	users     []model.UserSpec
 	epoch     uint64
+	binding   *configApplyBinding
 }
 
 // applyConfig is the single funnel for runtime config applies. On top
@@ -49,7 +74,7 @@ type pendingConfigApply struct {
 //     ordinary apply.
 //  4. Debounce — ordinary changes are coalesced: only the latest
 //     snapshot is applied, once, when the window expires.
-func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, hash string, users []model.UserSpec) bool {
+func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, hash string, users []model.UserSpec, binding *configApplyBinding) configApplyOutcome {
 	if hash == s.lastConfigHash && !s.configNeedsApply {
 		if s.cancelPendingApply() {
 			s.reloadCoalesced.Add(1)
@@ -57,13 +82,13 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 		}
 		s.reloadSkippedUnchanged.Add(1)
 		nlog.Core().Debug("config apply skipped: effective config unchanged")
-		return true
+		return configApplyApplied
 	}
 	if s.debounceWindow <= 0 || !s.kernel.IsRunning() || s.appliedState.Config == nil {
 		// An immediate apply is the newest intent: invalidate any
 		// debounced snapshot still in flight (M-01).
 		s.cancelPendingApply()
-		return s.applyConfigNow(ctx, candidate, hash, users)
+		return configApplyResult(s.applyConfigNow(ctx, candidate, hash, users))
 	}
 	if s.isSecuritySensitiveApply(users) {
 		if s.cancelPendingApply() {
@@ -72,13 +97,13 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 		}
 		s.reloadSecurityBypass.Add(1)
 		nlog.Core().Info("config apply: security change, debounce bypassed")
-		return s.applyConfigNow(ctx, candidate, hash, users)
+		return configApplyResult(s.applyConfigNow(ctx, candidate, hash, users))
 	}
 	s.applyMu.Lock()
 	replaced := s.pendingApply != nil
 	s.applyEpoch++
 	epoch := s.applyEpoch
-	s.pendingApply = &pendingConfigApply{ctx: ctx, candidate: candidate, hash: hash, users: users, epoch: epoch}
+	s.pendingApply = &pendingConfigApply{ctx: ctx, candidate: candidate, hash: hash, users: users, epoch: epoch, binding: binding}
 	if s.applyTimer == nil {
 		s.applyTimer = time.AfterFunc(s.debounceWindow, func() { s.firePendingApply(epoch) })
 	}
@@ -89,7 +114,7 @@ func (s *Service) applyConfig(ctx context.Context, candidate *model.NodeSpec, ha
 	} else {
 		nlog.Core().Info("config apply: ordinary reload debounced", "window", s.debounceWindow.String())
 	}
-	return true
+	return configApplyQueued
 }
 
 // isSecuritySensitiveApply classifies an apply that must not wait:
@@ -158,7 +183,7 @@ func (s *Service) debouncedApplyChannel() chan *pendingConfigApply {
 func (s *Service) firePendingApply(epoch uint64) {
 	s.applyMu.Lock()
 	pending := s.pendingApply
-	if pending == nil {
+	if pending == nil || s.applyTimer == nil {
 		s.applyTimer = nil
 		s.applyMu.Unlock()
 		return
@@ -169,7 +194,7 @@ func (s *Service) firePendingApply(epoch uint64) {
 		s.applyMu.Unlock()
 		return
 	}
-	s.pendingApply = nil
+	// Keep the identity visible until the event loop consumes the delivery.
 	s.applyTimer = nil
 	s.applyMu.Unlock()
 	select {
@@ -196,6 +221,10 @@ func (s *Service) handleDebouncedApply(pending *pendingConfigApply) {
 	}
 	s.applyMu.Lock()
 	currentEpoch := s.applyEpoch
+	if pending.epoch == currentEpoch {
+		s.pendingApply = nil
+		s.applyEpoch++
+	}
 	s.applyMu.Unlock()
 	if pending.epoch != currentEpoch {
 		s.reloadStaleDropped.Add(1)
@@ -208,7 +237,64 @@ func (s *Service) handleDebouncedApply(pending *pendingConfigApply) {
 		return
 	}
 	nlog.Core().Info("config apply: debounced reload firing")
-	s.applyConfigNow(pending.ctx, pending.candidate, pending.hash, pending.users)
+	binding := pending.binding
+	users := pending.users
+	if binding != nil {
+		if binding.pull == nil {
+			if !s.currentWSSession(binding.wsSession) {
+				return
+			}
+		} else {
+			if !s.pullConfigCurrent(*binding.pull) {
+				return
+			}
+			// A user update may have landed while the config was waiting.
+			if !s.pullUsersCurrent(*binding.pull) || s.lastUserHash != binding.userBaselineHash {
+				users = nil
+			}
+		}
+	}
+	if !s.applyConfigNow(pending.ctx, pending.candidate, pending.hash, users) {
+		s.configFullSyncNeeded = true
+		if binding != nil && binding.pull == nil {
+			s.requestWSResync(pending.ctx, "config_apply_failed")
+		}
+		return
+	}
+	if binding == nil {
+		return
+	}
+	if binding.pull == nil {
+		s.finishWSConfig(binding.wsRevision, binding.wsSession)
+		return
+	}
+	result := *binding.pull
+	usersApplied := users != nil || (binding.usersApplied && s.pullUsersCurrent(result) &&
+		(result.users == nil || result.userHash == s.lastUserHash))
+	s.commitPullResources(result, true, users != nil)
+	s.finishPull(result, true, usersApplied, users != nil)
+}
+
+func (s *Service) pendingConfigRevision() *uint64 {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	if s.pendingApply == nil || s.pendingApply.binding == nil {
+		return nil
+	}
+	binding := s.pendingApply.binding
+	if binding.pull != nil {
+		return binding.pull.panelConfigRevision
+	}
+	if s.currentWSSession(binding.wsSession) {
+		return binding.wsRevision
+	}
+	return nil
+}
+
+func (s *Service) hasPendingConfig() bool {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	return s.pendingApply != nil
 }
 
 // cancelPendingApply drops any deferred ordinary apply, including one
