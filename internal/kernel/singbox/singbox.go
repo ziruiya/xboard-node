@@ -26,6 +26,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/diagnostics"
 	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/log3"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
@@ -41,6 +42,9 @@ const drainTimeout = 5 * time.Second
 // restarting listeners — zero connection disruption.
 type SingBox struct {
 	diagnostics *diagnostics.Collector
+	destlog     *log3.Aggregator
+	destRing    *log3.Ring
+	log3Enabled bool
 	cfg         config.KernelConfig
 	outbounds   []byte // serialized outbound configuration of the running instance
 	routes      []byte
@@ -111,13 +115,37 @@ func (s *SingBox) SetDiagnostics(collector *diagnostics.Collector) {
 	s.diagnostics = collector
 }
 
+func (s *SingBox) ConfigureLog3(disabled bool, dataDir string, machineID int, token string, nodeID int) {
+	if disabled {
+		s.destRing = log3.DisabledRing()
+		s.destlog = log3.NewAggregator(s.destRing, nodeID, 1)
+		s.log3Enabled = false
+		return
+	}
+	if dataDir == "" {
+		dataDir = filepath.Join(s.cfg.ConfigDir, "log3-ring")
+	}
+	ring, err := log3.NewRing(dataDir, machineID, token)
+	if err != nil {
+		nlog.Core().Warn("could not initialize LOG-3 ring", "error", err)
+		s.destRing = log3.DisabledRing()
+		s.log3Enabled = false
+	} else {
+		s.destRing = ring
+		s.log3Enabled = true
+	}
+	s.destlog = log3.NewAggregator(s.destRing, nodeID, 1)
+}
+
+func (s *SingBox) Destlog() (*log3.Aggregator, *log3.Ring) { return s.destlog, s.destRing }
+
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.startLocked(nodeConfig, users, tls, buildConfig(s.cfg, nodeConfig, users, tls))
+	return s.startLocked(nodeConfig, users, tls, buildConfig(s.cfg, nodeConfig, users, tls, s.log3Enabled))
 }
 
 func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert, cfgMap M) error {
@@ -183,6 +211,7 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	tracker := NewConnTracker(0)
 	tracker.traffic = &s.traffic
 	tracker.diagnostics = s.diagnostics
+	tracker.destlog = s.destlog
 	tracker.SetUserMap(buildUserMap(users))
 	if oldTracker != nil {
 		oldTracker.globalMu.RLock()
@@ -327,7 +356,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("not running")
 	}
 
-	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
+	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls, s.log3Enabled)
 	outbounds, err := json.Marshal(cfgMap["outbounds"])
 	if err != nil {
 		return fmt.Errorf("marshal outbounds: %w", err)
@@ -710,7 +739,7 @@ func (s *SingBox) removeEmptyAuthInboundLocked(users []model.UserSpec) error {
 // reloadInboundsLocked hot-swaps inbound users using UpdatableInbound.
 // Must be called with s.mu held.
 func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
-	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls)
+	cfgMap := buildConfig(s.cfg, s.nodeConfig, users, s.tls, s.log3Enabled)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)

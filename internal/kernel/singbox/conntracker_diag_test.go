@@ -338,3 +338,22 @@ func TestTrackedPacketConnHandshakeSuccessKeepsConnectErrorClear(t *testing.T) {
 		t.Fatal("setupFailed set by ordinary packet close")
 	}
 }
+
+func TestDNSQuestionName(t *testing.T) {
+	query := []byte{
+		0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x03, 'w', 'w', 'w', 0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0x00,
+		0x00, 0x01, 0x00, 0x01,
+	}
+	if got := dnsQuestionName(query); got != "www.example" {
+		t.Fatalf("dnsQuestionName() = %q, want www.example", got)
+	}
+	response := append([]byte(nil), query...)
+	response[2] |= 0x80
+	if got := dnsQuestionName(response); got != "" {
+		t.Fatalf("dnsQuestionName() accepted a DNS response: %q", got)
+	}
+	if got := dnsQuestionName([]byte{0x12}); got != "" {
+		t.Fatalf("dnsQuestionName() accepted a malformed packet: %q", got)
+	}
+}

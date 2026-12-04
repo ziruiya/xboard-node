@@ -498,7 +498,7 @@ func TestBuildConfig(t *testing.T) {
 		ServerPort: 111,
 		Cipher:     "aes-128-gcm",
 	}
-	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{}, true)
 
 	data, err := json.Marshal(cfg)
 	if err != nil {
@@ -542,7 +542,7 @@ func TestBuildConfig_OutboundPriority(t *testing.T) {
 		},
 	}
 
-	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{}, true)
 	outbounds := cfg["outbounds"].([]M)
 
 	// We have 2 overrides in input, so we should have exactly 2 outbounds total
@@ -595,7 +595,7 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 
 	for _, tc := range protocols {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := buildConfig(config.KernelConfig{LogLevel: "warn"}, testNodeSpec(tc.nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+			cfg := buildConfig(config.KernelConfig{LogLevel: "warn"}, testNodeSpec(tc.nc), testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")}, true)
 			data, err := json.Marshal(cfg)
 			if err != nil {
 				t.Fatalf("marshal %s: %v", tc.name, err)
@@ -741,6 +741,104 @@ func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
 	if allRules[1]["outbound"] != "raw-tag" {
 		t.Fatalf("expected raw custom route second, got %v", allRules[1]["outbound"])
 	}
+}
+
+func TestBuildConfigPrependsObserveOnlySniffAndResolveActions(t *testing.T) {
+	spec := &model.NodeSpec{
+		Protocol:   "socks",
+		ServerPort: 1080,
+		CustomRoutes: []map[string]any{{
+			"domain":   []string{"custom.example"},
+			"outbound": "direct",
+		}},
+	}
+	cfg := buildConfig(config.KernelConfig{}, spec, testUsers, kernel.TLSCert{}, true)
+	route := cfg["route"].(M)
+	rules := route["rules"].([]M)
+	if len(rules) < 3 {
+		t.Fatalf("generated route rules: got %d, want at least 3", len(rules))
+	}
+	if !reflect.DeepEqual(rules[0], M{"action": "sniff"}) {
+		t.Fatalf("first rule = %v, want observe-only sniff action", rules[0])
+	}
+	if !reflect.DeepEqual(rules[1], M{"action": "resolve"}) {
+		t.Fatalf("second rule = %v, want resolve action", rules[1])
+	}
+	if rules[2]["domain"].([]string)[0] != "custom.example" {
+		t.Fatalf("custom route was not preserved after actions: %v", rules[2])
+	}
+	inbound := cfg["inbounds"].([]M)[0]
+	if _, exists := inbound["sniff"]; exists {
+		t.Fatal("legacy inbound sniff key must not be emitted")
+	}
+	if _, exists := inbound["sniff_override_destination"]; exists {
+		t.Fatal("legacy inbound sniff override key must not be emitted")
+	}
+}
+
+func TestPrependLog3RouteActionsPreservesInterfaceRules(t *testing.T) {
+	first := M{"domain": []string{"custom.example"}, "outbound": "block"}
+	second := "untouched-rule"
+	cfg := M{"route": M{"rules": []interface{}{first, second}}}
+
+	prependLog3RouteActions(cfg)
+
+	rules, ok := cfg["route"].(M)["rules"].([]interface{})
+	if !ok {
+		t.Fatalf("rules type = %T, want []interface{}", cfg["route"].(M)["rules"])
+	}
+	if len(rules) != 4 ||
+		!reflect.DeepEqual(rules[0], M{"action": "sniff"}) ||
+		!reflect.DeepEqual(rules[1], M{"action": "resolve"}) ||
+		!reflect.DeepEqual(rules[2], first) ||
+		!reflect.DeepEqual(rules[3], second) {
+		t.Fatalf("rules after prepend = %#v; custom elements were not preserved", rules)
+	}
+}
+
+func TestBuildConfigDisabledLog3AddsNoRouteActions(t *testing.T) {
+	spec := &model.NodeSpec{
+		Protocol:   "socks",
+		ServerPort: 1080,
+		CustomRoutes: []map[string]any{{
+			"domain":   []string{"custom.example"},
+			"outbound": "direct",
+		}},
+	}
+	s := New(config.KernelConfig{})
+	s.ConfigureLog3(true, "", 1, "token", 1)
+	cfg := buildConfig(s.cfg, spec, testUsers, kernel.TLSCert{}, s.log3Enabled)
+	rules := cfg["route"].(M)["rules"].([]M)
+	for _, rule := range rules {
+		if rule["action"] == "sniff" || rule["action"] == "resolve" {
+			t.Fatalf("disabled LOG-3 emitted route action: %v", rule)
+		}
+	}
+	expected := buildRoutes(spec.Routes, spec.CustomRouteRules, mergeRouteList(spec.CustomRoutes, nil))["rules"].([]M)
+	if !reflect.DeepEqual(rules, expected) {
+		t.Fatalf("disabled LOG-3 route rules differ from pre-LOG-3 output: got=%v want=%v", rules, expected)
+	}
+}
+
+func TestPrependLog3RouteActionsLeavesNonSliceRulesUntouched(t *testing.T) {
+	cfg := M{"route": M{"rules": "invalid-but-preserved", "final": "direct"}}
+	before := jsonMarshalForTest(t, cfg)
+
+	prependLog3RouteActions(cfg)
+
+	after := jsonMarshalForTest(t, cfg)
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("config changed for non-slice rules: before=%s after=%s", before, after)
+	}
+}
+
+func jsonMarshalForTest(t *testing.T, value interface{}) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
 }
 
 // --- TLS Config ---
