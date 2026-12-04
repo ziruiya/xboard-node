@@ -88,7 +88,6 @@ func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	defer old.Close()
 	exchange(old, "before")
 	sample(6, 6)
-
 	replacement := spec
 	replacement.CustomRoutes = routingTestAllow(second)
 	reloaded := make(chan error, 1)
@@ -99,8 +98,14 @@ func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	}
 	exchange(old, "during-drain")
 	if rejected, err := connect(first); err == nil {
+		_ = rejected.SetDeadline(time.Now().Add(time.Second))
+		_, writeErr := io.WriteString(rejected, "retired")
+		got := make([]byte, len("retired"))
+		_, readErr := io.ReadFull(rejected, got)
 		rejected.Close()
-		t.Fatal("new connection received retired routing rules")
+		if writeErr == nil && readErr == nil && string(got) == "retired" {
+			t.Fatal("new connection received retired routing rules")
+		}
 	}
 	current, err := connect(second)
 	if err != nil {

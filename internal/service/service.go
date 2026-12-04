@@ -31,6 +31,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
 	"github.com/cedar2025/xboard-node/internal/limiter"
+	log3pkg "github.com/cedar2025/xboard-node/internal/log3"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
@@ -48,6 +49,10 @@ type Service struct {
 	limiter      *limiter.Limiter
 	speedTracker *limiter.SpeedTracker
 	cert         certificateManager
+	destlog      *log3pkg.Aggregator
+	destRing     *log3pkg.Ring
+	freezeClient *log3pkg.FreezeClient
+	destlogStop  chan struct{}
 
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
@@ -210,6 +215,14 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		k = singbox.New(cfg.Kernel)
 	}
 
+	var destAgg *log3pkg.Aggregator
+	var destRing *log3pkg.Ring
+	if sb, ok := k.(*singbox.SingBox); ok {
+		disabled := cfg.Log3.Disabled || cfg.Panel.MachineID <= 0 || cfg.Panel.Token == ""
+		sb.ConfigureLog3(disabled, cfg.Log3.DataDir, cfg.Panel.MachineID, cfg.Panel.Token, cfg.Panel.NodeID)
+		destAgg, destRing = sb.Destlog()
+	}
+
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
 
@@ -222,11 +235,37 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		limiter:          l,
 		speedTracker:     st,
 		cert:             certMgr,
+		destlog:          destAgg,
+		destRing:         destRing,
 		wsEvents:         make(chan controlplane.Event, 16),
 		wsStatusCh:       make(chan controlplane.StatusChange, 4),
 		pullResults:      make(chan pullResult, 1),
 		debouncedApplyCh: make(chan *pendingConfigApply, 1),
 		debounceWindow:   reloadDebounceWindow,
+		destlogStop:      make(chan struct{}),
+	}
+	if destRing != nil && cfg.Panel.MachineID > 0 && cfg.Panel.Token != "" && !cfg.Log3.Disabled {
+		s.freezeClient = log3pkg.NewFreezeClient(cfg.Panel.URL, cfg.Panel.Token, cfg.Panel.MachineID, cfg.Panel.NodeID, 1, destRing)
+		poll := cfg.Log3.PollEverySeconds
+		if poll <= 0 {
+			poll = 30
+		}
+		s.freezeClient.SetPollInterval(time.Duration(poll) * time.Second)
+		s.freezeClient.Start(context.Background())
+		go func() {
+			t := time.NewTicker(5 * time.Minute)
+			defer t.Stop()
+			for {
+				select {
+				case <-t.C:
+					if s.destlog != nil {
+						_ = s.destlog.Flush()
+					}
+				case <-s.destlogStop:
+					return
+				}
+			}
+		}()
 	}
 
 	// SB-TA-010: persist the unacknowledged traffic batch so a
@@ -308,6 +347,16 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 	}
 	defer s.cert.Stop()
 	defer s.cancelPendingApply()
+	if s.freezeClient != nil {
+		defer s.freezeClient.Stop()
+	}
+	defer func() {
+		select {
+		case <-s.destlogStop:
+		default:
+			close(s.destlogStop)
+		}
+	}()
 
 	if s.diag != nil {
 		diagCtx, cancel := context.WithCancel(context.Background())
@@ -1396,6 +1445,13 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	m["limits"] = map[string]interface{}{
 		"device_limit_events": lm.DeviceLimitEvents,
 		"speed_limited_users": s.speedTracker.LimitedUserCount(),
+	}
+	if s.destRing != nil {
+		m["log3"] = map[string]interface{}{
+			"coverage_hours_actual": s.destRing.CoverageHours(time.Now().UTC()),
+			"ring_volume_bytes":     s.destRing.DiskBytes(),
+			"ring_capacity_bytes":   int64(log3pkg.Capacity),
+		}
 	}
 
 	return m

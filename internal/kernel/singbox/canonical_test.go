@@ -12,8 +12,8 @@ func TestCanonicalGeneratedHashIgnoresUserOrder(t *testing.T) {
 	spec := &model.NodeSpec{Protocol: "vless", ServerPort: 443}
 	usersAB := []model.UserSpec{{ID: 1, UUID: "uuid-a"}, {ID: 2, UUID: "uuid-b"}}
 	usersBA := []model.UserSpec{{ID: 2, UUID: "uuid-b"}, {ID: 1, UUID: "uuid-a"}}
-	h1, ok1 := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, usersAB, kernel.TLSCert{}))
-	h2, ok2 := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, usersBA, kernel.TLSCert{}))
+	h1, ok1 := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, usersAB, kernel.TLSCert{}, true))
+	h2, ok2 := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, usersBA, kernel.TLSCert{}, true))
 	if !ok1 || !ok2 {
 		t.Fatal("hash unexpectedly unavailable for a generated config")
 	}
@@ -25,21 +25,21 @@ func TestCanonicalGeneratedHashIgnoresUserOrder(t *testing.T) {
 func TestCanonicalGeneratedHashDetectsRealChanges(t *testing.T) {
 	spec := &model.NodeSpec{Protocol: "vless", ServerPort: 443}
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-a"}}
-	base, baseOK := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, users, kernel.TLSCert{}))
+	base, baseOK := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, users, kernel.TLSCert{}, true))
 	if !baseOK {
 		t.Fatal("hash unexpectedly unavailable for a generated config")
 	}
 
 	otherPort := &model.NodeSpec{Protocol: "vless", ServerPort: 8443}
-	if got, _ := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, otherPort, users, kernel.TLSCert{})); got == base {
+	if got, _ := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, otherPort, users, kernel.TLSCert{}, true)); got == base {
 		t.Fatal("port change did not change the generated-config hash")
 	}
 	otherUsers := []model.UserSpec{{ID: 1, UUID: "uuid-a"}, {ID: 2, UUID: "uuid-b"}}
-	if got, _ := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, otherUsers, kernel.TLSCert{})); got == base {
+	if got, _ := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, otherUsers, kernel.TLSCert{}, true)); got == base {
 		t.Fatal("user set change did not change the generated-config hash")
 	}
 	// Deterministic: same inputs, same hash, every time.
-	again, _ := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, users, kernel.TLSCert{}))
+	again, _ := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, users, kernel.TLSCert{}, true))
 	if again != base {
 		t.Fatalf("hash not deterministic: %q vs %q", again, base)
 	}
@@ -93,7 +93,7 @@ func TestGenHashFingerprintSequenceUnavailableClears(t *testing.T) {
 	s := &SingBox{}
 	spec := &model.NodeSpec{Protocol: "vless", ServerPort: 443}
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-a"}}
-	hashA, okA := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, users, kernel.TLSCert{}))
+	hashA, okA := canonicalGeneratedHash(buildConfig(config.KernelConfig{}, spec, users, kernel.TLSCert{}, true))
 	if !okA {
 		t.Fatal("hash unexpectedly unavailable for config A")
 	}

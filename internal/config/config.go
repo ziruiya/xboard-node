@@ -25,6 +25,7 @@ type Config struct {
 	Panel      PanelConfig   `yaml:"panel"`
 	Node       NodeConfig    `yaml:"node"`
 	Kernel     KernelConfig  `yaml:"kernel"`
+	Log3       Log3Config    `yaml:"log3"`
 	Cert       CertConfig    `yaml:"cert"`
 	Log        LogConfig     `yaml:"log"`
 	Runtime    RuntimeConfig `yaml:"runtime"`

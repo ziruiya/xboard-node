@@ -18,7 +18,7 @@ import (
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
 
-func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert, log3Enabled bool) M {
 	var outbounds []M
 	tags := make(map[string]bool)
 
@@ -74,7 +74,26 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	mergeCustomSingbox(cfg, kcfg)
+	if log3Enabled {
+		prependLog3RouteActions(cfg)
+	}
 	return cfg
+}
+
+func prependLog3RouteActions(cfg M) {
+	route, ok := cfg["route"].(M)
+	if !ok {
+		return
+	}
+	switch rules := route["rules"].(type) {
+	case []M:
+		route["rules"] = append([]M{{"action": "sniff"}, {"action": "resolve"}}, rules...)
+	case []interface{}:
+		prepended := make([]interface{}, 0, len(rules)+2)
+		prepended = append(prepended, M{"action": "sniff"}, M{"action": "resolve"})
+		prepended = append(prepended, rules...)
+		route["rules"] = prepended
+	}
 }
 
 // outboundConfigToSingbox converts a structured OutboundConfig (from the panel)
