@@ -76,16 +76,14 @@ func (p *PanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
 }
 
 func pollPanelSnapshot(ctx context.Context, client *panel.Client, kcfg config.KernelConfig) (Snapshot, error) {
-	if ctx.Value(fullPollKey{}) != nil {
-		client.ResetETags()
-	}
+	full := IsFullPoll(ctx)
 	var configETag, userETag string
-	configSnapshot, err := client.GetConfig(&configETag)
+	configSnapshot, err := client.FetchConfig(full, &configETag)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("poll config: %w", err)
 	}
 	var userRevision *uint64
-	users, err := client.GetUsersWithRevision(&userRevision, &userETag)
+	users, err := client.FetchUsers(full, &userRevision, &userETag)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("poll users: %w", err)
 	}
@@ -98,11 +96,15 @@ func pollPanelSnapshot(ctx context.Context, client *panel.Client, kcfg config.Ke
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("poll config normalize: %w", err)
 	}
-	var configRevision *uint64
+	snapshot := Snapshot{UserRevision: userRevision, Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}
 	if configSnapshot != nil {
-		configRevision = configSnapshot.StateRevision
+		snapshot.ConfigRevision = configSnapshot.StateRevision
+		snapshot.ConfigETag = &configETag
 	}
-	return Snapshot{ConfigRevision: configRevision, UserRevision: userRevision, Config: nodeSpec, Users: model.UserSpecsFromPanel(users), Commit: func(configApplied, usersApplied bool) {
+	if users != nil {
+		snapshot.UserETag = &userETag
+	}
+	snapshot.Commit = func(configApplied, usersApplied bool) {
 		var configTag, userTag *string
 		if configApplied && configSnapshot != nil {
 			configTag = &configETag
@@ -110,8 +112,14 @@ func pollPanelSnapshot(ctx context.Context, client *panel.Client, kcfg config.Ke
 		if usersApplied && users != nil {
 			userTag = &userETag
 		}
-		client.CommitETags(configTag, userTag)
-	}}, nil
+		if configTag != nil || userTag != nil {
+			client.CommitETags(configTag, userTag)
+		}
+	}
+	commit := snapshot.Commit
+	snapshot.CommitConfig = func(applied bool) { commit(applied, false) }
+	snapshot.CommitUsers = func(applied bool) { commit(false, applied) }
+	return snapshot, nil
 }
 
 func (p *PanelControlPlane) Discover(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (PushClient, error) {
