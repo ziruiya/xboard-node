@@ -218,6 +218,10 @@ type Manager struct {
 	ackedHash      string
 	suspectNoted   bool
 	lastFlush      time.Time
+
+	// The last completion failure for rules held in crash backoff.
+	lastHeldAckVersion int
+	lastHeldAckKey     string
 }
 
 // NewManager creates the relay manager. stateDir is where the durable
@@ -348,14 +352,16 @@ func (m *Manager) syncOnce(ctx context.Context) {
 				}
 			}
 		}
-		if healthy {
+		if healthy && m.lastHeldAckVersion != doc.Version {
 			if m.ackedVersion != doc.Version || m.ackedHash != hash {
 				m.ackLocked(doc.Version, hash, true, "")
 			}
 			m.mu.Unlock()
 			return
 		}
-		nlog.Core().Warn("relay rule unhealthy at applied version, re-applying", "version", doc.Version)
+		if !healthy {
+			nlog.Core().Warn("relay rule unhealthy at applied version, re-applying", "version", doc.Version)
+		}
 	}
 	m.mu.Unlock()
 
@@ -364,10 +370,7 @@ func (m *Manager) syncOnce(ctx context.Context) {
 		m.mu.Lock()
 		m.ackLocked(doc.Version, hash, false, err.Error())
 		m.mu.Unlock()
-		return
 	}
-
-	nlog.Core().Info("relay config applied", "version", doc.Version, "rules", len(doc.Rules), "machine_status", doc.MachineStatus)
 }
 
 // ackLocked records and sends an ack. Caller holds m.mu.
@@ -461,6 +464,7 @@ func (m *Manager) apply(ctx context.Context, doc *panel.RelayDocument, ackHash .
 	var swaps []swap
 	var fresh []panel.RelayRule
 	var removed []*ruleRuntime
+	held := make(map[string]struct{})
 	for code, rt := range m.running {
 		want, ok := desired[code]
 		switch {
@@ -472,6 +476,7 @@ func (m *Manager) apply(ctx context.Context, doc *panel.RelayDocument, ackHash .
 			// Crashed repeatedly: leave it down (already reported as
 			// suspect via the failed ack at crash time) instead of
 			// flapping the listener every poll.
+			held[code] = struct{}{}
 			nlog.Core().Error("relay rule restart backoff", "rule", code)
 		default:
 			swaps = append(swaps, swap{old: rt, spec: want})
@@ -642,19 +647,38 @@ func (m *Manager) apply(ctx context.Context, doc *panel.RelayDocument, ackHash .
 		m.mu.Lock()
 	}
 	if len(ackHash) != 0 {
-		// Persist the final retired-generation counters before publishing success.
+		// Persist the final retired-generation counters before publishing the result.
 		m.collectTrafficLocked()
 		if err := m.saveStateLocked(); err != nil {
 			m.mu.Unlock()
 			return fmt.Errorf("persist relay traffic before ACK: %w", err)
 		}
-		for _, rt := range m.running {
-			rt.version = doc.Version
+		for code, rt := range m.running {
+			if _, isHeld := held[code]; !isHeld {
+				rt.version = doc.Version
+			}
 		}
-		m.appliedVersion = doc.Version
-		m.appliedHash = ackHash[0]
-		m.suspectNoted = false
-		m.ackLocked(doc.Version, m.appliedHash, true, "")
+		if len(held) > 0 {
+			codes := make([]string, 0, len(held))
+			for code := range held {
+				codes = append(codes, code)
+			}
+			sort.Strings(codes)
+			key := strings.Join(codes, ",")
+			if m.lastHeldAckVersion != doc.Version || m.lastHeldAckKey != key {
+				m.lastHeldAckVersion, m.lastHeldAckKey = doc.Version, key
+				m.ackLocked(doc.Version, ackHash[0], false, "held:"+key)
+			}
+		} else {
+			// This also runs when every rule was kept and the document
+			// can now catch up after a held-rule ACK.
+			m.lastHeldAckVersion, m.lastHeldAckKey = 0, ""
+			m.appliedVersion = doc.Version
+			m.appliedHash = ackHash[0]
+			m.suspectNoted = false
+			m.ackLocked(doc.Version, m.appliedHash, true, "")
+			nlog.Core().Info("relay config applied", "version", doc.Version, "rules", len(doc.Rules), "machine_status", doc.MachineStatus)
+		}
 	}
 	m.mu.Unlock()
 	return nil
