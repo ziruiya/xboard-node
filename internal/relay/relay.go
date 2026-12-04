@@ -218,6 +218,7 @@ type Manager struct {
 	ackedHash      string
 	suspectNoted   bool
 	lastFlush      time.Time
+	now            func() time.Time
 
 	// The last completion failure for rules held in crash backoff.
 	lastHeldAckVersion int
@@ -239,6 +240,7 @@ func NewManager(client *panel.Client, machineID int, stateDir string) *Manager {
 		machineID:      machineID,
 		stateDir:       stateDir,
 		bootID:         "b" + hex.EncodeToString(rb[:]),
+		now:            time.Now,
 		running:        make(map[string]*ruleRuntime),
 		zombies:        make(map[string][]*ruleRuntime),
 		lastFlush:      time.Now(),
@@ -373,20 +375,21 @@ func (m *Manager) syncOnce(ctx context.Context) {
 	}
 }
 
-// ackLocked records and sends an ack. Caller holds m.mu.
-func (m *Manager) ackLocked(version int, hash string, applied bool, errText string) {
+// ackLocked sends an ack. Caller holds m.mu.
+func (m *Manager) ackLocked(version int, hash string, applied bool, errText string) bool {
 	ctx := m.runCtx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := m.client.PostRelayAckContext(ctx, version, hash, applied, errText); err != nil {
 		nlog.Core().Warn("relay ack failed", "version", version, "applied", applied, "error", err)
-		return
+		return false
 	}
 	if applied {
 		m.ackedVersion = version
 		m.ackedHash = hash
 	}
+	return true
 }
 
 // apply brings the running ruleset to the document's state. The lock is
@@ -472,7 +475,7 @@ func (m *Manager) apply(ctx context.Context, doc *panel.RelayDocument, ackHash .
 			removed = append(removed, rt)
 		case rt.healthy() && rt.targetIP == targets[code] && reflect.DeepEqual(rt.spec, want):
 			// Already serving exactly this spec: keep.
-		case !rt.healthy() && crashBackoffExceeded(rt):
+		case !rt.healthy() && crashBackoffExceeded(rt, m.now()):
 			// Crashed repeatedly: leave it down (already reported as
 			// suspect via the failed ack at crash time) instead of
 			// flapping the listener every poll.
@@ -666,8 +669,9 @@ func (m *Manager) apply(ctx context.Context, doc *panel.RelayDocument, ackHash .
 			sort.Strings(codes)
 			key := strings.Join(codes, ",")
 			if m.lastHeldAckVersion != doc.Version || m.lastHeldAckKey != key {
-				m.lastHeldAckVersion, m.lastHeldAckKey = doc.Version, key
-				m.ackLocked(doc.Version, ackHash[0], false, "held:"+key)
+				if m.ackLocked(doc.Version, ackHash[0], false, "held:"+key) {
+					m.lastHeldAckVersion, m.lastHeldAckKey = doc.Version, key
+				}
 			}
 		} else {
 			// This also runs when every rule was kept and the document
@@ -1079,7 +1083,7 @@ func (m *Manager) serveRule(rt *ruleRuntime, ref *svcRef) {
 func (m *Manager) noteSuspect(rt *ruleRuntime, errText string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	rt.restarts = append(rt.restarts, time.Now())
+	rt.restarts = append(rt.restarts, m.now())
 	if m.appliedVersion <= 0 || m.suspectNoted || rt.closed.Load() ||
 		m.running[rt.spec.RuleCode] != rt || rt.version != m.appliedVersion {
 		return
@@ -1089,8 +1093,8 @@ func (m *Manager) noteSuspect(rt *ruleRuntime, errText string) {
 		fmt.Sprintf("rule %s runtime failure: %s", rt.spec.RuleCode, errText))
 }
 
-func crashBackoffExceeded(rt *ruleRuntime) bool {
-	cutoff := time.Now().Add(-10 * time.Minute)
+func crashBackoffExceeded(rt *ruleRuntime, now time.Time) bool {
+	cutoff := now.Add(-10 * time.Minute)
 	n := 0
 	for _, t := range rt.restarts {
 		if t.After(cutoff) {

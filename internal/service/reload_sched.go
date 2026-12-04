@@ -251,6 +251,9 @@ func (s *Service) handleDebouncedApply(pending *pendingConfigApply) {
 			// A user update may have landed while the config was waiting.
 			if !s.pullUsersCurrent(*binding.pull) || s.lastUserHash != binding.userBaselineHash {
 				users = nil
+				if binding.pull.users != nil {
+					s.userFullSyncNeeded = true
+				}
 			}
 		}
 	}

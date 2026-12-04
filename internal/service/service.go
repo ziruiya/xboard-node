@@ -115,6 +115,7 @@ type Service struct {
 	wsDisconnectAt       time.Time          // when WS last disconnected (zero if connected)
 	wsResyncPending      bool
 	configFullSyncNeeded bool
+	userFullSyncNeeded   bool
 	// Local WS observations are ordered independently for each resource.
 	resyncRevision                              uint64
 	appliedConfigRevision, appliedUserRevision  *uint64
@@ -424,7 +425,7 @@ func (s *Service) runEvents(ctx context.Context, trackTicker, reportTicker, pull
 		case <-renewalTicker.C:
 			s.applyCertificateRenewal()
 			s.checkWSDrops(ctx)
-			if (s.wsResyncPending || s.configFullSyncNeeded) && !s.hasPendingConfig() {
+			if (s.wsResyncPending || s.configFullSyncNeeded || s.userFullSyncNeeded) && !s.hasPendingConfig() {
 				s.pullViaAPIAsync(ctx)
 			}
 
@@ -830,6 +831,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		}
 		s.appliedUserRevision = event.StateRevision
 		s.wsUserBaseline = event.Session
+		s.userFullSyncNeeded = false
 
 	case controlplane.EventSyncUserDelta:
 		s.userRevision++
@@ -901,7 +903,8 @@ func (s *Service) pullViaAPIAsync(ctx context.Context) {
 		resyncRevision: s.resyncRevision, wsSession: s.wsSession,
 	}
 	pollCtx := ctx
-	if s.configFullSyncNeeded || s.wsResyncPending || s.configRevision != s.polledConfigRevision || s.userRevision != s.polledUserRevision {
+	if s.configFullSyncNeeded || s.wsResyncPending || s.userFullSyncNeeded ||
+		s.configRevision != s.polledConfigRevision || s.userRevision != s.polledUserRevision {
 		pollCtx = controlplane.FullPoll(ctx)
 	}
 	go func() {
@@ -993,6 +996,9 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			}
 			if !usersApplied {
 				s.wsResyncPending = true
+				if result.users != nil {
+					s.userFullSyncNeeded = true
+				}
 			}
 		}
 		return
@@ -1035,6 +1041,9 @@ func (s *Service) finishPull(result pullResult, configApplied, usersApplied, pub
 	}
 	if publishUsers {
 		s.publishPullUsers(result, usersApplied)
+	}
+	if result.users != nil && publishUsers && usersApplied {
+		s.userFullSyncNeeded = false
 	}
 
 	// A full, versioned REST reconciliation can also establish the baseline

@@ -324,3 +324,63 @@ func TestConfigStateMachineQueuedUsersCannotUndoNewerWSUsers(t *testing.T) {
 		t.Fatal("deferred config restored or committed obsolete users")
 	}
 }
+
+func TestConfigStateMachineSkippedUsersForceAuthoritativeResync(t *testing.T) {
+	s, k := stateMachineService(t, true)
+	s.configRevision, s.userRevision = 2, 2
+	oldUsers := []model.UserSpec{{ID: 1, UUID: "a"}, {ID: 2, UUID: "still-valid"}}
+	latestUsers := []model.UserSpec{{ID: 1, UUID: "a"}, {ID: 2, UUID: "local"}}
+	v := validatorStore{config: "old", users: "old-users"}
+	next := v.snapshot(1001, 2, "new-config")
+	next.Users = oldUsers
+	next.UserRevision, next.UserETag = revision(2), new("old-users")
+	userCommitted := false
+	next.CommitUsers = func(applied bool) {
+		if applied {
+			userCommitted = true
+			v.users = *next.UserETag
+		}
+	}
+
+	stateMachineSnapshot(t, s, next)
+	if !s.hasPendingConfig() || v.config != "old" || userCommitted {
+		t.Fatal("combined snapshot did not remain pending without committing either validator")
+	}
+
+	s.handleWSEvent(context.Background(), controlplane.Event{
+		Type: controlplane.EventSyncUsers, Users: latestUsers, StateRevision: revision(3),
+	})
+	if s.lastUserHash != computeUserHash(latestUsers) {
+		t.Fatal("newer local users were not applied while the combined snapshot was pending")
+	}
+
+	s.handleDebouncedApply(deliverStateMachineTimer(t, s))
+	if v.config != "new-config" || !slices.Equal(v.configCommits, []string{"new-config"}) ||
+		userCommitted || !s.userFullSyncNeeded || s.configFullSyncNeeded {
+		t.Fatalf("config/user convergence state = config %q commits=%v user committed %v resync=%v config-resync=%v",
+			v.config, v.configCommits, userCommitted, s.userFullSyncNeeded, s.configFullSyncNeeded)
+	}
+	if s.lastUserHash != computeUserHash(latestUsers) || k.updateCalls != 1 {
+		t.Fatal("the skipped stale users were applied over the newer local snapshot")
+	}
+
+	var fullPoll bool
+	authoritative := controlplane.Snapshot{
+		Users: latestUsers, UserRevision: revision(4), UserETag: new("latest-users"),
+		CommitUsers: func(applied bool) {
+			if applied {
+				userCommitted = true
+				v.users = "latest-users"
+			}
+		},
+	}
+	stateMachinePull(t, s, batch1aPollSource{poll: func(ctx context.Context) (controlplane.Snapshot, error) {
+		fullPoll = controlplane.IsFullPoll(ctx)
+		return authoritative, nil
+	}})
+	if !fullPoll || s.userFullSyncNeeded || !userCommitted || v.users != "latest-users" ||
+		s.lastUserHash != computeUserHash(latestUsers) || k.updateCalls != 1 {
+		t.Fatalf("authoritative user resync failed: full=%v pending=%v committed=%v etag=%q users=%v updates=%d",
+			fullPoll, s.userFullSyncNeeded, userCommitted, v.users, s.lastUsers, k.updateCalls)
+	}
+}
