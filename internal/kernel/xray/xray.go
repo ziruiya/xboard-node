@@ -16,9 +16,9 @@ import (
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/uuid"
 	xrayCore "github.com/xtls/xray-core/core"
+	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/features/stats"
-	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"github.com/xtls/xray-core/infra/conf/serial"
 	xrayProxy "github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/shadowsocks"
@@ -33,8 +33,8 @@ import (
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/geodata"
-	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
 const (
@@ -356,7 +356,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		x.users = merged
 		x.mu.Unlock()
 		x.updateDispatcherLimits(merged)
-	x.updateBandwidthLimits(merged)
+		x.updateBandwidthLimits(merged)
 		return 0, nil
 	}
 
@@ -453,24 +453,45 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	}
 	x.mu.Unlock()
 
+	return x.applyRemoveUsersUM(um, users)
+}
+
+func (x *Xray) applyRemoveUsersUM(um xrayProxy.UserManager, users []model.UserSpec) (int, error) {
+	x.mu.Lock()
+	original := append([]model.UserSpec(nil), x.users...)
+	x.mu.Unlock()
+
 	ctx := context.Background()
 	actualRemoved := 0
+	removedIDs := make(map[int]struct{}, len(users))
+	var failures []error
 	for _, u := range users {
 		email := userEmail(u.ID)
 		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped", "user", u.ID, "error", err)
+			failures = append(failures, fmt.Errorf("remove user %d: %w", u.ID, err))
 			continue
 		}
 		actualRemoved++
+		removedIDs[u.ID] = struct{}{}
+	}
+
+	resulting := make([]model.UserSpec, 0, len(original))
+	for _, u := range original {
+		if _, removed := removedIDs[u.ID]; !removed {
+			resulting = append(resulting, u)
+		}
 	}
 
 	x.mu.Lock()
-	x.users = kept
+	x.users = resulting
 	x.mu.Unlock()
-	x.updateDispatcherLimits(kept)
-	x.updateBandwidthLimits(kept)
+	x.updateDispatcherLimits(resulting)
+	x.updateBandwidthLimits(resulting)
 
-	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(kept))
+	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(resulting))
+	if len(failures) > 0 {
+		return actualRemoved, fmt.Errorf("xray: remove users incomplete: %w", errors.Join(failures...))
+	}
 	return actualRemoved, nil
 }
 

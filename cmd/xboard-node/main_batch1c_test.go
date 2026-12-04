@@ -76,7 +76,7 @@ func TestGenerationLeaseProcess(t *testing.T) {
 		id := sessions.Add(1)
 		defer closed.Add(1)
 		defer conn.Close()
-		if conn.WriteJSON(frame{Event: "auth.success"}) != nil {
+		if conn.WriteJSON(frame{Event: "auth.success", Data: json.RawMessage(`{"machine_id":1,"node_ids":[1]}`)}) != nil {
 			return
 		}
 		connections <- conn

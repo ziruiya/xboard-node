@@ -73,7 +73,7 @@ func TestWSReconnectSendsFreshDeviceSnapshot(t *testing.T) {
 			return
 		}
 		defer conn.Close() // Force a reconnect after receiving the first report.
-		if conn.WriteJSON(wsMessage{Event: "auth.success"}) != nil {
+		if conn.WriteJSON(wsMessage{Event: "auth.success", Data: json.RawMessage(`{"machine_id":1,"node_ids":[5]}`)}) != nil {
 			return
 		}
 		conn.SetReadDeadline(time.Now().Add(3 * time.Second))

@@ -270,8 +270,8 @@ func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, re
 	if err := conn.ReadJSON(&firstMsg); err != nil {
 		return fmt.Errorf("read auth response: %w", safeWSReadError(err))
 	}
-	if firstMsg.Event == "error" {
-		return fmt.Errorf("panel rejected websocket authentication")
+	if err := w.validateAuthSuccess(firstMsg); err != nil {
+		return err
 	}
 	refreshRead := func() error { return conn.SetReadDeadline(time.Now().Add(readTimeout)) }
 	if err := refreshRead(); err != nil {
@@ -290,9 +290,6 @@ func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, re
 	w.sessionMu.Unlock()
 	w.notifyStatus(true)
 	w.handleMessage(firstMsg)
-	if firstMsg.Event == "ping" {
-		w.enqueue(wsMessage{Event: "pong"})
-	}
 
 	errCh := make(chan error, 1)
 	done := make(chan struct{})
@@ -375,6 +372,69 @@ func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, re
 			}
 		}
 	}
+}
+
+func (w *WSClient) validateAuthSuccess(msg wsMessage) error {
+	if msg.Event != "auth.success" {
+		if msg.Event == "error" {
+			return fmt.Errorf("panel rejected websocket authentication")
+		}
+		return fmt.Errorf("unexpected first websocket event %q", msg.Event)
+	}
+
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(msg.Data, &data); err != nil || data == nil {
+		return fmt.Errorf("invalid websocket auth.success data")
+	}
+
+	decodeNumber := func(raw json.RawMessage) (float64, error) {
+		var value any
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&value); err != nil {
+			return 0, err
+		}
+		number, ok := value.(json.Number)
+		if !ok {
+			return 0, fmt.Errorf("not a JSON number")
+		}
+		return number.Float64()
+	}
+	readNumber := func(field string) (float64, error) {
+		raw, ok := data[field]
+		if !ok {
+			return 0, fmt.Errorf("missing %s", field)
+		}
+		return decodeNumber(raw)
+	}
+
+	if w.cfg.MachineID > 0 {
+		machineID, err := readNumber("machine_id")
+		if err != nil || machineID != float64(w.cfg.MachineID) {
+			return fmt.Errorf("invalid websocket auth.success machine_id")
+		}
+		rawNodeIDs, ok := data["node_ids"]
+		trimmedNodeIDs := bytes.TrimSpace(rawNodeIDs)
+		if !ok || len(trimmedNodeIDs) == 0 || trimmedNodeIDs[0] != '[' {
+			return fmt.Errorf("invalid websocket auth.success node_ids")
+		}
+		var nodeIDs []json.RawMessage
+		if err := json.Unmarshal(rawNodeIDs, &nodeIDs); err != nil {
+			return fmt.Errorf("invalid websocket auth.success node_ids")
+		}
+		for _, rawNodeID := range nodeIDs {
+			if _, err := decodeNumber(rawNodeID); err != nil {
+				return fmt.Errorf("invalid websocket auth.success node_ids")
+			}
+		}
+		return nil
+	}
+
+	nodeID, err := readNumber("node_id")
+	if err != nil || nodeID <= 0 || nodeID != float64(w.nodeID) {
+		return fmt.Errorf("invalid websocket auth.success node_id")
+	}
+	return nil
 }
 
 func safeWSReadError(err error) error {
