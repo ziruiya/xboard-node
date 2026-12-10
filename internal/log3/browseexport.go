@@ -282,8 +282,13 @@ func NewBrowseExporter(baseURL, token string, machineID, nodeID int, ring *Ring,
 	return &BrowseExporter{
 		client: NewBrowseClient(baseURL, token, machineID, nodeID),
 		ring:   ring, agg: agg, statePath: statePath, hitsDefault: hitsDefault,
-		state:     loadBrowseState(statePath, time.Now()),
-		pollEvery: 10 * time.Minute,
+		state: loadBrowseState(statePath, time.Now()),
+		// 5-minute tick per design SS5.1. Lag budget (SS10.3, <= ~75
+		// min worst case): 60 min hour + <=5 min seal lag (the 5-min
+		// Aggregator Flush ticker in service.go) + 5 min tick + push
+		// seconds ~= 70 min. A 10-minute tick pushed the total to
+		// ~76 min, past the budget (review F-6, 2026-12-11).
+		pollEvery: 5 * time.Minute,
 		closed:    make(chan struct{}),
 		done:      make(chan struct{}),
 	}
