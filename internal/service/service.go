@@ -39,20 +39,21 @@ import (
 )
 
 type Service struct {
-	cfg          *config.Config
-	source       controlplane.Source
-	sink         controlplane.Sink
-	kernel       kernel.Kernel
-	diag         *diagnostics.Collector
-	healthReg    *health.Registry
-	tracker      *tracker.Tracker
-	limiter      *limiter.Limiter
-	speedTracker *limiter.SpeedTracker
-	cert         certificateManager
-	destlog      *log3pkg.Aggregator
-	destRing     *log3pkg.Ring
-	freezeClient *log3pkg.FreezeClient
-	destlogStop  chan struct{}
+	cfg            *config.Config
+	source         controlplane.Source
+	sink           controlplane.Sink
+	kernel         kernel.Kernel
+	diag           *diagnostics.Collector
+	healthReg      *health.Registry
+	tracker        *tracker.Tracker
+	limiter        *limiter.Limiter
+	speedTracker   *limiter.SpeedTracker
+	cert           certificateManager
+	destlog        *log3pkg.Aggregator
+	destRing       *log3pkg.Ring
+	freezeClient   *log3pkg.FreezeClient
+	browseExporter *log3pkg.BrowseExporter
+	destlogStop    chan struct{}
 
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
@@ -252,6 +253,14 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		}
 		s.freezeClient.SetPollInterval(time.Duration(poll) * time.Second)
 		s.freezeClient.Start(context.Background())
+		if cfg.Log3.BrowseLogExport && destAgg != nil {
+			hits := true
+			if cfg.Log3.BrowseLogHits != nil {
+				hits = *cfg.Log3.BrowseLogHits
+			}
+			s.browseExporter = log3pkg.NewBrowseExporter(cfg.Panel.URL, cfg.Panel.Token, cfg.Panel.MachineID, cfg.Panel.NodeID, destRing, destAgg, hits)
+			s.browseExporter.Start(context.Background())
+		}
 		go func() {
 			t := time.NewTicker(5 * time.Minute)
 			defer t.Stop()
@@ -349,6 +358,9 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 	defer s.cancelPendingApply()
 	if s.freezeClient != nil {
 		defer s.freezeClient.Stop()
+	}
+	if s.browseExporter != nil {
+		defer s.browseExporter.Stop()
 	}
 	defer func() {
 		select {

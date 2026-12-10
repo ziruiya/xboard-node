@@ -71,6 +71,13 @@ type Row struct {
 	Overflow        bool   `json:"overflow"`
 	OmittedCount    int64  `json:"omitted_count"`
 	Category        string `json:"category"`
+	// FirstOff/LastOff are the offsets in seconds from WindowStartUTC
+	// of the first and last observations folded into this row. They
+	// power the BrowseLog minute-level display (design SS5.1) and are
+	// deliberately excluded from the frozen canonical row JSON: they
+	// persist in the browse offsets sidecar (browseoffsets.go).
+	FirstOff int `json:"-"`
+	LastOff  int `json:"-"`
 }
 
 type Observation struct {
@@ -1327,6 +1334,10 @@ type Aggregator struct {
 	foldedLogGroups map[groupKey]bool
 	truncatedGroups map[groupKey]struct{}
 	recordErr       error
+	// sealedThrough is published by Flush only after a swapped table
+	// has been appended to the ring in full: every observation
+	// timestamped before it is durable in the ring.
+	sealedThrough time.Time
 	// Rows, overflow accumulators, folded keys, and folded-log metadata are charged
 	// from Record until their successful Append or final drop.
 	memoryBytes        int
@@ -1428,6 +1439,7 @@ func (a *Aggregator) Record(obs Observation) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	off := int(obs.Window.Sub(HourStart(obs.Window)).Seconds())
 	obs.Window = HourStart(obs.Window)
 	if obs.NodeID == 0 {
 		obs.NodeID = a.nodeID
@@ -1435,7 +1447,7 @@ func (a *Aggregator) Record(obs Observation) {
 	if obs.AgentGeneration == 0 {
 		obs.AgentGeneration = a.agentGeneration
 	}
-	a.recordLocked(obs)
+	a.recordLocked(obs, off)
 	for _, ip := range obs.ResolvedIPs {
 		ip = strings.TrimSpace(ip)
 		if ip == "" {
@@ -1446,11 +1458,11 @@ func (a *Aggregator) Record(obs Observation) {
 		res.DestIP = ip
 		res.FactSource = "resolved_ip"
 		res.ResolvedIPs = nil
-		a.recordLocked(res)
+		a.recordLocked(res, off)
 	}
 }
 
-func (a *Aggregator) recordLocked(obs Observation) {
+func (a *Aggregator) recordLocked(obs Observation, off int) {
 	if !validFact(obs.FactSource) {
 		return
 	}
@@ -1465,7 +1477,7 @@ func (a *Aggregator) recordLocked(obs Observation) {
 				Node: obs.NodeID, User: obs.UserID, Hour: obs.Window.Format(time.RFC3339),
 				EntryMappingID: obs.EntryMappingID, EntryMappingVer: obs.EntryMappingVer, AgentGeneration: obs.AgentGeneration,
 			}
-			a.foldLocked(g, k, obs)
+			a.foldLocked(g, k, obs, off)
 			return
 		}
 		if !a.chargeLocked(rowMemoryCost) {
@@ -1473,14 +1485,15 @@ func (a *Aggregator) recordLocked(obs Observation) {
 				Node: obs.NodeID, User: obs.UserID, Hour: obs.Window.Format(time.RFC3339),
 				EntryMappingID: obs.EntryMappingID, EntryMappingVer: obs.EntryMappingVer, AgentGeneration: obs.AgentGeneration,
 			}
-			a.foldLocked(g, k, obs)
+			a.foldLocked(g, k, obs, off)
 			return
 		}
-		r = &Row{WindowStartUTC: obs.Window.Format(time.RFC3339), NodeID: obs.NodeID, UserID: obs.UserID, AgentGeneration: obs.AgentGeneration, EntryMappingID: obs.EntryMappingID, EntryMappingVer: obs.EntryMappingVer, DestDomain: obs.DestDomain, DestIP: obs.DestIP, DestPort: obs.DestPort, FactSource: obs.FactSource, EvidenceQuality: obs.EvidenceQuality, Category: ""}
+		r = &Row{WindowStartUTC: obs.Window.Format(time.RFC3339), NodeID: obs.NodeID, UserID: obs.UserID, AgentGeneration: obs.AgentGeneration, EntryMappingID: obs.EntryMappingID, EntryMappingVer: obs.EntryMappingVer, DestDomain: obs.DestDomain, DestIP: obs.DestIP, DestPort: obs.DestPort, FactSource: obs.FactSource, EvidenceQuality: obs.EvidenceQuality, Category: "", FirstOff: off, LastOff: off}
 		a.rows[k] = r
 	} else if obs.EvidenceQuality < r.EvidenceQuality {
 		r.EvidenceQuality = obs.EvidenceQuality
 	}
+	mergeRowOffsets(r, &Row{FirstOff: off, LastOff: off})
 	r.Sessions += obs.Sessions
 	r.Established += obs.Established
 	r.DialFail += obs.DialFail
@@ -1559,7 +1572,7 @@ func (a *Aggregator) groupKeyFromRow(row Row) groupKey {
 	return g
 }
 
-func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
+func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation, off int) {
 	o := a.overflowRows[g]
 	folded := a.foldedKeys[g]
 	_, seen := folded[k]
@@ -1567,7 +1580,7 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
 		o = &Row{
 			WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
 			AgentGeneration: g.AgentGeneration, EntryMappingID: g.EntryMappingID,
-			EntryMappingVer: g.EntryMappingVer, EvidenceQuality: obs.EvidenceQuality, Overflow: true,
+			EntryMappingVer: g.EntryMappingVer, EvidenceQuality: obs.EvidenceQuality, Overflow: true, FirstOff: off, LastOff: off,
 		}
 		a.overflowRows[g] = o
 	}
@@ -1589,6 +1602,7 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation) {
 	if obs.EvidenceQuality < o.EvidenceQuality {
 		o.EvidenceQuality = obs.EvidenceQuality
 	}
+	mergeRowOffsets(o, &Row{FirstOff: off, LastOff: off})
 	o.Sessions += obs.Sessions
 	o.Established += obs.Established
 	o.DialFail += obs.DialFail
@@ -1705,7 +1719,16 @@ func (a *Aggregator) Flush() error {
 	a.overflowRows = make(map[groupKey]*Row)
 	a.foldedKeys = make(map[groupKey]map[key]struct{})
 	a.recordErr = nil
+	swapTime := time.Now()
 	a.mu.Unlock()
+	browseOff := make(map[int64]map[string][2]int)
+	defer func() {
+		for hour, entries := range browseOff {
+			if err := mergeBrowseOffsetsFile(a.ring.Dir(), hour, entries); err != nil {
+				nlog.Core().Warn("browse offsets sidecar write failed", "error", err.Error())
+			}
+		}
+	}()
 	if hasSpilledKeys {
 		nlog.Core().Warn("destlog folded keys omitted from evidence rows due to spill group",
 			"spilled_omitted_keys", omittedCounts[a.spillGroup])
@@ -1751,7 +1774,23 @@ func (a *Aggregator) Flush() error {
 			o.OmittedCount = omittedCounts[g]
 			o.Sessions, o.Established, o.DialFail, o.BytesUp, o.BytesDown = 0, 0, 0, 0, 0
 			o.Category = ""
+			o.FirstOff, o.LastOff = 0, 0
+			offSeen := false
+			mergeOff := func(r *Row) {
+				if !offSeen {
+					o.FirstOff, o.LastOff = r.FirstOff, r.LastOff
+					offSeen = true
+					return
+				}
+				if r.FirstOff < o.FirstOff {
+					o.FirstOff = r.FirstOff
+				}
+				if r.LastOff > o.LastOff {
+					o.LastOff = r.LastOff
+				}
+			}
 			for _, r := range omittedRows {
+				mergeOff(r)
 				if r.EvidenceQuality < o.EvidenceQuality {
 					o.EvidenceQuality = r.EvidenceQuality
 				}
@@ -1762,6 +1801,7 @@ func (a *Aggregator) Flush() error {
 				o.BytesDown += r.BytesDown
 			}
 			if budgetOverflow != nil {
+				mergeOff(budgetOverflow)
 				if budgetOverflow.EvidenceQuality < o.EvidenceQuality {
 					o.EvidenceQuality = budgetOverflow.EvidenceQuality
 				}
@@ -1818,6 +1858,9 @@ func (a *Aggregator) Flush() error {
 			a.mu.Unlock()
 			return err
 		}
+		if !item.row.Overflow {
+			collectBrowseOffset(browseOff, item.row)
+		}
 		a.mu.Lock()
 		charges := len(item.retryRows) + len(item.retryFoldedKeys)
 		if item.retryOverflow != nil {
@@ -1862,7 +1905,25 @@ func (a *Aggregator) Flush() error {
 			a.mu.Unlock()
 		}
 	}
+	a.mu.Lock()
+	if swapTime.After(a.sealedThrough) {
+		a.sealedThrough = swapTime
+	}
+	a.mu.Unlock()
 	return recordErr
+}
+
+// SealedThrough returns the flush watermark: observations
+// timestamped before it are fully appended to the ring, so an hour
+// ending at or before it can no longer gain late folds (design
+// SS5.1; clock steps backwards are the accepted residual risk).
+func (a *Aggregator) SealedThrough() time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sealedThrough
 }
 
 func (a *Aggregator) mergeRowLocked(row *Row) {
@@ -1904,7 +1965,7 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 		o = &Row{
 			WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
 			AgentGeneration: g.AgentGeneration, EntryMappingID: g.EntryMappingID,
-			EntryMappingVer: g.EntryMappingVer, EvidenceQuality: row.EvidenceQuality, Overflow: true,
+			EntryMappingVer: g.EntryMappingVer, EvidenceQuality: row.EvidenceQuality, Overflow: true, FirstOff: row.FirstOff, LastOff: row.LastOff,
 		}
 		a.overflowRows[g] = o
 	}
@@ -1922,7 +1983,18 @@ func mustParseHour(s string) time.Time {
 	return t
 }
 
+// mergeRowOffsets folds src's first/last offsets into dst (min/max).
+func mergeRowOffsets(dst, src *Row) {
+	if src.FirstOff < dst.FirstOff {
+		dst.FirstOff = src.FirstOff
+	}
+	if src.LastOff > dst.LastOff {
+		dst.LastOff = src.LastOff
+	}
+}
+
 func addRowStats(dst, src *Row) {
+	mergeRowOffsets(dst, src)
 	dst.Sessions += src.Sessions
 	dst.Established += src.Established
 	dst.DialFail += src.DialFail
