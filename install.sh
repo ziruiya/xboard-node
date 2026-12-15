@@ -53,6 +53,8 @@ DOWNLOAD_URL=""
 CURRENT_STATE="fresh"
 TMP_DIR=""
 BACKUP_PATH=""
+BACKUP_DIGEST=""
+BACKUP_STOPPED=0
 SERVICE_EXISTED=0
 CLEANUP_DONE=0
 
@@ -94,37 +96,19 @@ load_health_port_from_config() {
 
 rollback_install() {
     log_warn "Rolling back installation"
-    if [ -n "$BACKUP_PATH" ] && [ -d "$BACKUP_PATH" ]; then
-        if [ -f "$BACKUP_PATH/xboard-node" ]; then
-            install -m 755 "$BACKUP_PATH/xboard-node" "$BINARY_PATH"
-        else
-            rm -f "$BINARY_PATH"
-        fi
-        if [ -f "$BACKUP_PATH/config.yml" ]; then
-            install -m 600 "$BACKUP_PATH/config.yml" "$CONFIG_FILE"
-        else
-            rm -f "$CONFIG_FILE"
-        fi
-        if [ -f "$BACKUP_PATH/credentials.env" ]; then
-            install -m 600 "$BACKUP_PATH/credentials.env" "$CREDENTIALS_FILE"
-        else
-            rm -f "$CREDENTIALS_FILE"
-        fi
-        if [ -f "$BACKUP_PATH/install-meta.json" ]; then
-            install -m 644 "$BACKUP_PATH/install-meta.json" "$INSTALL_META"
-        else
-            rm -f "$INSTALL_META"
-        fi
-        if [ -f "$BACKUP_PATH/xbctl" ]; then
-            install -m 755 "$BACKUP_PATH/xbctl" "$CLI_PATH"
-        else
-            rm -f "$CLI_PATH"
-        fi
-        if [ -f "$BACKUP_PATH/${SERVICE_NAME}" ]; then
-            install -m 644 "$BACKUP_PATH/${SERVICE_NAME}" "$SERVICE_PATH"
-        else
-            rm -f "$SERVICE_PATH"
-        fi
+    # Validate the entire snapshot before touching any live file.
+    if [ -z "$BACKUP_PATH" ] || [ -z "$BACKUP_DIGEST" ] ||
+        ! (cd "$BACKUP_PATH" && printf '%s\n' "$BACKUP_DIGEST" | sha256sum -c - >/dev/null); then
+        log_error "Missing or incomplete backup, refusing rollback"
+        return 1
+    fi
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        systemctl stop "$SERVICE_NAME" || { log_error "Cannot stop service for rollback"; return 1; }
+    fi
+    if ! tar -C / --extract --preserve-permissions --no-recursion --file="$BACKUP_PATH/state.tar" \
+        --null --files-from="$BACKUP_PATH/manifest"; then
+        log_error "Backup restore failed"
+        return 1
     fi
     load_health_port_from_config "$CONFIG_FILE"
     systemctl daemon-reload || true
@@ -149,6 +133,8 @@ on_error() {
         log_error "Install failed at line ${line_no} (exit=${exit_code})"
         if [ -n "$BACKUP_PATH" ]; then
             rollback_install || true
+        elif [ "$BACKUP_STOPPED" -eq 1 ]; then
+            systemctl start "$SERVICE_NAME" || log_error "Could not resume service after backup failure"
         fi
     fi
     cleanup_tmp
@@ -613,30 +599,44 @@ WantedBy=multi-user.target
 EOF_UNIT
 }
 
+snapshot_files() {
+    local path
+    # NUL-delimited paths relative to /, including dotfiles and instance trees.
+    find -H "${INSTALL_ROOT#/}" -mindepth 1 -path "${BACKUP_DIR#/}" -prune -o -print0 || return 1
+    for path in "$BINARY_PATH" "$CLI_PATH" "$SERVICE_PATH"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            printf '%s\0' "${path#/}" || return 1
+        fi
+    done
+}
+
 backup_existing_state() {
-    BACKUP_PATH="${BACKUP_DIR}/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$BACKUP_PATH"
-    if [ -x "$BINARY_PATH" ]; then
-        cp "$BINARY_PATH" "$BACKUP_PATH/xboard-node"
-    fi
-    if [ -x "$CLI_PATH" ]; then
-        cp "$CLI_PATH" "$BACKUP_PATH/xbctl"
-    fi
-    if [ -f "$CONFIG_FILE" ]; then
-        cp "$CONFIG_FILE" "$BACKUP_PATH/config.yml"
-    fi
-    if [ -f "$CREDENTIALS_FILE" ]; then
-        cp "$CREDENTIALS_FILE" "$BACKUP_PATH/credentials.env"
-    fi
-    if [ -f "$INSTALL_META" ]; then
-        cp "$INSTALL_META" "$BACKUP_PATH/install-meta.json"
-    fi
+    local stage final digest
+    BACKUP_PATH=""
+    BACKUP_DIGEST=""
+    SERVICE_EXISTED=0
     if [ -f "$SERVICE_PATH" ]; then
-        cp "$SERVICE_PATH" "$BACKUP_PATH/${SERVICE_NAME}"
         SERVICE_EXISTED=1
-    else
-        SERVICE_EXISTED=0
     fi
+    stage=$(mktemp -d "$BACKUP_DIR/.pending.XXXXXXXX") || return 1
+    final="$BACKUP_DIR/$(date +%Y%m%d-%H%M%S)-${stage##*.}"
+    # Flush agent state and hold writers stopped through replacement.
+    if systemctl is-active --quiet "$SERVICE_NAME"; then
+        systemctl stop "$SERVICE_NAME" || return 1
+        BACKUP_STOPPED=1
+    fi
+    (cd / && snapshot_files) > "$stage/manifest" || return 1
+    tar -C / --create --no-recursion --file="$stage/state.tar" \
+        --null --files-from="$stage/manifest" || return 1
+    tar -C / --compare --no-recursion --file="$stage/state.tar" \
+        --null --files-from="$stage/manifest" || return 1
+    (cd / && snapshot_files) | cmp -s - "$stage/manifest" || return 1
+    digest=$(cd "$stage" && sha256sum manifest state.tar) || return 1
+    printf '%s\n' "$digest" > "$stage/SHA256SUMS" || return 1
+    (cd "$stage" && sha256sum -c SHA256SUMS >/dev/null) || return 1
+    mv -T "$stage" "$final" || return 1
+    BACKUP_DIGEST="$digest"
+    BACKUP_PATH="$final"
 }
 
 stop_existing_service() {
