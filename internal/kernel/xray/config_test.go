@@ -273,7 +273,7 @@ func TestBuildConfig_VLESS_Flow(t *testing.T) {
 }
 
 func TestBuildRouting_Default(t *testing.T) {
-	routing := buildRouting(nil, nil, nil)
+	routing := buildRouting(nil, nil, nil, nil)
 	rules := routing["rules"].([]M)
 
 	if len(rules) != 1 {
@@ -303,7 +303,7 @@ func TestBuildRouting_WithRules(t *testing.T) {
 		},
 	}
 
-	routing := buildRouting(testRouteRules(rules), nil, nil)
+	routing := buildRouting(testRouteRules(rules), nil, nil, nil)
 	xrayRules := routing["rules"].([]M)
 
 	// 1 default + 2 domain rules + 1 IP rule = 4
@@ -354,44 +354,54 @@ func TestBuildRouting_WithCustomRouteRules(t *testing.T) {
 		},
 	}
 
-	routing := buildRouting(nil, customRules, nil)
+	routing := buildRouting(nil, customRules, nil, nil)
 	xrayRules := routing["rules"].([]M)
 	if len(xrayRules) != 6 {
 		t.Fatalf("expected 6 rules, got %d", len(xrayRules))
 	}
-	if xrayRules[0]["outboundTag"] != "warp-jp" {
-		t.Fatalf("expected first custom outbound warp-jp, got %v", xrayRules[0]["outboundTag"])
+	// FIX2-N1: the private-range block rule now comes first; the
+	// structured panel rules follow it in their compiled order.
+	if xrayRules[0]["outboundTag"] != "block" {
+		t.Fatalf("expected private block rule first, got %v", xrayRules[0]["outboundTag"])
 	}
-	if got := xrayRules[0]["domain"].([]string); len(got) != 2 || got[0] != "full.example.com" || got[1] != "domain:example.org" {
+	if xrayRules[1]["outboundTag"] != "warp-jp" {
+		t.Fatalf("expected first custom outbound warp-jp, got %v", xrayRules[1]["outboundTag"])
+	}
+	if got := xrayRules[1]["domain"].([]string); len(got) != 2 || got[0] != "full.example.com" || got[1] != "domain:example.org" {
 		t.Fatalf("unexpected custom domains: %v", got)
 	}
-	if got := xrayRules[1]["port"]; got != "80,443-445" {
+	if got := xrayRules[2]["port"]; got != "80,443-445" {
 		t.Fatalf("unexpected port matcher: %v", got)
 	}
-	if got := xrayRules[2]["network"]; got != "tcp,udp" {
+	if got := xrayRules[3]["network"]; got != "tcp,udp" {
 		t.Fatalf("unexpected network matcher: %v", got)
 	}
-	if got := xrayRules[3]["source"].([]string); len(got) != 1 || got[0] != "192.168.1.0/24" {
+	if got := xrayRules[4]["source"].([]string); len(got) != 1 || got[0] != "192.168.1.0/24" {
 		t.Fatalf("unexpected source cidr matcher: %v", got)
 	}
-	if got := xrayRules[4]["sourcePort"]; got != "1000-1002" {
+	if got := xrayRules[5]["sourcePort"]; got != "1000-1002" {
 		t.Fatalf("unexpected source port matcher: %v", got)
 	}
 }
 
-func TestBuildRouting_StructuredCustomRulesRemainFirst(t *testing.T) {
+func TestBuildRouting_PanelStructuredBeforePanelRawAfterBlock(t *testing.T) {
 	raw := []map[string]any{{"type": "field", "domain": []string{"keyword:raw"}, "outboundTag": "raw-tag"}}
 	custom := []model.CustomRouteRule{{
 		Match:  model.RouteMatch{DomainSuffixes: []string{"structured.example"}},
 		Action: model.RouteAction{Type: "direct"},
 	}}
-	routing := buildRouting(nil, custom, raw)
+	routing := buildRouting(nil, custom, nil, raw)
 	xrayRules := routing["rules"].([]M)
-	if xrayRules[0]["outboundTag"] != "direct" {
-		t.Fatalf("expected structured rule first, got %v", xrayRules[0]["outboundTag"])
+	// FIX2-N1: both panel sources sit behind the private block,
+	// keeping their original relative order (structured, then raw).
+	if xrayRules[0]["outboundTag"] != "block" {
+		t.Fatalf("expected private block rule first, got %v", xrayRules[0]["outboundTag"])
 	}
-	if xrayRules[1]["outboundTag"] != "raw-tag" {
-		t.Fatalf("expected raw custom rule second, got %v", xrayRules[1]["outboundTag"])
+	if xrayRules[1]["outboundTag"] != "direct" {
+		t.Fatalf("expected structured rule after block, got %v", xrayRules[1]["outboundTag"])
+	}
+	if xrayRules[2]["outboundTag"] != "raw-tag" {
+		t.Fatalf("expected raw panel rule after structured, got %v", xrayRules[2]["outboundTag"])
 	}
 }
 

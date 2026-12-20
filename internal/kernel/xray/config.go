@@ -94,8 +94,11 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 			"supported", "vmess, vless, trojan, shadowsocks, hysteria, socks, http")
 	}
 
-	// Merge panel routes and static config routes
-	cfg["routing"] = buildRoutingWithBlockTag(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), blockTag)
+	// FIX2-N1: route sources stay separate — only the local static
+	// routes (kcfg.CustomRoute) keep precedence over the private-range
+	// block; everything panel-issued (nc.CustomRoutes raw and
+	// nc.CustomRouteRules structured) is emitted after the block.
+	cfg["routing"] = buildRoutingWithBlockTag(nc.Routes, nc.CustomRouteRules, kcfg.CustomRoute, nc.CustomRoutes, blockTag)
 
 	mergeCustomXray(cfg, kcfg)
 	return cfg
@@ -116,13 +119,6 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 		m["proxySettings"] = M{"tag": oc.ProxyTag}
 	}
 	return m
-}
-
-func mergeRouteList(a, b []map[string]any) []map[string]any {
-	res := make([]map[string]any, 0, len(a)+len(b))
-	res = append(res, a...)
-	res = append(res, b...)
-	return res
 }
 
 // mergeCustomXray deep-merges a custom Xray config file into the generated config.
@@ -676,23 +672,30 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 	return reality
 }
 
-func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, customRules []map[string]any) M {
-	return buildRoutingWithBlockTag(rules, customRouteRules, customRules, "block")
+func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, localCustom []map[string]any, panelCustom []map[string]any) M {
+	return buildRoutingWithBlockTag(rules, customRouteRules, localCustom, panelCustom, "block")
 }
 
-func buildRoutingWithBlockTag(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, customRules []map[string]any, blockTag string) M {
+// buildRoutingWithBlockTag assembles the Xray routing rules in
+// evaluation order:
+//
+//  1. localCustom: raw routes from the LOCAL node config file only
+//     (kcfg.CustomRoute) — the operator's deliberate escape hatch,
+//     and the only custom routes that keep precedence over the
+//     private-range block below;
+//  2. the private-range block rule (SSRF guard);
+//  3. panel-issued rules, keeping their original relative order:
+//     structured customRouteRules first, then raw panelCustom
+//     (nc.CustomRoutes), then the panel route rules. FIX2-N1: the
+//     panel sources used to be merged with the local ones
+//     (mergeRouteList) and emitted before the block, so the panel
+//     could shadow the SSRF guard; they now sit behind it.
+func buildRoutingWithBlockTag(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, localCustom []map[string]any, panelCustom []map[string]any, blockTag string) M {
 	var xrayRules []M
 
-	// Structured custom routes now take the highest priority for panel-managed overrides.
-	for _, rule := range customRouteRules {
-		if rule.Disabled {
-			continue
-		}
-		xrayRules = append(xrayRules, compileCustomRouteRule(rule)...)
-	}
-
-	// Raw custom routes remain the escape hatch, but no longer outrank structured rules.
-	for _, cr := range customRules {
+	// Local raw routes are the operator escape hatch and keep their
+	// precedence over the private block below.
+	for _, cr := range localCustom {
 		xrayRules = append(xrayRules, M(cr))
 	}
 
@@ -713,6 +716,22 @@ func buildRoutingWithBlockTag(rules []model.RouteRule, customRouteRules []model.
 		},
 		"outboundTag": blockTag,
 	})
+
+	// Structured custom routes are the highest-priority panel-managed
+	// overrides for non-private traffic, but no longer precede the
+	// private block above.
+	for _, rule := range customRouteRules {
+		if rule.Disabled {
+			continue
+		}
+		xrayRules = append(xrayRules, compileCustomRouteRule(rule)...)
+	}
+
+	// Raw panel routes follow the structured panel rules (their
+	// original relative order), behind the private block.
+	for _, cr := range panelCustom {
+		xrayRules = append(xrayRules, M(cr))
+	}
 
 	for _, rule := range rules {
 		xrayRules = append(xrayRules, compilePanelRouteRule(rule)...)

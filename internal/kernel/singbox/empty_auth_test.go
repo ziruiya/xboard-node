@@ -56,14 +56,17 @@ func TestEmptyAuthInbound(t *testing.T) {
 			spec := model.NodeSpec{
 				Protocol:   protocol,
 				ServerPort: port,
-				CustomRoutes: []map[string]any{
-					// Allow only the local echo target through the default private-IP block.
-					{"ip_cidr": []string{"127.0.0.1/32"}, "port": []int{echo.Addr().(*net.TCPAddr).Port}, "outbound": "direct"},
-				},
+			}
+			// FIX2-N1: only LOCAL config routes may precede the
+			// private-IP block, so the echo allow rule lives in the
+			// local kernel config, not in the panel-issued spec.
+			localAllow := []map[string]any{
+				// Allow only the local echo target through the default private-IP block.
+				{"ip_cidr": []string{"127.0.0.1/32"}, "port": []int{echo.Addr().(*net.TCPAddr).Port}, "outbound": "direct"},
 			}
 			users := []model.UserSpec{{ID: 1, UUID: "local-test-user"}}
 			username := users[0].UUID
-			s := New(config.KernelConfig{LogLevel: "warn"})
+			s := New(config.KernelConfig{LogLevel: "warn", CustomRoute: localAllow})
 			s.platform = batch5Platform{}
 			if err := s.Start(&spec, nil, kernel.TLSCert{}); err != nil {
 				t.Fatal(err)

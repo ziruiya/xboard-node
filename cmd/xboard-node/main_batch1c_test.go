@@ -97,7 +97,11 @@ func TestGenerationLeaseProcess(t *testing.T) {
 		fmt.Fprintf(w, `{"websocket":{"enabled":true,"ws_url":"ws://%s/ws"},"settings":{"push_interval":60}}`, r.Host)
 	})
 	mux.HandleFunc("/api/v2/server/config", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `{"protocol":"http","listen_ip":"127.0.0.1","server_port":%d,"state_revision":7,"custom_routes":[{"ip_cidr":["127.0.0.1/32"],"outbound":"direct"}]}`, port)
+		// FIX2-N1: panel-issued custom_routes no longer precede the
+		// private-range block, so this mock panel must not rely on
+		// them to reach the loopback echo target; the allow rule is
+		// provided as a LOCAL kernel custom_route in agent.yaml below.
+		fmt.Fprintf(w, `{"protocol":"http","listen_ip":"127.0.0.1","server_port":%d,"state_revision":7}`, port)
 	})
 	mux.HandleFunc("/api/v2/server/user", func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"state_revision":8,"users":[{"id":17,"uuid":"test-user"}]}`)
@@ -109,7 +113,7 @@ func TestGenerationLeaseProcess(t *testing.T) {
 	}))
 	defer server.Close()
 	path := filepath.Join(dir, "agent.yaml")
-	cfg := fmt.Sprintf("panel:\n  url: %q\nmachine:\n  machine_id: 1\n  token: local-test\nkernel:\n  type: singbox\n  config_dir: %q\nnode:\n  device_report_interval: 1\nws:\n  backoff_initial: 1\n", server.URL, dir)
+	cfg := fmt.Sprintf("panel:\n  url: %q\nmachine:\n  machine_id: 1\n  token: local-test\nkernel:\n  type: singbox\n  config_dir: %q\n  custom_route:\n    - ip_cidr: [\"127.0.0.1/32\"]\n      outbound: \"direct\"\nnode:\n  device_report_interval: 1\nws:\n  backoff_initial: 1\n", server.URL, dir)
 	if err := os.WriteFile(path, []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}

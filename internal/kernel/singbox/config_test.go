@@ -611,7 +611,7 @@ func TestBuildConfig_AllProtocols_ValidJSON(t *testing.T) {
 // --- Routes ---
 
 func TestBuildRoutes_Default(t *testing.T) {
-	route := buildRoutes(nil, nil, nil)
+	route := buildRoutes(nil, nil, nil, nil)
 	assertMapValue(t, route, "final", "direct")
 
 	rules := route["rules"].([]M)
@@ -628,7 +628,7 @@ func TestBuildRoutes_WithCustomRules(t *testing.T) {
 		{ID: 2, Match: []string{"10.0.0.0/8"}, Action: "block"},
 		{ID: 3, Match: []string{"allowed.com"}, Action: "direct"},
 	}
-	route := buildRoutes(testRouteRules(rules), nil, nil)
+	route := buildRoutes(testRouteRules(rules), nil, nil, nil)
 	allRules := route["rules"].([]M)
 
 	if len(allRules) != 5 {
@@ -653,7 +653,7 @@ func TestBuildRoutes_MultiMatch(t *testing.T) {
 		{ID: 1, Match: []string{"*.evil.com", "bad.org", "192.168.1.0/24"}, Action: "block"},
 		{ID: 2, Match: []string{"*.bypass.com"}, Action: "direct"},
 	}
-	route := buildRoutes(testRouteRules(rules), nil, nil)
+	route := buildRoutes(testRouteRules(rules), nil, nil, nil)
 	allRules := route["rules"].([]M)
 
 	// 2 default private-IP rules + 1 domain rule + 1 CIDR rule + 1 domain rule = 5
@@ -699,7 +699,7 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 			Action: model.RouteAction{Type: "direct"},
 		},
 	}
-	route := buildRoutes(nil, customRules, nil)
+	route := buildRoutes(nil, customRules, nil, nil)
 	allRules := route["rules"].([]M)
 	// FIX-N5 (F-N-12-4): 2 private-range block rules first, then ONE
 	// combined custom rule (was: 7 split rules placed before the blocks).
@@ -742,7 +742,7 @@ func TestBuildRoutes_RawEscapeHatchThenBlocksThenStructured(t *testing.T) {
 		Match:  model.RouteMatch{DomainSuffixes: []string{"structured.example"}},
 		Action: model.RouteAction{Type: "direct"},
 	}}
-	route := buildRoutes(nil, custom, raw)
+	route := buildRoutes(nil, custom, raw, nil)
 	allRules := route["rules"].([]M)
 	// FIX-N5 (F-N-12-4): raw custom routes keep their escape-hatch
 	// precedence, the private blocks follow, and structured custom
@@ -781,8 +781,11 @@ func TestBuildConfigPrependsObserveOnlySniffAndResolveActions(t *testing.T) {
 	if !reflect.DeepEqual(rules[1], M{"action": "resolve"}) {
 		t.Fatalf("second rule = %v, want resolve action", rules[1])
 	}
-	if rules[2]["domain"].([]string)[0] != "custom.example" {
-		t.Fatalf("custom route was not preserved after actions: %v", rules[2])
+	// FIX2-N1: the spec's CustomRoutes are panel-issued, so they now
+	// sit behind the two private-range block rules (indices 2-3 after
+	// the prepended actions); the panel rule itself is preserved.
+	if rules[4]["domain"].([]string)[0] != "custom.example" {
+		t.Fatalf("custom route was not preserved after actions: %v", rules[4])
 	}
 	inbound := cfg["inbounds"].([]M)[0]
 	if _, exists := inbound["sniff"]; exists {
@@ -831,7 +834,7 @@ func TestBuildConfigDisabledLog3AddsNoRouteActions(t *testing.T) {
 			t.Fatalf("disabled LOG-3 emitted route action: %v", rule)
 		}
 	}
-	expected := buildRoutes(spec.Routes, spec.CustomRouteRules, mergeRouteList(spec.CustomRoutes, nil))["rules"].([]M)
+	expected := buildRoutes(spec.Routes, spec.CustomRouteRules, nil, spec.CustomRoutes)["rules"].([]M)
 	if !reflect.DeepEqual(rules, expected) {
 		t.Fatalf("disabled LOG-3 route rules differ from pre-LOG-3 output: got=%v want=%v", rules, expected)
 	}

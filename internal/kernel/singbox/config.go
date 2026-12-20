@@ -58,8 +58,11 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		cfg["inbounds"] = []M{inbound}
 	}
 
-	// Merge panel routes and static config routes
-	cfg["route"] = buildRoutes(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
+	// FIX2-N1: route sources stay separate — only the local static
+	// routes (kcfg.CustomRoute) keep precedence over the private-range
+	// blocks; everything panel-issued (nc.CustomRoutes raw and
+	// nc.CustomRouteRules structured) is emitted after the blocks.
+	cfg["route"] = buildRoutes(nc.Routes, nc.CustomRouteRules, kcfg.CustomRoute, nc.CustomRoutes)
 
 	// Automatically enable rule_set caching (cache_file) when panel routes
 	// reference geoip:/geosite: entries so that the downloaded .srs rule_set
@@ -247,21 +250,25 @@ func copyOutboundFields(outbound M, source map[string]any, fields map[string]str
 	}
 }
 
-func mergeRouteList(a, b []map[string]any) []map[string]any {
-	res := make([]map[string]any, 0, len(a)+len(b))
-	res = append(res, a...)
-	res = append(res, b...)
-	return res
-}
-
-func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any) M {
+// buildRoutes assembles the sing-box route rules in evaluation order:
+//
+//  1. localCustom: raw routes from the LOCAL node config file only
+//     (kcfg.CustomRoute). These are the operator's deliberate escape
+//     hatch (e.g. allowing one specific loopback target through the
+//     private block for local health checks) and are the only custom
+//     routes that keep precedence over the private blocks below.
+//  2. the private-range block rules (SSRF guard);
+//  3. panelCustom: raw routes issued by the panel (nc.CustomRoutes),
+//     followed by the structured panel rules (customRules) and the
+//     panel route rules (panelRoutes), keeping their original
+//     relative order. FIX2-N1: panel-issued rules used to be merged
+//     with the local ones (mergeRouteList) and emitted before the
+//     blocks, so the panel could shadow the SSRF guard exactly like
+//     the structured rules did before FIX-N5; they now sit behind it.
+func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, localCustom []map[string]any, panelCustom []map[string]any) M {
 	var rules []M
 
-	// Raw custom routes are the operator's deliberate escape hatch
-	// (free-form rules from the node config, e.g. allowing one specific
-	// loopback target through the private block for local health
-	// checks); they keep their precedence over the blocks below.
-	for _, cr := range custom {
+	for _, cr := range localCustom {
 		rules = append(rules, M(cr))
 	}
 
@@ -293,6 +300,13 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 			},
 		},
 	)
+
+	// Panel-issued raw routes follow the private blocks (FIX2-N1):
+	// they remain panel-managed overrides for non-private traffic,
+	// but can no longer shadow the SSRF blocks above.
+	for _, cr := range panelCustom {
+		rules = append(rules, M(cr))
+	}
 
 	// Structured custom routes follow the private blocks: they remain
 	// the highest-priority panel-managed overrides for non-private

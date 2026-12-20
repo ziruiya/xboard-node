@@ -87,9 +87,11 @@ func TestUDPLifecycleAcrossInstanceReplacement(t *testing.T) {
 		"outbound": "direct",
 	}
 	tcpAllow := routingTestAllow(tcpEcho)[0]
-	spec := model.NodeSpec{Protocol: "socks", ServerPort: port, CustomRoutes: []map[string]any{udpAllow, tcpAllow}}
+	spec := model.NodeSpec{Protocol: "socks", ServerPort: port}
 	users := []model.UserSpec{{ID: 1, UUID: "loopback-user"}}
-	s := New(config.KernelConfig{LogLevel: "debug"})
+	// FIX2-N1: the loopback allow rules are local-operator routes
+	// (kcfg.CustomRoute), the only source that precedes the private block.
+	s := New(config.KernelConfig{LogLevel: "debug", CustomRoute: []map[string]any{udpAllow, tcpAllow}})
 	s.platform = batch5Platform{}
 	if err := s.Start(&spec, users, kernel.TLSCert{}); err != nil {
 		t.Fatal(err)
@@ -162,7 +164,7 @@ func TestUDPLifecycleAcrossInstanceReplacement(t *testing.T) {
 	// Force an instance replacement via a routing change (same port,
 	// same users, same protocol — only the route rules move).
 	replacement := spec
-	replacement.CustomRoutes = []map[string]any{udpAllow, tcpAllow, {
+	s.cfg.CustomRoute = []map[string]any{udpAllow, tcpAllow, {
 		"ip_cidr":  []string{"127.0.0.1/32"},
 		"port":     []int{9},
 		"outbound": "direct",

@@ -26,7 +26,7 @@ func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	port := reserved.Addr().(*net.TCPAddr).Port
 	reserved.Close()
 
-	spec := model.NodeSpec{Protocol: "socks", ServerPort: port, CustomRoutes: routingTestAllow(first)}
+	spec := model.NodeSpec{Protocol: "socks", ServerPort: port}
 	users := []model.UserSpec{{ID: 1, UUID: "loopback-user"}}
 	dir := t.TempDir()
 	cache := filepath.Join(dir, "cache.db")
@@ -34,7 +34,9 @@ func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	if err := os.WriteFile(custom, fmt.Appendf(nil, `{"experimental":{"cache_file":{"enabled":true,"path":%q}}}`, cache), 0600); err != nil {
 		t.Fatal(err)
 	}
-	s := New(config.KernelConfig{LogLevel: "warn", CustomConfig: custom})
+	// FIX2-N1: the loopback allow rules are local-operator routes
+	// (kcfg.CustomRoute), the only source that precedes the private block.
+	s := New(config.KernelConfig{LogLevel: "warn", CustomConfig: custom, CustomRoute: routingTestAllow(first)})
 	s.platform = batch5Platform{}
 	if err := s.Start(&spec, users, kernel.TLSCert{}); err != nil {
 		t.Fatal(err)
@@ -89,7 +91,9 @@ func TestRoutingReloadForwardsAndSettlesTraffic(t *testing.T) {
 	exchange(old, "before")
 	sample(6, 6)
 	replacement := spec
-	replacement.CustomRoutes = routingTestAllow(second)
+	// The routing change under test is a LOCAL route change: point
+	// the local allow rule at the second echo target.
+	s.cfg.CustomRoute = routingTestAllow(second)
 	reloaded := make(chan error, 1)
 	go func() { reloaded <- s.Reload(&replacement, users, kernel.TLSCert{}) }()
 	exchange(old, "during-swap")

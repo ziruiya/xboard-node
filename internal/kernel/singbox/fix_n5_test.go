@@ -160,7 +160,7 @@ func TestFIXN5_NetworkOnlyCustomRuleCannotBypassPrivateBlock(t *testing.T) {
 		Match:  model.RouteMatch{Networks: []string{"tcp"}},
 		Action: model.RouteAction{Type: "direct"},
 	}}
-	route := buildRoutes(nil, custom, nil)
+	route := buildRoutes(nil, custom, nil, nil)
 	rules := route["rules"].([]M)
 	if len(rules) != 3 {
 		t.Fatalf("rules count: got %d, want 3 (2 private blocks + 1 combined custom rule)", len(rules))
@@ -191,7 +191,7 @@ func TestFIXN5_CustomRuleMatchDimensionsAreANDed(t *testing.T) {
 		},
 		Action: model.RouteAction{Type: "direct"},
 	}}
-	route := buildRoutes(nil, custom, nil)
+	route := buildRoutes(nil, custom, nil, nil)
 	rules := route["rules"].([]M)
 	if len(rules) != 3 {
 		t.Fatalf("rules count: got %d, want 3 (2 private blocks + 1 combined custom rule)", len(rules))
@@ -309,12 +309,13 @@ func TestFIXN5_DestlogBytesCountedExactlyOnce(t *testing.T) {
 }
 
 func TestFIXN5_RawEscapeHatchStillOverridesPrivateBlock(t *testing.T) {
-	// Raw custom routes are the operator escape hatch: a narrow raw
-	// rule may deliberately allow one specific private target (the
-	// behaviour TestEmptyAuthInbound relies on). Structured rules get
-	// no such precedence (see the tests above).
+	// Raw LOCAL routes are the operator escape hatch: a narrow raw
+	// rule from the local node config may deliberately allow one
+	// specific private target (the behaviour TestEmptyAuthInbound
+	// relies on). Panel-issued rules, raw or structured, get no such
+	// precedence (see the tests above and fix2_n1_test.go).
 	raw := []map[string]any{{"ip_cidr": []string{"127.0.0.1/32"}, "port": []int{8080}, "outbound": "direct"}}
-	route := buildRoutes(nil, nil, raw)
+	route := buildRoutes(nil, nil, raw, nil)
 	rules := route["rules"].([]M)
 	outbound, ok := fixN5FirstOutbound(rules, fixN5Flow{ip: "127.0.0.1", network: "tcp", port: 8080})
 	if !ok || outbound != "direct" {
