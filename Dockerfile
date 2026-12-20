@@ -28,12 +28,14 @@ RUN mkdir -p /etc/xboard-node
 WORKDIR /etc/xboard-node
 
 # Config can be provided via file mount OR environment variables.
-# Env var mode (no config file needed):
+# Preferred: mount a config file with restrictive permissions (0600),
+# because tokens passed with -e are visible in `docker inspect` and in
+# the host process list (FIX-G1, M-3885/M-3896).
 #   docker run -d --network=host \
-#     -e apiHost=https://panel.example.com \
-#     -e apiKey=YOUR_TOKEN \
-#     -e nodeID=1 \
-#     ghcr.io/cedar2025/xboard-node:latest
+#     -v /path/to/config.yml:/etc/xboard-node/config.yml:ro \
+#     <registry>/<node-image>:<tag>
+# Env var mode (no config file needed) remains supported; prefer an
+# env-file with 0600 permissions over inline -e flags for the token.
 #
 # Supported env vars:
 #   apiHost  / API_HOST    → panel URL
