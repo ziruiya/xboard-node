@@ -45,6 +45,8 @@ RUNTIME_GOGC=""
 BINARY_SOURCE=""
 CLI_BINARY_SOURCE=""
 FORCE_RECONFIGURE=0
+HEALTH_PORT_EXPLICIT=0
+CHECKSUMS_URL=""
 PURGE=0
 YES=0
 ARCH=""
@@ -241,6 +243,7 @@ parse_args() {
                 ;;
             --health-port)
                 HEALTH_PORT="$2"
+                HEALTH_PORT_EXPLICIT=1
                 shift 2
                 ;;
             --gomemlimit)
@@ -443,7 +446,40 @@ detect_current_state() {
 }
 
 require_reconfigure_confirmation() {
-    return
+    # Only an already-installed deployment can be reconfigured.
+    if [ "$CURRENT_STATE" != "installed" ] || [ ! -f "$CONFIG_FILE" ]; then
+        return
+    fi
+    # Read the existing deployment identity from the live config.
+    local existing_panel existing_mode existing_id requested_id changed=""
+    existing_panel=$(grep -m1 'url:' "$CONFIG_FILE" 2>/dev/null | sed 's/.*url:[[:space:]]*//; s/[" ]//g')
+    if grep -q 'machine_id:' "$CONFIG_FILE" 2>/dev/null; then
+        existing_mode="machine"
+        existing_id=$(grep -m1 'machine_id:' "$CONFIG_FILE" 2>/dev/null | sed 's/.*machine_id:[[:space:]]*//' | tr -cd '0-9')
+    else
+        existing_mode="node"
+        existing_id=$(grep -m1 'node_id:' "$CONFIG_FILE" 2>/dev/null | sed 's/.*node_id:[[:space:]]*//' | tr -cd '0-9')
+    fi
+    requested_id="$NODE_ID"
+    if [ "$MODE" = "machine" ]; then
+        requested_id="$MACHINE_ID"
+    fi
+    if [ -n "$existing_panel" ] && [ "$existing_panel" != "$PANEL_URL" ]; then
+        changed="panel URL (${existing_panel} -> ${PANEL_URL})"
+    elif [ "$existing_mode" != "$MODE" ]; then
+        changed="mode (${existing_mode} -> ${MODE})"
+    elif [ -n "$existing_id" ] && [ -n "$requested_id" ] && [ "$existing_id" != "$requested_id" ]; then
+        changed="target id (${existing_id} -> ${requested_id})"
+    fi
+    if [ -z "$changed" ]; then
+        return
+    fi
+    if [ "$FORCE_RECONFIGURE" -eq 1 ]; then
+        log_warn "Reconfiguring existing install (${changed}); proceeding because --force-reconfigure was given"
+        return
+    fi
+    log_error "Existing install differs in ${changed}; re-run with --force-reconfigure to overwrite it"
+    exit 1
 }
 
 select_binary_source() {
@@ -475,6 +511,41 @@ resolve_download_url() {
     fi
 }
 
+resolve_checksums_url() {
+    if [ "$RELEASE_VERSION" = "latest" ]; then
+        CHECKSUMS_URL="${DEFAULT_DOWNLOAD_BASE}/latest/download/SHA256SUMS"
+    else
+        CHECKSUMS_URL="${DEFAULT_DOWNLOAD_BASE}/download/${RELEASE_VERSION}/SHA256SUMS"
+    fi
+}
+
+# Fail-closed SHA256 verification for downloaded artifacts. The expected
+# digest comes from the SHA256SUMS manifest published in the same release
+# as the artifact itself; an unreachable manifest, a missing entry or a
+# digest mismatch aborts before the artifact is executed or installed.
+verify_downloaded_artifact() {
+    local file_path="$1"
+    local artifact="$2"
+    resolve_checksums_url
+    local sums_file="$TMP_DIR/SHA256SUMS.${artifact}"
+    if ! curl -fsSL "$CHECKSUMS_URL" -o "$sums_file"; then
+        log_error "Failed to download SHA256SUMS manifest from ${CHECKSUMS_URL}; refusing unverified artifact ${artifact}"
+        exit 1
+    fi
+    local expected actual
+    expected=$(awk -v name="$artifact" '{n=$2; sub(/^\*/, "", n); if (n == name) {print tolower($1); exit}}' "$sums_file")
+    if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        log_error "No valid SHA256 entry for ${artifact} in ${CHECKSUMS_URL}; refusing unverified artifact"
+        exit 1
+    fi
+    actual=$(sha256sum "$file_path" | awk '{print tolower($1)}')
+    if [ "$actual" != "$expected" ]; then
+        log_error "SHA256 mismatch for ${artifact}: expected ${expected}, got ${actual}; refusing to install"
+        exit 1
+    fi
+    log_info "SHA256 verified for ${artifact}"
+}
+
 stage_binary() {
     local staged="$TMP_DIR/xboard-node"
     local local_src
@@ -489,6 +560,7 @@ stage_binary() {
             log_error "Failed to download binary from ${DOWNLOAD_URL}"
             exit 1
         fi
+        verify_downloaded_artifact "$staged" "xboard-node-linux-${ARCH}"
     fi
     chmod +x "$staged"
     if ! "$staged" -v >/dev/null 2>&1; then
@@ -521,6 +593,7 @@ stage_xbctl() {
             log_error "Failed to download xbctl from ${DOWNLOAD_URL}"
             exit 1
         fi
+        verify_downloaded_artifact "$staged" "xbctl-linux-${ARCH}"
     fi
     chmod +x "$staged"
     if ! "$staged" version > /dev/null 2>&1; then
@@ -536,7 +609,6 @@ render_config() {
         --panel-url "$PANEL_URL"
         --kernel "${KERNEL_TYPE:-singbox}"
         --health-port "${HEALTH_PORT:-0}"
-        --token "$TOKEN"
         --version "$RELEASE_VERSION"
         --output "$TMP_DIR/config.yml"
         --credentials-out "$TMP_DIR/credentials.env"
@@ -565,7 +637,7 @@ render_config() {
     fi
 
     local output
-    output=$("$TMP_DIR/xbctl" "${init_args[@]}") || {
+    output=$(XBCTL_TOKEN="$TOKEN" "$TMP_DIR/xbctl" "${init_args[@]}") || {
         log_error "xbctl config init failed"
         exit 1
     }
@@ -578,7 +650,7 @@ render_service() {
     cat >"$TMP_DIR/${SERVICE_NAME}" <<EOF_UNIT
 [Unit]
 Description=Xboard Node Backend
-Documentation=https://github.com/cedar2025/xboard-node
+Documentation=https://github.com/ziruiya/xboard-node
 After=network-online.target
 Wants=network-online.target
 
@@ -732,6 +804,9 @@ perform_upgrade() {
         log_warn "No existing install found; falling back to install"
         perform_install
         return
+    fi
+    if [ "$HEALTH_PORT_EXPLICIT" -eq 0 ]; then
+        load_health_port_from_config "$CONFIG_FILE"
     fi
     TMP_DIR=$(mktemp -d)
     ensure_dirs
