@@ -76,7 +76,7 @@ func runWithReload(instances []*config.Config, configPath string) {
 			healthPort = 0
 			return
 		}
-		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			nlog.Core().Error("failed to start health check listener", "port", port, "error", err)
 			os.Exit(1)
@@ -99,7 +99,7 @@ func runWithReload(instances []*config.Config, configPath string) {
 		healthPort = port
 		srv := healthSrv
 		go func() {
-			nlog.Core().Debug(fmt.Sprintf("health check listening on :%d", port))
+			nlog.Core().Debug(fmt.Sprintf("health check listening on 127.0.0.1:%d", port))
 			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				nlog.Core().Warn("health check server stopped", "error", err)
 			}
