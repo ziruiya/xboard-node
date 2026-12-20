@@ -15,6 +15,7 @@ import (
 	"github.com/ziruiya/xboard-node/internal/controlplane"
 	"github.com/ziruiya/xboard-node/internal/diagnostics"
 	"github.com/ziruiya/xboard-node/internal/health"
+	"github.com/ziruiya/xboard-node/internal/jitter"
 	"github.com/ziruiya/xboard-node/internal/model"
 	"github.com/ziruiya/xboard-node/internal/monitor"
 	"github.com/ziruiya/xboard-node/internal/nlog"
@@ -36,8 +37,9 @@ const (
 )
 
 type nodeRetry struct {
-	delay time.Duration
-	after time.Time
+	delay   time.Duration // actual jittered wait (FP-N-18 full jitter)
+	nominal time.Duration // nominal exponential backoff, 1s -> 60s
+	after   time.Time
 }
 
 // Orchestrator manages all nodes bound to a panel machine. It:
@@ -353,8 +355,9 @@ func (o *Orchestrator) finishNode(ctx context.Context, nodeID int, h *nodeHandle
 	if ctx.Err() != nil {
 		return
 	}
-	delay := max(initialNodeRetry, min(o.retries[nodeID].delay*2, maxNodeRetry))
-	o.retries[nodeID] = nodeRetry{delay: delay, after: time.Now().Add(delay)}
+	nominal := jitter.NextBackoff(o.retries[nodeID].nominal, initialNodeRetry, maxNodeRetry)
+	delay := jitter.BackoffDelay(nominal, maxNodeRetry)
+	o.retries[nodeID] = nodeRetry{delay: delay, nominal: nominal, after: time.Now().Add(delay)}
 	nlog.Core().Error("machine node exited, retry deferred until discovery after backoff",
 		"node_id", nodeID, "retry_delay", delay, "error", err)
 }

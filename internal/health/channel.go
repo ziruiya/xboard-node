@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ziruiya/xboard-node/internal/httpua"
+	"github.com/ziruiya/xboard-node/internal/jitter"
 	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
@@ -46,7 +47,7 @@ func NewChannel(baseURL, token string, machine int) (*Channel, error) {
 // the panel judges freshness from observed_at per signal class.
 func (c *Channel) Run(ctx context.Context, col *Collector) {
 	c.post(ctx, col) // immediate first report
-	t := time.NewTicker(c.interval)
+	t := jitter.NewTicker(c.interval)
 	defer t.Stop()
 	for {
 		select {

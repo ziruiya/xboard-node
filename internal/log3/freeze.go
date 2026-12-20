@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ziruiya/xboard-node/internal/httpua"
+	"github.com/ziruiya/xboard-node/internal/jitter"
 	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
@@ -121,7 +122,7 @@ func (c *FreezeClient) Start(ctx context.Context) {
 		}
 	}
 	go func() {
-		t := time.NewTicker(c.PollInterval())
+		t := jitter.NewTicker(c.PollInterval())
 		defer t.Stop()
 		for {
 			select {

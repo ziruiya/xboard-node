@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"net/url"
 	"strconv"
 	"sync"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ziruiya/xboard-node/internal/httpua"
+	"github.com/ziruiya/xboard-node/internal/jitter"
 	"github.com/ziruiya/xboard-node/internal/nlog"
 	"github.com/gorilla/websocket"
 )
@@ -206,9 +206,9 @@ func (w *WSClient) Run(ctx context.Context) {
 			backoff = w.cfg.BackoffInitial
 		}
 
-		// Apply exponential backoff with jitter to prevent thundering herd.
-		jitter := time.Duration(rand.Int63n(int64(backoff / 5)))
-		wait := backoff + jitter
+		// FP-N-18: full jitter (wait uniform in (0, cap]); once the
+		// nominal cap is reached the cap is randomised (60s -> 45-75s).
+		wait := jitter.BackoffDelay(backoff, w.cfg.BackoffMax)
 
 		timer := time.NewTimer(wait)
 		select {
@@ -217,9 +217,7 @@ func (w *WSClient) Run(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		if backoff < w.cfg.BackoffMax {
-			backoff = min(backoff*2, w.cfg.BackoffMax)
-		}
+		backoff = jitter.NextBackoff(backoff, w.cfg.BackoffInitial, w.cfg.BackoffMax)
 	}
 }
 
@@ -287,7 +285,7 @@ func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, re
 	}
 	conn.SetPongHandler(func(string) error { return refreshRead() })
 
-	reportTicker := time.NewTicker(w.cfg.StatusInterval)
+	reportTicker := jitter.NewTicker(w.cfg.StatusInterval)
 	defer reportTicker.Stop()
 
 	writeCh := make(chan wsMessage, 16)

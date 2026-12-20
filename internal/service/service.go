@@ -27,6 +27,7 @@ import (
 	"github.com/ziruiya/xboard-node/internal/controlplane"
 	"github.com/ziruiya/xboard-node/internal/diagnostics"
 	"github.com/ziruiya/xboard-node/internal/health"
+	"github.com/ziruiya/xboard-node/internal/jitter"
 	"github.com/ziruiya/xboard-node/internal/kernel"
 	"github.com/ziruiya/xboard-node/internal/kernel/singbox"
 	"github.com/ziruiya/xboard-node/internal/kernel/xray"
@@ -178,11 +179,13 @@ func (b *apiBackoff) onSuccess() {
 func (b *apiBackoff) onFailure() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.skipRemaining <= 0 {
-		b.skipRemaining = 1
-	} else if b.skipRemaining < 8 {
-		b.skipRemaining *= 2
+	// FP-N-18: nominal count doubles 1,2,4,8 (shared jitter helper);
+	// the actual skip is full-jittered uniform in [1, nominal].
+	nominal := 1
+	if b.skipRemaining > 0 {
+		nominal = min(b.skipRemaining*2, 8)
 	}
+	b.skipRemaining = jitter.FullCount(nominal)
 }
 
 func New(cfg *config.Config) *Service {
@@ -393,17 +396,17 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 	}
 
 	// Set up tickers
-	trackTicker := time.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
+	trackTicker := jitter.NewTicker(time.Duration(s.cfg.Node.TrackInterval) * time.Second)
 	pushInterval := time.Duration(math.Max(float64(s.pushInterval), 5)) * time.Second
 	pullInterval := time.Duration(s.pullInterval) * time.Second
 	reportTicker := time.NewTicker(pushInterval)
 	pullTicker := time.NewTicker(pullInterval)
-	deviceReportTicker := time.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
+	deviceReportTicker := jitter.NewTicker(time.Duration(s.cfg.Node.DeviceReportInterval) * time.Second)
 
 	// WS discovery: when in REST-only mode, periodically re-handshake to check
 	// if WS has been enabled. When WS is disconnected for too long, re-check
 	// if it's still available.
-	wsDiscoveryTicker := time.NewTicker(time.Duration(s.cfg.WS.DiscoveryInterval) * time.Second)
+	wsDiscoveryTicker := jitter.NewTicker(time.Duration(s.cfg.WS.DiscoveryInterval) * time.Second)
 
 	defer trackTicker.Stop()
 	defer reportTicker.Stop()
@@ -413,10 +416,10 @@ func (s *Service) RunWithReady(ctx context.Context, ready func()) error {
 
 	s.startWSClient(ctx)
 	defer s.stopWSClient()
-	return s.runEvents(ctx, trackTicker, reportTicker, pullTicker, deviceReportTicker, wsDiscoveryTicker)
+	return s.runEvents(ctx, trackTicker.C, reportTicker, pullTicker, deviceReportTicker.C, wsDiscoveryTicker.C)
 }
 
-func (s *Service) runEvents(ctx context.Context, trackTicker, reportTicker, pullTicker, deviceReportTicker, wsDiscoveryTicker *time.Ticker) error {
+func (s *Service) runEvents(ctx context.Context, trackTicker <-chan time.Time, reportTicker, pullTicker *time.Ticker, deviceReportTicker, wsDiscoveryTicker <-chan time.Time) error {
 	debouncedApplyCh := s.debouncedApplyChannel()
 	renewalTicker := time.NewTicker(time.Second)
 	defer renewalTicker.Stop()
@@ -437,13 +440,13 @@ func (s *Service) runEvents(ctx context.Context, trackTicker, reportTicker, pull
 				s.pullViaAPIAsync(ctx)
 			}
 
-		case <-trackTicker.C:
+		case <-trackTicker:
 			s.trackAndEnforce(ctx)
 
 		case <-reportTicker.C:
 			s.pushReportAsync(ctx)
 
-		case <-deviceReportTicker.C:
+		case <-deviceReportTicker:
 			s.sendDeviceBatch(ctx)
 
 		case <-pullTicker.C:
@@ -463,7 +466,7 @@ func (s *Service) runEvents(ctx context.Context, trackTicker, reportTicker, pull
 			}
 			s.applyPullResult(ctx, result)
 
-		case <-wsDiscoveryTicker.C:
+		case <-wsDiscoveryTicker:
 			s.wsDiscovery(ctx)
 
 		case status := <-s.wsStatusCh:

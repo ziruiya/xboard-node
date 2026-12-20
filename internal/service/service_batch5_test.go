@@ -95,7 +95,7 @@ func TestBatch5WebSocketRenewalRetriesUntilPEMApplied(t *testing.T) {
 	done := make(chan error, 1)
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
-	go func() { done <- s.runEvents(ctx, ticker, ticker, ticker, ticker, ticker) }()
+	go func() { done <- s.runEvents(ctx, ticker.C, ticker, ticker, ticker.C, ticker.C) }()
 	defer func() {
 		cancel()
 		close(k.result)

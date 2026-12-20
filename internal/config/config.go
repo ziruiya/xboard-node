@@ -761,7 +761,7 @@ func (c *Config) validateTimers() error {
 		{"ws.discovery_interval", c.WS.DiscoveryInterval, math.MaxInt64 / int64(time.Second)},
 		{"ws.status_interval", c.WS.StatusInterval, math.MaxInt64 / int64(time.Second)},
 		{"ws.handshake_timeout", c.WS.HandshakeTimeout, math.MaxInt64 / int64(time.Second)},
-		// The client adds up to 20% jitter and doubles backoff before capping it.
+		// The client applies full jitter (0-100%, randomised cap) and doubles backoff before capping it.
 		{"ws.backoff_initial", c.WS.BackoffInitial, math.MaxInt64 / int64(time.Second) / 2},
 		{"ws.backoff_max", c.WS.BackoffMax, math.MaxInt64 / int64(time.Second) / 2},
 	}

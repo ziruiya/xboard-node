@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/ziruiya/xboard-node/internal/httpua"
+	"github.com/ziruiya/xboard-node/internal/jitter"
 )
 
 const (
@@ -2006,7 +2007,7 @@ func (c *Channel) Run(ctx context.Context) {
 			c.completeStartupDirtyMark(ownerStarted)
 		}()
 	}
-	ticker := time.NewTicker(tickPeriod)
+	ticker := jitter.NewTicker(tickPeriod)
 	defer ticker.Stop()
 	var pending *Report
 	var pendingForensic *ForensicReport
@@ -2020,6 +2021,7 @@ func (c *Channel) Run(ctx context.Context) {
 			if delay <= 0 {
 				delay = retryDelay
 			}
+			delay = jitter.Periodic(delay)
 			nextForensic = time.Now().Add(delay)
 			return
 		}
@@ -2057,7 +2059,7 @@ func (c *Channel) Run(ctx context.Context) {
 				}
 				retry, accepted := c.send(ctx, *pending)
 				if retry {
-					nextM1 = time.Now().Add(retryDelay)
+					nextM1 = time.Now().Add(jitter.Periodic(retryDelay))
 					continue
 				}
 				if !accepted {
