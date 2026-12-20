@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -49,6 +50,7 @@ import (
 //  3. "file" (if both CertFile and KeyFile paths are provided)
 //  4. "none" (default)
 type Manager struct {
+	mu  sync.Mutex
 	cfg config.CertConfig
 
 	// Atomic so the ACME renewal goroutine can swap without racing readers.
@@ -138,9 +140,17 @@ func (m *Manager) loadPersistedPEM() bool {
 // Reconfigure applies a new cert configuration at runtime (e.g. from panel push).
 // Returns true when the PEM material changed (caller should restart kernel).
 func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bool, error) {
+	// F-N-02-7: serialise against the ACME OnEvent callback and other
+	// reconfigures; m.cfg/mat were previously mutated unsynchronised.
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if newCfg.CertDir == "" {
 		newCfg.CertDir = m.cfg.CertDir
 	}
+	// F-N-02-5: snapshot the working state so a failed Start can be
+	// rolled back instead of leaving the manager with no certificate.
+	oldCfg := m.cfg
+	oldMat := m.mat.Load()
 
 	// If ACME is running and the new config materially differs (or switches
 	// away from ACME), tear down the old certmagic instance first.
@@ -156,6 +166,14 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 	m.cfg = newCfg
 
 	if err := m.Start(ctx); err != nil {
+		// Restore the previous configuration and material and try to
+		// bring the old mode back up; the node keeps serving the old
+		// certificate instead of none.
+		m.cfg = oldCfg
+		m.mat.Store(oldMat)
+		if rerr := m.Start(ctx); rerr != nil {
+			nlog.Core().Error("cert: failed to restore previous config after reconfigure failure", "error", rerr)
+		}
 		return false, fmt.Errorf("cert reconfigure: %w", err)
 	}
 
@@ -443,6 +461,9 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 		},
 	})
 
+	// Capture the domain now: the callback must not read m.cfg later,
+	// when a Reconfigure may be mutating it (F-N-02-7).
+	domain := m.cfg.Domain
 	magic = certmagic.New(cache, certmagic.Config{
 		Storage: storage,
 		OnEvent: func(evtCtx context.Context, event string, data map[string]any) error {
@@ -457,12 +478,28 @@ func (m *Manager) startACME(ctx context.Context, dnsSolver *certmagic.DNS01Solve
 			if issuerKey == "" {
 				return nil
 			}
-			if err := m.loadPEMFromStorage(evtCtx, storage, issuerKey, m.cfg.Domain); err != nil {
+			// F-N-02-15: a failed reload previously left the old PEM in
+			// memory until expiry with no retry. Retry a few times and
+			// surface the failure instead of swallowing it.
+			var err error
+			for attempt := 0; attempt < 3; attempt++ {
+				if attempt > 0 {
+					select {
+					case <-evtCtx.Done():
+						return evtCtx.Err()
+					case <-time.After(time.Duration(attempt) * time.Second):
+					}
+				}
+				if err = m.loadPEMFromStorage(evtCtx, storage, issuerKey, domain); err == nil {
+					break
+				}
+			}
+			if err != nil {
 				nlog.Core().Error("failed to reload cert after renewal", "error", err)
-				return nil
+				return fmt.Errorf("reload cert after renewal: %w", err)
 			}
 			m.renewalVersion.Add(1)
-			nlog.Core().Info("TLS certificate reloaded after renewal", "domain", m.cfg.Domain)
+			nlog.Core().Info("TLS certificate reloaded after renewal", "domain", domain)
 			return nil
 		},
 	})

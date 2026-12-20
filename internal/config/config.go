@@ -839,6 +839,12 @@ func (c *Config) ExpandNodes() []*Config {
 		}
 		if nodeCfg.Cert.CertDir == "" {
 			nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
+		} else if entry.Cert == nil && nodeCfg.Cert.CertDir == filepath.Join(c.Kernel.ConfigDir, "certs") {
+			// F-N-03-27: the inherited CertDir is only the parent's
+			// default (setDefaultsFrom filled it from the parent's
+			// ConfigDir); re-derive it from this node's own ConfigDir
+			// so nodes do not silently share one certificate directory.
+			nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
 		}
 
 		result = append(result, &nodeCfg)
@@ -911,10 +917,36 @@ func InitLogger(cfg LogConfig) {
 
 // ValidateStartupLayout checks that multiple instances do not conflict on
 // health ports, kernel config directories, or node bindings.
+// canonicalDir normalises a directory path for conflict comparison so
+// equivalent spellings ("./a", "a", symlinked paths) cannot bypass the
+// layout checks (F-N-03-34).
+func canonicalDir(dir string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(dir))
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = resolved
+	}
+	return cleaned
+}
+
 func ValidateStartupLayout(instances []*Config) error {
 	healthPorts := make(map[int]string)
 	configDirs := make(map[string]string)
+	certDirs := make(map[string]string)
 	nodeBindings := make(map[string]string)
+	registerDir := func(registry map[string]string, kind, dir, owner string) error {
+		if strings.TrimSpace(dir) == "" {
+			return nil
+		}
+		key := canonicalDir(dir)
+		if other, ok := registry[key]; ok && other != owner {
+			return fmt.Errorf("%s %q is shared by %s and %s", kind, dir, other, owner)
+		}
+		registry[key] = owner
+		return nil
+	}
 	for _, instance := range instances {
 		if instance == nil {
 			continue
@@ -926,11 +958,13 @@ func ValidateStartupLayout(instances []*Config) error {
 			}
 			healthPorts[instance.HealthPort] = owner
 		}
-		if dir := strings.TrimSpace(instance.Kernel.ConfigDir); dir != "" {
-			if other, ok := configDirs[dir]; ok && other != owner {
-				return fmt.Errorf("kernel config_dir %q is shared by %s and %s", dir, other, owner)
-			}
-			configDirs[dir] = owner
+		if err := registerDir(configDirs, "kernel config_dir", instance.Kernel.ConfigDir, owner); err != nil {
+			return err
+		}
+		// F-N-03-36: certificate directories are exclusive state too —
+		// two owners writing one cert dir overwrite each other's PEMs.
+		if err := registerDir(certDirs, "cert cert_dir", instance.Cert.CertDir, owner); err != nil {
+			return err
 		}
 		// Machine mode discovers nodes dynamically — skip static binding check,
 		// but still validate custom_config if set at the instance level.
@@ -943,6 +977,16 @@ func ValidateStartupLayout(instances []*Config) error {
 			continue
 		}
 		for _, node := range instance.ExpandNodes() {
+			// F-N-03-35: expanded nodes own real kernel/cert dirs even
+			// though they are derived from the instance — register them
+			// so two nodes landing on one directory are caught here
+			// instead of overwriting each other at runtime.
+			if err := registerDir(configDirs, "kernel config_dir", node.Kernel.ConfigDir, owner); err != nil {
+				return err
+			}
+			if err := registerDir(certDirs, "cert cert_dir", node.Cert.CertDir, owner); err != nil {
+				return err
+			}
 			binding := fmt.Sprintf("%s/%d", strings.TrimSpace(node.Panel.URL), node.Panel.NodeID)
 			if other, ok := nodeBindings[binding]; ok {
 				return fmt.Errorf("node binding %s is declared by both %s and %s", binding, other, owner)

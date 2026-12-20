@@ -35,13 +35,30 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		outbounds = append(outbounds, M(co))
 	}
 
+	// F-N-14-19: the private-network routing rule points at a
+	// blackhole outbound. If a custom outbound claimed the tag
+	// "block" with anything other than blackhole, pointing the rule
+	// at "block" would forward private traffic instead of blocking
+	// it. Keep the custom outbound untouched and give the guard
+	// blackhole its own tag, which the routing rule then uses.
+	blockTag := "block"
+	for _, ob := range outbounds {
+		tag, _ := ob["tag"].(string)
+		proto, _ := ob["protocol"].(string)
+		if strings.EqualFold(tag, "block") && !strings.EqualFold(proto, "blackhole") {
+			nlog.Core().Warn("xray: custom outbound tag 'block' is not blackhole; private-network guard uses tag 'block-guard'", "protocol", proto)
+			blockTag = "block-guard"
+			delete(tags, "block")
+		}
+	}
+
 	// Add default outbounds only if not already defined (Issue #1: Panel priority)
 	if !tags["direct"] {
 		outbounds = append([]M{{"protocol": "freedom", "tag": "direct"}}, outbounds...)
 	}
 	if !tags["block"] {
 		// block is often added after direct but before others for safety
-		outbounds = append(outbounds, M{"protocol": "blackhole", "tag": "block"})
+		outbounds = append(outbounds, M{"protocol": "blackhole", "tag": blockTag})
 	}
 
 	cfg := M{
@@ -78,7 +95,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	}
 
 	// Merge panel routes and static config routes
-	cfg["routing"] = buildRouting(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute))
+	cfg["routing"] = buildRoutingWithBlockTag(nc.Routes, nc.CustomRouteRules, mergeRouteList(nc.CustomRoutes, kcfg.CustomRoute), blockTag)
 
 	mergeCustomXray(cfg, kcfg)
 	return cfg
@@ -324,6 +341,13 @@ func buildShadowsocks(base M, nc *model.NodeSpec, users []model.UserSpec) M {
 	if isSS2022 {
 		// SS2022: server key at top level, per-user key must be Base64 of fixed-length raw bytes.
 		// Only blake3-aes-* supports multi-user in Xray; chacha20 variant is single-user only.
+		if strings.Contains(nc.Cipher, "chacha20") && len(users) > 1 {
+			// F-N-14-28: generating a client per user produces a config
+			// Xray rejects for this method — keep only the first user
+			// instead of emitting an unsupported multi-user config.
+			nlog.Core().Warn("xray: SS2022 chacha20 variant is single-user only, dropping additional users", "users", len(users))
+			users = users[:1]
+		}
 		rawBuf := make([]byte, ss2022.size)
 		for i := range users {
 			u := &users[i]
@@ -381,6 +405,13 @@ func buildSocks(base M, users []model.UserSpec) M {
 }
 
 func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
+	if len(users) == 0 {
+		// F-N-14-30: an HTTP inbound with an empty accounts list has
+		// no credentials to authenticate against — fail closed (no
+		// inbound) instead of risking an unauthenticated listener.
+		nlog.Core().Warn("xray: http inbound skipped, no users (would listen without accounts)")
+		return nil
+	}
 	base["protocol"] = "http"
 	accounts := make([]M, 0, len(users))
 	for _, u := range users {
@@ -646,6 +677,10 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 }
 
 func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, customRules []map[string]any) M {
+	return buildRoutingWithBlockTag(rules, customRouteRules, customRules, "block")
+}
+
+func buildRoutingWithBlockTag(rules []model.RouteRule, customRouteRules []model.CustomRouteRule, customRules []map[string]any, blockTag string) M {
 	var xrayRules []M
 
 	// Structured custom routes now take the highest priority for panel-managed overrides.
@@ -676,7 +711,7 @@ func buildRouting(rules []model.RouteRule, customRouteRules []model.CustomRouteR
 			"fe80::/10",
 			"::1/128",
 		},
-		"outboundTag": "block",
+		"outboundTag": blockTag,
 	})
 
 	for _, rule := range rules {

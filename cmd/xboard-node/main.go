@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -66,8 +67,13 @@ func main() {
 func runWithReload(instances []*config.Config, configPath string) {
 	var healthSrv *http.Server
 	var healthPort int
+	var healthReady atomic.Bool
 	startHealth := func(port int) {
 		if port <= 0 {
+			// F-N-01-104: forget the previous port so a later reload back
+			// to that same port restarts the listener instead of being
+			// mistaken for "already running".
+			healthPort = 0
 			return
 		}
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
@@ -78,14 +84,23 @@ func runWithReload(instances []*config.Config, configPath string) {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
+			// F-N-01-94: /healthz is only "ok" once this generation's
+			// services are actually running; before that report 503 so
+			// readiness probes do not pass against an empty process.
+			if !healthReady.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				w.Write([]byte(`{"status":"starting"}`))
+				return
+			}
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(`{"status":"ok"}`))
 		})
 		healthSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		healthPort = port
+		srv := healthSrv
 		go func() {
 			nlog.Core().Debug(fmt.Sprintf("health check listening on :%d", port))
-			if err := healthSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 				nlog.Core().Warn("health check server stopped", "error", err)
 			}
 		}()
@@ -127,15 +142,13 @@ func runWithReload(instances []*config.Config, configPath string) {
 		reloadCh := make(chan []*config.Config, 1)
 
 		watcher, err := config.WatchConfigRoot(ctx, configPath, func(newCfg []*config.Config) {
-			select {
-			case reloadCh <- newCfg:
-			default:
-			}
+			enqueueReload(reloadCh, newCfg)
 		})
 		if err != nil {
 			nlog.Core().Warn("config watcher unavailable, hot-reload disabled", "error", err)
 		}
 
+		genDone := make(chan struct{})
 		go func() {
 			select {
 			case sig := <-sigCh:
@@ -146,6 +159,12 @@ func runWithReload(instances []*config.Config, configPath string) {
 				case sig = <-sigCh:
 					nlog.Core().Warn("received second signal, forcing exit", "signal", sig)
 					os.Exit(1)
+				case <-genDone:
+					// Generation ended without a shutdown (a reload
+					// raced the signal): the force-exit timer belongs
+					// to the old generation and must not kill the new
+					// one (F-N-01-102).
+					return
 				case <-time.After(15 * time.Second):
 					nlog.Core().Error("shutdown timed out after 15s, forcing exit")
 					os.Exit(2)
@@ -162,7 +181,21 @@ func runWithReload(instances []*config.Config, configPath string) {
 			startHealth(instances[0].HealthPort)
 		}
 
-		errCh := make(chan error, len(instances))
+		// F-N-01-105: every expanded node goroutine (and every machine
+		// instance) may send on errCh, so size it for the expanded count,
+		// not the instance count — an undersized buffer deadlocks shutdown.
+		errCap := 0
+		for _, instance := range instances {
+			if instance.IsMachineMode() {
+				errCap++
+			} else {
+				errCap += len(instance.ExpandNodes())
+			}
+		}
+		if errCap < 1 {
+			errCap = 1
+		}
+		errCh := make(chan error, errCap)
 		doneCh := make(chan struct{})
 		var wg sync.WaitGroup
 		for _, instanceCfg := range instances {
@@ -210,15 +243,24 @@ func runWithReload(instances []*config.Config, configPath string) {
 			}()
 		}
 		go func() { wg.Wait(); close(doneCh) }()
+		healthReady.Store(true)
 
 		var newInstances []*config.Config
 		select {
 		case newInstances = <-reloadCh:
 			nlog.Core().Info("config changed, restarting all services...")
 			cancel()
-			<-doneCh
+			// F-N-01-109: bound the wait — a service that ignores ctx
+			// must not wedge the reload loop forever.
+			select {
+			case <-doneCh:
+			case <-time.After(30 * time.Second):
+				nlog.Core().Warn("timed out waiting for services to stop during reload, proceeding with new generation")
+			}
 		case <-doneCh:
 		}
+		healthReady.Store(false)
+		close(genDone)
 
 		for _, release := range releases {
 			release()
@@ -241,6 +283,25 @@ func runWithReload(instances []*config.Config, configPath string) {
 		applyRuntimeConfig(newInstances[0].Runtime)
 		instances = newInstances
 		nlog.Core().Info("reload complete, services restarting with new config")
+	}
+}
+
+// enqueueReload offers a fresh config snapshot to the reload loop. When a
+// snapshot is already pending, it is replaced by the newer one so the final
+// on-disk version is never silently dropped (F-N-01-101).
+func enqueueReload(reloadCh chan []*config.Config, newCfg []*config.Config) {
+	select {
+	case reloadCh <- newCfg:
+		return
+	default:
+	}
+	select {
+	case <-reloadCh:
+	default:
+	}
+	select {
+	case reloadCh <- newCfg:
+	default:
 	}
 }
 

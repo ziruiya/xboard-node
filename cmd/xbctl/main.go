@@ -62,6 +62,7 @@ type fileRootConfig struct {
 	Runtime    *fileRuntimeConfig       `yaml:"runtime,omitempty"`
 	Cert       *config.CertConfig       `yaml:"cert,omitempty"`
 	Log3       *config.Log3Config       `yaml:"log3,omitempty"`
+	HealthPort int                      `yaml:"health_port,omitempty"`
 	Standalone *config.StandaloneConfig `yaml:"standalone,omitempty"`
 	Instances  []fileInstance           `yaml:"instances,omitempty"`
 }
@@ -382,13 +383,19 @@ func runBindAdd(mode string, args []string) error {
 	// Pass through remaining args (--panel-url, --token, --node-id, --machine-id, --kernel, etc.)
 	initArgs = append(initArgs, args...)
 
+	restore := snapshotFiles(defaultConfigPath, defaultCredentialsPath, defaultMetaPath)
 	if err := runConfigInit(initArgs); err != nil {
 		return fmt.Errorf("bind failed: %w", err)
 	}
 	// Restart service to pick up new config
 	fmt.Println("Restarting service...")
 	if err := runCommand("systemctl", "restart", serviceName); err != nil {
-		return fmt.Errorf("service restart failed: %w", err)
+		// F-N-01-12: a failed restart previously left the new binding
+		// on disk, silently taking effect at the next restart. Roll
+		// the files back and restart once more on the old config.
+		restore()
+		_ = runCommand("systemctl", "restart", serviceName)
+		return fmt.Errorf("service restart failed, binding rolled back: %w", err)
 	}
 	fmt.Println("Binding added successfully")
 	return nil
@@ -509,6 +516,33 @@ func runUpgrade(args []string) error {
 		return errors.New("upgrade failed: partial rollback, check binary state manually")
 	}
 
+	// F-N-01-24: do not discard the rollback binaries until the new
+	// binary has proven it stays up — probe /healthz (when configured)
+	// for a grace period first; on failure roll back like a restart
+	// failure.
+	if !waitForHealthz(15 * time.Second) {
+		fmt.Println("Health check failed after upgrade, rolling back...")
+		rollbackOK := true
+		if fileExists(backupBinary) {
+			if e := os.Rename(backupBinary, defaultBinaryPath); e != nil {
+				rollbackOK = false
+			}
+		}
+		if fileExists(backupCLI) {
+			if e := os.Rename(backupCLI, defaultCLIPath); e != nil {
+				rollbackOK = false
+			}
+		}
+		runCommand("systemctl", "daemon-reload")
+		if e := runCommand("systemctl", "restart", serviceName); e != nil {
+			return fmt.Errorf("upgrade health check failed and rollback restart failed: %w", e)
+		}
+		if rollbackOK {
+			return errors.New("upgrade failed: service did not become healthy, rolled back successfully")
+		}
+		return errors.New("upgrade failed: service did not become healthy, partial rollback, check binary state manually")
+	}
+
 	// Clean up backups
 	os.Remove(backupBinary)
 	os.Remove(backupCLI)
@@ -558,7 +592,11 @@ func runUninstall(args []string) error {
 	// Stop and disable service
 	if fileExists(serviceFilePath) {
 		if err := runCommand("systemctl", "stop", serviceName); err != nil {
-			warnings = append(warnings, fmt.Sprintf("stop service: %v", err))
+			// F-N-01-27: if the service is still running, deleting its
+			// unit file and binaries leaves a live orphan process.
+			// Abort before any destructive step instead of warning
+			// and continuing.
+			return fmt.Errorf("uninstall aborted, service could not be stopped (process may still be running): %w", err)
 		}
 		if err := runCommand("systemctl", "disable", serviceName); err != nil {
 			warnings = append(warnings, fmt.Sprintf("disable service: %v", err))
@@ -879,6 +917,7 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 		}
 		return fmt.Errorf("binding not found: panel=%s machine_id=%d", panelURL, machineID)
 	}
+	restore := snapshotFiles(defaultConfigPath, defaultCredentialsPath, defaultMetaPath)
 	if len(kept) == 0 {
 		// Last binding removed — stop the service to prevent crash-loop.
 		// F-N-01-43: also clear the embedded legacy single-instance config;
@@ -887,12 +926,15 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 		root.Instances = nil
 		root.Config = config.Config{}
 		if err := writeRootConfig(defaultConfigPath, root); err != nil {
+			restore()
 			return err
 		}
-		if err := pruneCredentialKeys(defaultCredentialsPath, removed); err != nil {
+		if err := pruneCredentialKeys(defaultCredentialsPath, removed, kept); err != nil {
+			restore()
 			return err
 		}
 		if err := writeInstallMeta(defaultMetaPath, root); err != nil {
+			restore()
 			return err
 		}
 		runCommand("systemctl", "stop", serviceName)
@@ -905,12 +947,15 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	root.Instances = kept
 	// Preserve top-level shared settings (log, kernel, etc.) — instances inherit from these.
 	if err := writeRootConfig(defaultConfigPath, root); err != nil {
+		restore()
 		return err
 	}
-	if err := pruneCredentialKeys(defaultCredentialsPath, removed); err != nil {
+	if err := pruneCredentialKeys(defaultCredentialsPath, removed, kept); err != nil {
+		restore()
 		return err
 	}
 	if err := writeInstallMeta(defaultMetaPath, root); err != nil {
+		restore()
 		return err
 	}
 	if err := runCommand("systemctl", "restart", serviceName); err != nil {
@@ -918,6 +963,45 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	}
 	fmt.Printf("removed %d binding(s)\n", len(removed))
 	return nil
+}
+
+// writeFileAtomic writes via a same-directory temp file + rename so a
+// crash mid-write never leaves a truncated config/credentials file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// snapshotFiles captures the current bytes of the given files so a
+// multi-file update can be rolled back when a later step fails
+// (F-N-01-44/78). Missing files are recorded as absent.
+func snapshotFiles(paths ...string) func() {
+	type snap struct {
+		path string
+		data []byte
+		ok   bool
+	}
+	snaps := make([]snap, 0, len(paths))
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		snaps = append(snaps, snap{path: path, data: data, ok: err == nil})
+	}
+	return func() {
+		for _, s := range snaps {
+			if s.ok {
+				_ = writeFileAtomic(s.path, s.data, 0o600)
+			} else {
+				_ = os.Remove(s.path)
+			}
+		}
+	}
 }
 
 // knownRootConfigKeys / knownInstanceKeys list every YAML key that
@@ -1033,6 +1117,13 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 			CustomOut:    p.Kernel.CustomOutbound,
 		}
 	}
+	if p.HealthPort != 0 {
+		out.HealthPort = p.HealthPort
+	}
+	if p.Log3 != (config.Log3Config{}) {
+		log3 := p.Log3
+		out.Log3 = &log3
+	}
 	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
 		out.Node = &fileNodeConfig{
 			PushInterval:         p.Node.PushInterval,
@@ -1095,6 +1186,15 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 				GoMemLimit:  inst.Runtime.GoMemLimit,
 				GoGCPercent: inst.Runtime.GoGCPercent,
 			}
+		}
+		if inst.Standalone != nil {
+			// F-N-01-51: Standalone was declared but never populated;
+			// bind/unbind rewrites erased standalone mode entirely.
+			fi.Standalone = inst.Standalone
+		}
+		if inst.Log3 != (config.Log3Config{}) {
+			log3 := inst.Log3
+			fi.Log3 = &log3
 		}
 		if inst.IsMachineMode() && inst.Machine != nil {
 			fi.Machine = &fileMachineConfig{
@@ -1192,13 +1292,26 @@ func writeFileAtomicWithBackup(path string, data []byte, perm os.FileMode) error
 	return nil
 }
 
-func pruneCredentialKeys(path string, removed []config.Config) error {
+func pruneCredentialKeys(path string, removed []config.Config, kept ...[]config.Config) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return fmt.Errorf("read credentials: %w", err)
+	}
+	keptKeys := map[string]struct{}{}
+	for _, group := range kept {
+		for _, inst := range group {
+			if env := strings.TrimSpace(inst.Panel.TokenEnv); env != "" {
+				keptKeys[env] = struct{}{}
+			}
+			if inst.Machine != nil {
+				if env := strings.TrimSpace(inst.Machine.TokenEnv); env != "" {
+					keptKeys[env] = struct{}{}
+				}
+			}
+		}
 	}
 	removeKeys := map[string]struct{}{}
 	for _, inst := range removed {
@@ -1211,8 +1324,16 @@ func pruneCredentialKeys(path string, removed []config.Config) error {
 			}
 		}
 	}
+	for key := range removeKeys {
+		if _, shared := keptKeys[key]; shared {
+			// F-N-01-56: another live instance references the same
+			// env key — removing it would strip that instance's
+			// credential too.
+			delete(removeKeys, key)
+		}
+	}
 	lines := strings.Split(string(data), "\n")
-	kept := make([]string, 0, len(lines))
+	keptLines := make([]string, 0, len(lines))
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
@@ -1225,13 +1346,13 @@ func pruneCredentialKeys(path string, removed []config.Config) error {
 		if _, ok := removeKeys[key]; ok {
 			continue
 		}
-		kept = append(kept, line)
+		keptLines = append(keptLines, line)
 	}
-	output := strings.Join(kept, "\n")
+	output := strings.Join(keptLines, "\n")
 	if output != "" {
 		output += "\n"
 	}
-	return os.WriteFile(path, []byte(output), 0o600)
+	return writeFileAtomic(path, []byte(output), 0o600)
 }
 
 func writeInstallMeta(path string, root *config.RootConfig) error {
@@ -1337,6 +1458,23 @@ func systemctlState() string {
 		return "unknown"
 	}
 	return state
+}
+
+// waitForHealthz polls the configured health endpoint until it answers
+// 200 or the timeout elapses. When no health port is configured there is
+// nothing to probe and it reports success.
+func waitForHealthz(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		switch healthStatus() {
+		case "ok", "disabled":
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Second)
+	}
 }
 
 func healthStatus() string {
@@ -1582,6 +1720,12 @@ func runConfigInit(args []string) error {
 	if mode == "machine" && machineID <= 0 {
 		return errors.New("--machine-id is required for machine mode")
 	}
+	if token == "" {
+		// F-N-01-79: an env key would be generated and referenced by
+		// the config while no credential is ever written — fail fast
+		// instead of installing a binding that can never authenticate.
+		return errors.New("--token is required")
+	}
 
 	// Build the new instance.
 	inst := config.Config{
@@ -1679,6 +1823,10 @@ func runConfigInit(args []string) error {
 	replaced := false
 	for i, existing := range instances {
 		if existing.InstanceID == instanceID {
+			// F-N-01-77: the fresh instance only carries the flags
+			// passed this time; keep the stored cert/ws/nodes/runtime/
+			// standalone/kernel-custom fields it does not mention.
+			preserveInstanceFields(&inst, existing)
 			instances[i] = inst
 			replaced = true
 			break
@@ -1720,6 +1868,45 @@ func runConfigInit(args []string) error {
 	return nil
 }
 
+// preserveInstanceFields fills zero-valued fields of next from the
+// stored instance prev (F-N-01-77): re-binding an existing instance must
+// not reset configuration the operator did not pass this time.
+func preserveInstanceFields(next *config.Config, prev config.Config) {
+	if next.Cert.CertMode == "" && next.Cert.Domain == "" && next.Cert.CertFile == "" && next.Cert.KeyFile == "" && next.Cert.CertContent == "" && next.Cert.KeyContent == "" && !next.Cert.AutoTLS && len(next.Cert.DNSEnv) == 0 {
+		next.Cert = prev.Cert
+	}
+	if next.WS == (config.WSConfig{}) {
+		next.WS = prev.WS
+	}
+	if len(next.Nodes) == 0 {
+		next.Nodes = prev.Nodes
+	}
+	if next.Runtime == (config.RuntimeConfig{}) {
+		next.Runtime = prev.Runtime
+	}
+	if next.Standalone == nil {
+		next.Standalone = prev.Standalone
+	}
+	if next.Log3 == (config.Log3Config{}) {
+		next.Log3 = prev.Log3
+	}
+	if next.Kernel.CustomConfig == "" {
+		next.Kernel.CustomConfig = prev.Kernel.CustomConfig
+	}
+	if len(next.Kernel.CustomRoute) == 0 {
+		next.Kernel.CustomRoute = prev.Kernel.CustomRoute
+	}
+	if len(next.Kernel.CustomOutbound) == 0 {
+		next.Kernel.CustomOutbound = prev.Kernel.CustomOutbound
+	}
+	if next.Kernel.GeoDataDir == "" {
+		next.Kernel.GeoDataDir = prev.Kernel.GeoDataDir
+	}
+	if next.Machine != nil && prev.Machine != nil && next.Machine.DiagnosticsASNTable == "" {
+		next.Machine.DiagnosticsASNTable = prev.Machine.DiagnosticsASNTable
+	}
+}
+
 // mergeCredentials reads existing key=value credentials, adds/replaces
 // the given key, and writes the result preserving insertion order.
 func mergeCredentials(srcPath, dstPath, key, value string) error {
@@ -1750,7 +1937,7 @@ func mergeCredentials(srcPath, dstPath, key, value string) error {
 	for _, k := range order {
 		fmt.Fprintf(&buf, "%s=%s\n", k, entries[k])
 	}
-	return os.WriteFile(dstPath, []byte(buf.String()), 0o600)
+	return writeFileAtomic(dstPath, []byte(buf.String()), 0o600)
 }
 
 // writeInstallMetaVersioned writes install-meta.json with an explicit

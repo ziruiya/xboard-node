@@ -83,6 +83,7 @@ func TestRunConfigInitMissingFileCreatesConfig(t *testing.T) {
 		"--panel-url", "https://panel.example",
 		"--node-id", "7",
 		"--kernel", "singbox",
+		"--token", "tok-new",
 	}); err != nil {
 		t.Fatalf("runConfigInit on missing file: %v", err)
 	}
@@ -144,6 +145,7 @@ log3:
 		"--panel-url", "https://panel.example",
 		"--node-id", "7",
 		"--kernel", "singbox",
+		"--token", "tok-new",
 	}); err != nil {
 		t.Fatalf("runConfigInit: %v", err)
 	}

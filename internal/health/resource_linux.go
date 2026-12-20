@@ -80,11 +80,18 @@ func parseSNMP(content string) (retrans, listenDrops, udpErr *uint64) {
 		if len(head) < 2 {
 			continue
 		}
+		// Value rows repeat the section name followed by numbers; only
+		// treat a line as a header when its second field is a counter
+		// name, otherwise the value row would be re-parsed as a header
+		// and overwrite the result with nil.
+		if _, err := strconv.ParseUint(head[1], 10, 64); err == nil {
+			continue
+		}
 		vals := strings.Fields(lines[i+1])
 		get := func(name string) *uint64 {
 			for j, h := range head {
-				if h == name && j+1 < len(vals) {
-					if v, err := strconv.ParseUint(vals[j+1], 10, 64); err == nil {
+				if h == name && j < len(vals) {
+					if v, err := strconv.ParseUint(vals[j], 10, 64); err == nil {
 						return &v
 					}
 				}

@@ -52,10 +52,23 @@ func TestBuildConfig_OutboundPriority(t *testing.T) {
 	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
 	outbounds := cfg["outbounds"].([]M)
 
-	// Since we overrode both 'direct' and 'block', the result should contain
-	// exactly these two custom outbounds, without auto-generated defaults.
-	if len(outbounds) != 2 {
-		t.Errorf("outbounds: got %d, want 2", len(outbounds))
+	// We overrode both 'direct' and 'block', so no auto-generated
+	// defaults for those tags. F-N-14-19: the overriding 'block' is a
+	// dns outbound, not blackhole, so buildConfig must additionally
+	// emit the private-network guard blackhole under 'block-guard' —
+	// 3 outbounds total. (This expectation predates the fix and
+	// encoded the vulnerable two-outbound shape.)
+	if len(outbounds) != 3 {
+		t.Errorf("outbounds: got %d, want 3 (2 custom + block-guard)", len(outbounds))
+	}
+	foundGuard := false
+	for _, o := range outbounds {
+		if o["tag"] == "block-guard" && o["protocol"] == "blackhole" {
+			foundGuard = true
+		}
+	}
+	if !foundGuard {
+		t.Errorf("expected a blackhole outbound tagged 'block-guard'")
 	}
 
 	foundDirect := false

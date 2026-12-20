@@ -397,13 +397,16 @@ func (q *reportQueue) softLimit() int {
 // (see the reportQueue fields), so even when capacity is below the
 // node count the retained set rotates across windows and no fixed
 // node starves (LOG1-M-06-R2-R1).
-func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
-	size := estimateReportSize(r)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.ensureScheduleTablesLocked()
-	q.observeWindowLocked(r.Start)
-	if q.nodes != nil && q.nodes.Len() >= q.nodes.Capacity() {
+// trackNodeLocked records a reporting node in the nodes table (with
+// the same capacity/staleness pruning push applies) and registers its
+// stable position. It reports whether any entry was pruned.
+func (q *reportQueue) trackNodeLocked(node int, now time.Time) bool {
+	if q.nodes == nil {
+		q.registerNodeLocked(node)
+		return false
+	}
+	pruned := false
+	if q.nodes.Len() >= q.nodes.Capacity() {
 		oldest, oldestSeen := 0, time.Time{}
 		found := false
 		q.nodes.Range(func(id int, seen time.Time) bool {
@@ -414,11 +417,14 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 		})
 		if found {
 			q.nodes.Delete(oldest)
+			// F-N-05-12: this eviction previously did not set pruned,
+			// so the pos/order cleanup below never ran for it and
+			// stale positions accumulated.
+			pruned = true
 		}
 	}
-	q.nodes.Set(r.NodeID, now)
-	q.registerNodeLocked(r.NodeID)
-	pruned := false
+	q.nodes.Set(node, now)
+	q.registerNodeLocked(node)
 	var stale [maxTrackedNodes]int
 	staleCount := 0
 	q.nodes.Range(func(id int, seen time.Time) bool {
@@ -444,11 +450,9 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 		pruned = true
 	}
 	if pruned && !q.auxCovered {
-		// The position table still owns the stable order. Close each
-		// deleted position in place until the auxiliary slices fit.
-		q.pos.Range(func(node, position int) bool {
-			if _, ok := q.nodes.Get(node); !ok {
-				q.pos.Delete(node)
+		q.pos.Range(func(n, position int) bool {
+			if _, ok := q.nodes.Get(n); !ok {
+				q.pos.Delete(n)
 				q.pos.Range(func(other, index int) bool {
 					if index > position {
 						q.pos.Set(other, index-1)
@@ -459,6 +463,16 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 			return true
 		})
 	}
+	return pruned
+}
+
+func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
+	size := estimateReportSize(r)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.ensureScheduleTablesLocked()
+	q.observeWindowLocked(r.Start)
+	pruned := q.trackNodeLocked(r.NodeID, now)
 	if pruned && q.auxCovered {
 		kept := q.order[:0]
 		for _, id := range q.order {
@@ -638,11 +652,11 @@ func (q *reportQueue) pop() (Report, bool) {
 
 // enqueueForensic admits to the independent forensic queue and accounts
 // rejected or evicted shards only on the forensic loss counter.
-func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop func()) {
+func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop func()) bool {
 	handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicMarshalBufferCharge)
 	if !ok {
 		onDrop()
-		return
+		return false
 	}
 
 	body, err := json.Marshal(r)
@@ -650,12 +664,12 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	defer agentForensicBudget.releaseHandle(handle)
 	if err != nil {
 		onDrop()
-		return
+		return false
 	}
 	size := len(body)
 	if size > ForensicShardMaxBytes {
 		onDrop()
-		return
+		return false
 	}
 	budgetBytes := int(unsafe.Sizeof(ForensicReport{})) +
 		len(r.Rows)*int(unsafe.Sizeof(ForensicRow{}))
@@ -663,9 +677,17 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	defer q.mu.Unlock()
 	if !q.ensureForensicCoverage() {
 		onDrop()
-		return
+		return false
 	}
 	q.observeWindowLocked(r.Start)
+	// F-N-05-21: record the node in the nodes table so softLimit
+	// scales with the forensic node count — but do NOT prune here:
+	// pruning requires the order-rebuild cleanup that only push
+	// performs; pruning from this path corrupted the scheduling
+	// tables and dropped queued reports.
+	if q.nodes != nil {
+		q.nodes.Set(r.NodeID, now)
+	}
 	q.registerNodeLocked(r.NodeID)
 	growing := false
 	nextCap := cap(q.items)
@@ -687,7 +709,7 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		newHandle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, newCharge)
 		if !ok {
 			onDrop()
-			return
+			return false
 		}
 		q.forensicItemsTemporaryCharge = oldCharge + newCharge
 		q.forensicItemsTemporaryHandle = newHandle
@@ -706,7 +728,7 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	budgetHandle, ok := agentForensicBudget.reserveHandle(forensicQueueClass, budgetBytes)
 	if !ok {
 		onDrop()
-		return
+		return false
 	}
 	agentForensicBudget.commitHandle(budgetHandle)
 	if len(q.items) == cap(q.items) && cap(q.items) >= q.maxReports && q.maxReports > 0 {
@@ -715,7 +737,7 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 			// The candidate itself is the fair victim: reject it.
 			agentForensicBudget.releaseHandle(budgetHandle)
 			onDrop()
-			return
+			return false
 		}
 		q.bytes -= q.items[idx].size
 		agentForensicBudget.releaseHandle(q.items[idx].budgetHandle)
@@ -737,6 +759,12 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 		q.removeAt(idx)
 		onDrop()
 	}
+	// The candidate was admitted; fair trimming above may already
+	// have evicted it again, but that is normal queue accounting
+	// (counted via onDrop), not a rejection. Only the pre-admission
+	// failures above return false, so callers can distinguish a real
+	// budget rejection from trimming.
+	return true
 }
 
 // evictIndexForensicLocked chooses the largest node backlog, then the oldest
@@ -1581,14 +1609,28 @@ var forensicOwnerRegistry = struct {
 	owners map[string]*Channel
 }{owners: make(map[string]*Channel)}
 
+// forensicOwnerKey canonicalises the state-file path so two spellings
+// of one file (symlinked directories in particular) share one owner
+// slot (F-N-05-45).
+func forensicOwnerKey(path string) string {
+	key, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	if resolved, err := filepath.EvalSymlinks(key); err == nil {
+		return resolved
+	}
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(key)); err == nil {
+		return filepath.Join(resolvedDir, filepath.Base(key))
+	}
+	return key
+}
+
 func claimForensicOwner(c *Channel) bool {
 	if c.forensicState == "" {
 		return true // no file identity (embedded/test channels)
 	}
-	key, err := filepath.Abs(c.forensicState)
-	if err != nil {
-		key = c.forensicState
-	}
+	key := forensicOwnerKey(c.forensicState)
 	forensicOwnerRegistry.Lock()
 	defer forensicOwnerRegistry.Unlock()
 	if existing, ok := forensicOwnerRegistry.owners[key]; ok && existing != c {
@@ -1602,10 +1644,7 @@ func releaseForensicOwner(c *Channel) {
 	if c.forensicState == "" {
 		return
 	}
-	key, err := filepath.Abs(c.forensicState)
-	if err != nil {
-		key = c.forensicState
-	}
+	key := forensicOwnerKey(c.forensicState)
 	forensicOwnerRegistry.Lock()
 	defer forensicOwnerRegistry.Unlock()
 	if forensicOwnerRegistry.owners[key] == c {
@@ -1803,6 +1842,19 @@ func (c *Channel) drop() {
 }
 
 func (c *Channel) enqueue(r Report) {
+	// F-N-05-51: once the channel is draining/stopped there is no
+	// sender left; queueing anyway stranded the report uncounted.
+	// Only the terminal stopped states refuse: draining/persisting
+	// still have an active sender draining the queue, and a degraded
+	// (forensic-disabled) channel must keep queueing M1 reports.
+	switch c.currentSubsystemState() {
+	case SubsystemStopped, SubsystemStoppedUnclean:
+		// Refuse without queueing and without touching the drop
+		// counters: late calls after stop are contractually inert
+		// (LIFE_L8), but the report must not be stranded in a queue
+		// that no sender will ever drain.
+		return
+	}
 	if len(r.Users) > 5000 {
 		c.drop()
 		return
@@ -1835,7 +1887,12 @@ func (c *Channel) enqueueForensic(r ForensicReport) forensicForensicCallStatus {
 	if c.forensicQueue == nil {
 		c.forensicQueue = newReportQueue()
 	}
-	c.forensicQueue.enqueueForensic(r, time.Now(), c.recordForensicDrop)
+	if !c.forensicQueue.enqueueForensic(r, time.Now(), c.recordForensicDrop) {
+		// F-N-05-52: the queue rejected the report (budget/coverage);
+		// the caller must learn that instead of an unconditional
+		// ForensicAccepted.
+		return ForensicRejectedBudget
+	}
 	c.evictForensicForM1(0, 0)
 	return ForensicAccepted
 }

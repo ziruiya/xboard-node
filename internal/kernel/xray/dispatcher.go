@@ -81,6 +81,11 @@ type LimitDispatcher struct {
 	unlimitedIPs sync.Map // email → *ipCounter
 
 	connCount atomic.Int64 // total active connections tracked by dispatcher
+
+	// gen identifies the current connection generation. ResetConns
+	// bumps it; onClose callbacks captured under an older generation
+	// must not decrement the new generation's counters (F-N-14-60).
+	gen atomic.Uint64
 }
 
 // ipCounter tracks IPs for unlimited users without any lock.
@@ -110,7 +115,7 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 
 	link, err := d.innerDisp.Dispatch(ctx, dest)
 	if err != nil {
-		if email != "" && isTCP {
+		if email != "" {
 			d.delConn(email, sourceIP)
 		}
 		return nil, err
@@ -131,7 +136,18 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 	if email != "" {
 		d.trackLink(link, email, sourceIP, isTCP)
 	}
-	return d.innerDisp.DispatchLink(ctx, dest, link)
+	if err := d.innerDisp.DispatchLink(ctx, dest, link); err != nil {
+		// F-N-14-53: identifyAndCheck/trackLink already registered the
+		// device and connection counts; Dispatch (above) rolls them
+		// back on error but DispatchLink previously leaked them when
+		// the link's writer was never closed.
+		if email != "" {
+			d.delConn(email, sourceIP)
+			d.connCount.Add(-1)
+		}
+		return err
+	}
+	return nil
 }
 
 // identifyAndCheck extracts user identity from the session context, enforces
@@ -158,11 +174,17 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 // the dispatcher to release device-limit state when the link closes.
 func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) {
 	d.connCount.Add(1)
+	gen := d.gen.Load()
 
 	onClose := func() {
-		if isTCP {
-			d.delConn(email, sourceIP)
+		if d.gen.Load() != gen {
+			// F-N-14-60: this connection belonged to a generation that
+			// ResetConns already zeroed; a late close must not drive
+			// the new generation's counters negative or delete its
+			// fresh per-IP entries.
+			return
 		}
+		d.delConn(email, sourceIP)
 		d.connCount.Add(-1)
 	}
 
@@ -205,12 +227,65 @@ func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, 
 		limitCopy[k] = v
 	}
 	d.mu.Lock()
+	oldLimits := d.deviceLimits
 	d.emailToUID = uidCopy
 	d.deviceLimits = limitCopy
+	// F-N-14-58: migrate live connection state when a user's class
+	// changes. Previously a user who gained a limit kept their live
+	// connections in unlimitedIPs (invisible to the limit check), and
+	// a user who lost a limit kept theirs in limitedIPs (invisible to
+	// GetConnectionState's unlimited reporting and to delConn's
+	// unlimited-first path).
+	for email, ips := range d.limitedIPs {
+		if _, stillLimited := limitCopy[email]; stillLimited {
+			continue
+		}
+		if _, wasLimited := oldLimits[email]; !wasLimited {
+			continue
+		}
+		ic := &ipCounter{}
+		for ip, n := range ips {
+			cnt := &atomic.Int64{}
+			cnt.Store(int64(n))
+			ic.ips.Store(ip, cnt)
+		}
+		d.unlimitedIPs.Store(email, ic)
+		delete(d.limitedIPs, email)
+	}
 	d.mu.Unlock()
+	d.unlimitedIPs.Range(func(key, value interface{}) bool {
+		email, _ := key.(string)
+		if _, limited := limitCopy[email]; !limited {
+			return true
+		}
+		if _, wasLimited := oldLimits[email]; wasLimited {
+			return true
+		}
+		ic, _ := value.(*ipCounter)
+		if ic == nil {
+			return true
+		}
+		d.mu.Lock()
+		m := make(map[string]int)
+		ic.ips.Range(func(k, v interface{}) bool {
+			if cnt, ok := v.(*atomic.Int64); ok {
+				if n := int(cnt.Load()); n > 0 {
+					m[k.(string)] = n
+				}
+			}
+			return true
+		})
+		if len(m) > 0 {
+			d.limitedIPs[email] = m
+		}
+		d.mu.Unlock()
+		d.unlimitedIPs.Delete(email)
+		return true
+	})
 }
 
 func (d *LimitDispatcher) ResetConns() {
+	d.gen.Add(1)
 	d.mu.Lock()
 	d.limitedIPs = make(map[string]map[string]int)
 	d.mu.Unlock()
@@ -292,6 +367,10 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 
 // checkDeviceLimit enforces per-user device limits.
 // Fast path: unlimited users use lock-free sync.Map.
+// Slow path: limited users are decided entirely under the write lock so
+// the limit and the IP set are always read from the same snapshot
+// (F-N-14-62/64). TCP and UDP sessions both count as devices
+// (F-N-14-65).
 // Slow path: limited users use RWMutex with deterministic IP ordering.
 //
 // FIX-N4 (F-N-14-61/63/89/90): the limited path previously dropped the
@@ -308,32 +387,29 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 	d.mu.RUnlock()
 
 	if !hasLimit || limit <= 0 {
-		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			ic := v.(*ipCounter)
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
-			rv.(*atomic.Int64).Add(1)
-		}
+		v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+		ic := v.(*ipCounter)
+		rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
+		rv.(*atomic.Int64).Add(1)
 		return false
 	}
 
-	// Limited user: hold the write lock for the entire
-	// read-check-increment sequence so no concurrent delConn /
-	// checkDeviceLimit can mutate the maps in between.
+	// Slow path: one write lock for the whole decision.
 	d.mu.Lock()
+
 	// Re-read the limit under the write lock: UpdateLimits may have
-	// changed it since the unlocked peek above.
+	// changed it since the optimistic read above.
 	limit, hasLimit = d.deviceLimits[email]
 	if !hasLimit || limit <= 0 {
 		d.mu.Unlock()
-		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			ic := v.(*ipCounter)
-			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
-			rv.(*atomic.Int64).Add(1)
-		}
+		// Became unlimited in the meantime — count on the fast table.
+		v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+		ic := v.(*ipCounter)
+		rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
+		rv.(*atomic.Int64).Add(1)
 		return false
 	}
+
 	if d.limitedIPs == nil {
 		d.limitedIPs = make(map[string]map[string]int)
 	}
@@ -344,17 +420,13 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 	}
 
 	if ips[sourceIP] > 0 {
-		if isTCP {
-			ips[sourceIP]++
-		}
+		ips[sourceIP]++
 		d.mu.Unlock()
 		return false
 	}
 
 	if len(ips) < limit {
-		if isTCP {
-			ips[sourceIP]++
-		}
+		ips[sourceIP]++
 		d.mu.Unlock()
 		return false
 	}
@@ -369,9 +441,7 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 
 	for i := 0; i < limit && i < len(ipList); i++ {
 		if ipList[i] == sourceIP {
-			if isTCP {
-				ips[sourceIP]++
-			}
+			ips[sourceIP]++
 			d.mu.Unlock()
 			return false
 		}
@@ -390,8 +460,13 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 			if counter.Add(-1) <= 0 {
 				ic.ips.Delete(sourceIP)
 			}
+			return
 		}
-		return
+		// F-N-14-69: the email has an unlimited entry but this IP is
+		// not in it — the connection may live in limitedIPs (the two
+		// tables can coexist across an UpdateLimits transition).
+		// Previously this returned unconditionally and leaked the
+		// limited entry forever.
 	}
 
 	// Limited user — use write lock.

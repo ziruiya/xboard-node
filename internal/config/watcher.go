@@ -22,6 +22,9 @@ type Watcher struct {
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	stopped  atomic.Bool
+	// reloadMu serialises reloads (F-N-03-59) and lets Stop wait for an
+	// in-flight reload to finish before returning (F-N-03-62).
+	reloadMu sync.Mutex
 }
 
 // WatchConfig watches path; invalid reloads are logged and ignored.
@@ -131,6 +134,8 @@ func (w *Watcher) loop(ctx context.Context) {
 }
 
 func (w *Watcher) reload() {
+	w.reloadMu.Lock()
+	defer w.reloadMu.Unlock()
 	if w.stopped.Load() {
 		return
 	}
@@ -163,4 +168,8 @@ func (w *Watcher) reload() {
 func (w *Watcher) Stop() {
 	w.stopped.Store(true)
 	w.stopOnce.Do(func() { close(w.stopCh) })
+	// F-N-03-62: do not return while a reload is still executing —
+	// its callback would fire after the owner has torn down.
+	w.reloadMu.Lock()
+	w.reloadMu.Unlock()
 }

@@ -273,6 +273,13 @@ func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, re
 	if firstMsg.Event == "error" {
 		return fmt.Errorf("panel rejected websocket authentication")
 	}
+	// F-N-21-4: only an explicit auth.success establishes the session.
+	// Any other first frame (data event, ping, ...) means the peer did
+	// not authenticate this connection — refuse it instead of treating
+	// the frame as a live session message.
+	if firstMsg.Event != "auth.success" {
+		return fmt.Errorf("panel did not confirm websocket authentication (first event %q)", firstMsg.Event)
+	}
 	refreshRead := func() error { return conn.SetReadDeadline(time.Now().Add(readTimeout)) }
 	if err := refreshRead(); err != nil {
 		return err
@@ -290,9 +297,6 @@ func (w *WSClient) serveConnection(ctx context.Context, conn *websocket.Conn, re
 	w.sessionMu.Unlock()
 	w.notifyStatus(true)
 	w.handleMessage(firstMsg)
-	if firstMsg.Event == "ping" {
-		w.enqueue(wsMessage{Event: "pong"})
-	}
 
 	errCh := make(chan error, 1)
 	done := make(chan struct{})

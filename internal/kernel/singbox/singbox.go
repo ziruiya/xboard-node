@@ -48,9 +48,15 @@ type SingBox struct {
 	cfg         config.KernelConfig
 	outbounds   []byte // serialized outbound configuration of the running instance
 	routes      []byte
-	lastGenHash string // canonical hash of the generated config (see canonical.go)
-	reloadNoOps uint64 // Reload calls skipped as effective no-ops (under s.mu)
-	cachePath   string
+	// Serialized dns/endpoints/experimental sections of the running
+	// instance (F-N-13-30): Reload compares them so changes there take
+	// the full-replace path instead of being silently dropped.
+	dnsJSON          []byte
+	endpointsJSON    []byte
+	experimentalJSON []byte
+	lastGenHash      string // canonical hash of the generated config (see canonical.go)
+	reloadNoOps      uint64 // Reload calls skipped as effective no-ops (under s.mu)
+	cachePath        string
 
 	platform adapter.PlatformInterface
 
@@ -244,6 +250,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	s.box = instance
 	s.outbounds = outbounds
 	s.routes = routes
+	s.dnsJSON, _ = json.Marshal(cfgMap["dns"])
+	s.endpointsJSON, _ = json.Marshal(cfgMap["endpoints"])
+	s.experimentalJSON, _ = json.Marshal(cfgMap["experimental"])
 	// M-04/M-04-R1: an unavailable hash is never recorded as the applied
 	// fingerprint, and a successful apply whose hash is unavailable
 	// CLEARS the previous fingerprint — otherwise returning to an older
@@ -366,9 +375,16 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("marshal routes: %w", err)
 	}
 	routingChanged := !bytes.Equal(s.routes, routes)
-	if routingChanged || !bytes.Equal(s.outbounds, outbounds) {
+	dnsJSON, _ := json.Marshal(cfgMap["dns"])
+	endpointsJSON, _ := json.Marshal(cfgMap["endpoints"])
+	experimentalJSON, _ := json.Marshal(cfgMap["experimental"])
+	// F-N-13-30: dns/endpoints/experimental cannot be applied by the
+	// inbound hot-swap path; previously a change confined to those
+	// sections was noted as applied and then skipped forever.
+	auxChanged := !bytes.Equal(s.dnsJSON, dnsJSON) || !bytes.Equal(s.endpointsJSON, endpointsJSON) || !bytes.Equal(s.experimentalJSON, experimentalJSON)
+	if routingChanged || auxChanged || !bytes.Equal(s.outbounds, outbounds) {
 		if err := s.startLocked(nodeConfig, users, tls, cfgMap); err != nil {
-			if routingChanged {
+			if routingChanged || auxChanged {
 				return fmt.Errorf("reload sing-box routing: %w: %w", err, kernel.ErrReloadKeepsRunning)
 			}
 			return err
@@ -489,7 +505,32 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		_ = im.Remove(tag) // ignore error when tag doesn't exist yet
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
 		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
-			return fmt.Errorf("recreate inbound %s: %w", tag, err)
+			// F-N-13-34: the old inbound is already removed at this
+			// point; a bare error return leaves the node with no
+			// listener at all. Rebuild the whole instance from the
+			// still-current (previous) spec so the old inbound comes
+			// back, then report the original failure.
+			if rerr := s.startLocked(s.nodeConfig, s.users, s.tls, buildConfig(s.cfg, s.nodeConfig, s.users, s.tls, s.log3Enabled)); rerr != nil {
+				return fmt.Errorf("recreate inbound %s: %w (restore of previous instance also failed: %v)", tag, err, rerr)
+			}
+			return fmt.Errorf("recreate inbound %s: %w (previous instance restored)", tag, err)
+		}
+	}
+
+	// F-N-13-33: an inbound whose tag disappeared from the new config
+	// (protocol changed: tag is "<protocol>-in") was never removed and
+	// kept listening with the old user set. Remove it explicitly.
+	if s.nodeConfig != nil && s.nodeConfig.Protocol != nodeConfig.Protocol {
+		oldTag := s.nodeConfig.Protocol + "-in"
+		stillWanted := false
+		for _, inb := range opts.Inbounds {
+			if inb.Tag == oldTag {
+				stillWanted = true
+				break
+			}
+		}
+		if !stillWanted {
+			_ = im.Remove(oldTag)
 		}
 	}
 
@@ -770,63 +811,94 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		tag := inb.Tag
 		if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
 			var err error
+			matched := false
 			switch v := existing.(type) {
 			case adapter.UpdatableInbound[option.VMessUser]:
 				if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				}
 			case adapter.UpdatableInbound[option.VLESSUser]:
 				if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				}
 			case adapter.UpdatableInbound[option.TrojanUser]:
 				if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				}
 			case adapter.UpdatableInbound[option.Hysteria2User]:
 				if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				}
 			case adapter.UpdatableShadowsocksInbound:
 				if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
+					matched = true
 					err = v.UpdateUsersByOptions(opts.Users)
 				}
 			case adapter.UpdatableInbound[option.TUICUser]:
 				if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				}
 			case adapter.UpdatableInbound[option.AnyTLSUser]:
 				if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				}
 			case adapter.UpdatableInbound[option.MieruUser]:
 				if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				}
 			case adapter.UpdatableInbound[auth.User]:
 				switch opts := inb.Options.(type) {
 				case *option.NaiveInboundOptions:
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				case *option.SocksInboundOptions:
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				case *option.HTTPMixedInboundOptions:
+					matched = true
 					err = v.UpdateUsers(opts.Users)
 				}
 			}
-			if err == nil {
+			if err == nil && matched {
 				continue
 			}
-			nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
+			if err == nil {
+				// F-N-13-38: no updatable case matched this inbound
+				// type (or its options assertion failed) — that was
+				// previously treated as success and the user change
+				// silently never applied. Fall through to recreate.
+				nlog.Core().Warn("no updatable handler for inbound type, recreating inbound", "tag", tag, "type", inb.Type)
+			} else {
+				nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
+			}
 		}
 
 		_ = im.Remove(tag)
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
 		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
-			return fmt.Errorf("recreate inbound %s: %w", tag, err)
+			// F-N-13-34: old inbound already removed — rebuild the
+			// whole instance from the previous spec so a listener
+			// comes back instead of none.
+			if rerr := s.startLocked(s.nodeConfig, s.users, s.tls, buildConfig(s.cfg, s.nodeConfig, s.users, s.tls, s.log3Enabled)); rerr != nil {
+				return fmt.Errorf("recreate inbound %s: %w (restore of previous instance also failed: %v)", tag, err, rerr)
+			}
+			return fmt.Errorf("recreate inbound %s: %w (previous instance restored)", tag, err)
 		}
 	}
 
 	s.updateTrackerUsersLocked(users)
+
+	// F-N-13-31: record the config this hot-swap actually applied, or
+	// a later Reload compares against a stale hash and can skip a
+	// config that was never applied (or re-apply one that was).
+	s.noteAppliedGenHash(canonicalGeneratedHash(cfgMap))
 
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
 	return nil

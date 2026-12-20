@@ -400,6 +400,13 @@ func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, er
 	}
 	n, writeErr := f.Write(hash[:])
 	closeErr := f.Close()
+	if writeErr != nil || n != len(hash) {
+		// F-N-17-15: a partial append leaves the file at a size that is
+		// not a multiple of foldedHashSize, which makes every later
+		// call fail the size check at the top of this function. Roll
+		// the file back to its pre-append size so the log stays valid.
+		_ = os.Truncate(path, size)
+	}
 	if n > 0 {
 		if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() {
 			r.currentBytes += info.Size() - size
@@ -1946,7 +1953,10 @@ func (a *Aggregator) Flush() error {
 		}
 	}
 	a.mu.Lock()
-	if swapTime.After(a.sealedThrough) {
+	// F-N-17-61: when recording folded hashes failed during this
+	// window (recordErr), some keys were not persisted — advancing
+	// sealedThrough would falsely certify the window as complete.
+	if recordErr == nil && swapTime.After(a.sealedThrough) {
 		a.sealedThrough = swapTime
 	}
 	a.mu.Unlock()
