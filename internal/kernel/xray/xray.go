@@ -453,15 +453,38 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	}
 	x.mu.Unlock()
 
+	return x.applyRemoveUsersUM(um, users, kept)
+}
+
+// applyRemoveUsersUM drives the running kernel to remove users through
+// the UserManager seam.
+//
+// FIX-N4 (F-N-15-5): the previous implementation logged a failed
+// RemoveUser at Debug, continued, then unconditionally advanced the
+// snapshot to kept and returned nil — a user whose credential was
+// still live in the kernel disappeared from bookkeeping. Here any
+// removal failure is collected and returned as an error, and the
+// snapshot (x.users) plus dispatcher/bandwidth limits are NOT
+// advanced: the failed user stays in the effective (snapshot) set so
+// bookkeeping keeps matching the credential that may still
+// authenticate, and the caller can fall back to a full rebuild, which
+// converges kernel and snapshot together (same口径 as UpdateUsers /
+// applyAddUsersUM under NODE-013).
+func (x *Xray) applyRemoveUsersUM(um xrayProxy.UserManager, users, kept []model.UserSpec) (int, error) {
 	ctx := context.Background()
 	actualRemoved := 0
+	var opErrs []error
 	for _, u := range users {
 		email := userEmail(u.ID)
 		if err := um.RemoveUser(ctx, email); err != nil {
-			nlog.Core().Debug("xray: RemoveUser skipped", "user", u.ID, "error", err)
+			nlog.Core().Warn("xray: RemoveUser failed in RemoveUsers", "user", u.ID, "error", err)
+			opErrs = append(opErrs, fmt.Errorf("remove user %d: %w", u.ID, err))
 			continue
 		}
 		actualRemoved++
+	}
+	if len(opErrs) > 0 {
+		return 0, fmt.Errorf("xray: remove users incomplete: %w", errors.Join(opErrs...))
 	}
 
 	x.mu.Lock()

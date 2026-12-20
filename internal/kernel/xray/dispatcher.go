@@ -193,11 +193,21 @@ func (d *LimitDispatcher) Close() error {
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 
 func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
+	// Copy caller-owned maps: retaining the caller's references would let
+	// later caller-side mutation race with dispatcher reads under mu
+	// (FIX-N4, F-N-14-61/89 family).
+	uidCopy := make(map[string]int, len(emailToUID))
+	for k, v := range emailToUID {
+		uidCopy[k] = v
+	}
+	limitCopy := make(map[string]int, len(deviceLimits))
+	for k, v := range deviceLimits {
+		limitCopy[k] = v
+	}
 	d.mu.Lock()
-	d.emailToUID = emailToUID
-	d.deviceLimits = deviceLimits
+	d.emailToUID = uidCopy
+	d.deviceLimits = limitCopy
 	d.mu.Unlock()
-
 }
 
 func (d *LimitDispatcher) ResetConns() {
@@ -217,9 +227,23 @@ func (d *LimitDispatcher) ResetConns() {
 // GetConnectionState returns dispatcher-tracked alive IPs and connection count.
 // Traffic bytes are intentionally left to xray's built-in stats pipeline.
 func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool, connCount int) {
+	// FIX-N4 (F-N-14-61/89): deep-copy both maps while holding RLock.
+	// Copying only the map references and iterating after RUnlock raced
+	// with checkDeviceLimit/delConn writes under Lock and could panic
+	// with "concurrent map iteration and map write".
 	d.mu.RLock()
-	emailToUID := d.emailToUID
-	limitedIPs := d.limitedIPs
+	emailToUID := make(map[string]int, len(d.emailToUID))
+	for k, v := range d.emailToUID {
+		emailToUID[k] = v
+	}
+	limitedIPs := make(map[string]map[string]int, len(d.limitedIPs))
+	for email, ips := range d.limitedIPs {
+		cp := make(map[string]int, len(ips))
+		for ip, n := range ips {
+			cp[ip] = n
+		}
+		limitedIPs[email] = cp
+	}
 	d.mu.RUnlock()
 
 	aliveIPs = make(map[int]map[string]bool)
@@ -269,57 +293,51 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 // checkDeviceLimit enforces per-user device limits.
 // Fast path: unlimited users use lock-free sync.Map.
 // Slow path: limited users use RWMutex with deterministic IP ordering.
+//
+// FIX-N4 (F-N-14-61/63/89/90): the limited path previously dropped the
+// read lock and re-acquired the write lock before incrementing
+// d.limitedIPs[email][sourceIP]. In that window delConn could delete
+// the per-email map (last connection closing), so the increment hit a
+// nil map and panicked; the re-check branches could likewise act on a
+// stale limit / stale device count. The whole check-and-increment for
+// limited users now runs under a single write lock, with the limit
+// re-read under that lock. Admission semantics are unchanged.
 func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
 	d.mu.RLock()
 	limit, hasLimit := d.deviceLimits[email]
 	d.mu.RUnlock()
 
-	// Fast path: no device limit — use lock-free sync.Map.
 	if !hasLimit || limit <= 0 {
 		if isTCP {
 			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
 			ic := v.(*ipCounter)
-
-			// Increment IP refcount atomically.
 			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
 			rv.(*atomic.Int64).Add(1)
 		}
 		return false
 	}
 
-	// Slow path: user has device limit — need deterministic ordering.
-	d.mu.RLock()
-	ips := d.limitedIPs[email]
-	if ips != nil && ips[sourceIP] > 0 {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-
-	if ips != nil && len(ips) < limit {
-		d.mu.RUnlock()
-		if isTCP {
-			d.mu.Lock()
-			if d.limitedIPs[email] == nil {
-				d.limitedIPs[email] = make(map[string]int)
-			}
-			d.limitedIPs[email][sourceIP]++
-			d.mu.Unlock()
-		}
-		return false
-	}
-	d.mu.RUnlock()
-
-	// Over limit — need write lock for deterministic check.
+	// Limited user: hold the write lock for the entire
+	// read-check-increment sequence so no concurrent delConn /
+	// checkDeviceLimit can mutate the maps in between.
 	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	// Re-check under write lock.
-	ips = d.limitedIPs[email]
+	// Re-read the limit under the write lock: UpdateLimits may have
+	// changed it since the unlocked peek above.
+	limit, hasLimit = d.deviceLimits[email]
+	if !hasLimit || limit <= 0 {
+		d.mu.Unlock()
+		if isTCP {
+			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+			ic := v.(*ipCounter)
+			rv, _ := ic.ips.LoadOrStore(sourceIP, &atomic.Int64{})
+			rv.(*atomic.Int64).Add(1)
+		}
+		return false
+	}
+	if d.limitedIPs == nil {
+		d.limitedIPs = make(map[string]map[string]int)
+	}
+	ips := d.limitedIPs[email]
 	if ips == nil {
 		ips = make(map[string]int)
 		d.limitedIPs[email] = ips
@@ -329,6 +347,7 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 		if isTCP {
 			ips[sourceIP]++
 		}
+		d.mu.Unlock()
 		return false
 	}
 
@@ -336,6 +355,7 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 		if isTCP {
 			ips[sourceIP]++
 		}
+		d.mu.Unlock()
 		return false
 	}
 
@@ -352,9 +372,11 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 			if isTCP {
 				ips[sourceIP]++
 			}
+			d.mu.Unlock()
 			return false
 		}
 	}
+	d.mu.Unlock()
 	return true
 }
 
