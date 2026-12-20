@@ -12,7 +12,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
-const ingestPath = "/api/v2/diagnostics/autoheal/ingest"
+const ingestPath = "/api/v2/diagnostics/health/ingest"
 
 // Channel posts health payloads to the panel every interval.
 // Fail-safe by design: send errors are logged and dropped; Run never

@@ -49,13 +49,13 @@ func TestJointRingAndFreezeFlow(t *testing.T) {
 	var acked int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
-		case "/api/v2/diagnostics/destlog/commands":
+		case "/api/v2/diagnostics/dest/commands":
 			if uploads == 0 {
 				_ = json.NewEncoder(w).Encode(log3pkg.FreezePoll{})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(log3pkg.FreezePoll{Commands: []log3pkg.FreezeCommand{{CommandID: 1, UserIDs: []int{101}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
-		case "/api/v2/diagnostics/destlog/slices":
+		case "/api/v2/diagnostics/dest/slices":
 			uploads++
 			var payload struct {
 				SHA256 string        `json:"sha256"`

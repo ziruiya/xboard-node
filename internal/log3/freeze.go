@@ -227,7 +227,7 @@ func (c *FreezeClient) PollOnce(ctx context.Context) error {
 	}
 	defer c.polling.Store(false)
 	var pol FreezePoll
-	status, err := c.do(ctx, http.MethodGet, "/api/v2/diagnostics/destlog/commands", nil, &pol)
+	status, err := c.do(ctx, http.MethodGet, "/api/v2/diagnostics/dest/commands", nil, &pol)
 	if err != nil {
 		return fmt.Errorf("poll status %d: %w", status, err)
 	}
@@ -306,7 +306,7 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	var finalErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		reply = SliceReply{}
-		status, err := c.doRaw(ctx, http.MethodPost, "/api/v2/diagnostics/destlog/slices", payloadBytes, true, &reply)
+		status, err := c.doRaw(ctx, http.MethodPost, "/api/v2/diagnostics/dest/slices", payloadBytes, true, &reply)
 		if err == nil && status >= 200 && status < 300 && reply.ExistingSlice && reply.SliceID != 0 && reply.HashOK {
 			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
 		}
@@ -336,7 +336,7 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 }
 
 func (c *FreezeClient) ack(ctx context.Context, cmd FreezeCommand, payload interface{}) error {
-	path := fmt.Sprintf("/api/v2/diagnostics/destlog/commands/%d/ack", cmd.CommandID)
+	path := fmt.Sprintf("/api/v2/diagnostics/dest/commands/%d/ack", cmd.CommandID)
 	status, err := c.do(ctx, http.MethodPost, path, payload, nil)
 	if err != nil {
 		nlog.Core().Warn("destlog ack failed", "command_id", cmd.CommandID, "status", status, "err", err)

@@ -134,6 +134,11 @@ func newFakePanel() *fakePanel {
 }
 
 func (p *fakePanel) handler(w http.ResponseWriter, req *http.Request) {
+	// FP-N-14 (R-3): browse batches must go to the renamed neutral path.
+	if req.URL.Path != "/api/v2/diagnostics/browse/batches" {
+		http.Error(w, "unexpected path "+req.URL.Path, http.StatusNotFound)
+		return
+	}
 	var payload browseBatchPayload
 	if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)

@@ -238,7 +238,7 @@ func (c *BrowseClient) post(ctx context.Context, payload browseBatchPayload) (br
 		return ack, 0, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.baseURL+"/api/v2/diagnostics/browse-log/batches", bytes.NewReader(body))
+		c.baseURL+"/api/v2/diagnostics/browse/batches", bytes.NewReader(body))
 	if err != nil {
 		return ack, 0, err
 	}

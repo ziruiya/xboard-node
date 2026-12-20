@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	ingestPath                = "/api/v2/diagnostics/log1/ingest"
+	ingestPath                = "/api/v2/diagnostics/logs/ingest"
 	maxBody                   = 4 << 20
 	maxCounter                = (1 << 53) - 1
 	defaultForensicExitBudget = 2 * time.Second

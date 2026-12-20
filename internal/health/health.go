@@ -77,7 +77,7 @@ type NodeReport struct {
 	ConfigDriftReason string         `json:"config_drift_reason,omitempty"`
 }
 
-// Payload is the ingest body for /api/v2/diagnostics/autoheal/ingest.
+// Payload is the ingest body for /api/v2/diagnostics/health/ingest.
 type Payload struct {
 	MachineID int          `json:"machine_id"`
 	Token     string       `json:"token"`
