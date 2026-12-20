@@ -131,6 +131,14 @@ func (m *Manager) loadPersistedPEM() bool {
 		nlog.Core().Warn("cert: persisted cert invalid, will regenerate", "error", err)
 		return false
 	}
+	// validateKeyPair only proves cert and key match; it never looks at the
+	// validity window, so an expired persisted cert would be reloaded forever
+	// and never re-issued. Reject expired / near-expiry material here so the
+	// caller (startSelfSigned) falls through to its generate + persist path.
+	if err := validatePersistedCertLifetime(certPEM, time.Now()); err != nil {
+		nlog.Core().Warn("cert: persisted cert expired or nearing expiry, will regenerate", "error", err)
+		return false
+	}
 	// Store in memory only (don't re-persist what we just read).
 	m.mat.Store(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
 	nlog.Core().Info("cert: loaded persisted certificate from disk", "dir", dir)
@@ -573,6 +581,41 @@ func (m *Manager) buildACMEIssuer(dnsSolver *certmagic.DNS01Solver) certmagic.AC
 		issuer.DisableTLSALPNChallenge = true
 	}
 	return issuer
+}
+
+// persistedCertRenewalWindow is the remaining-validity threshold below
+// which a persisted certificate is treated as unloadable and re-issued on
+// startup instead of loaded.
+//
+// Why 30 days: the persisted (self-signed / panel-content fallback) path has
+// no background renewal timer — the lifetime is only re-checked when the
+// node starts and loads the files. 30 days mirrors the conventional ACME
+// renewal window (certmagic renews with roughly 30 days left), giving a
+// full month of restart opportunities to pick up a fresh certificate before
+// the old one actually expires, while staying negligible next to the
+// multi-year lifetime of a self-signed certificate, so healthy material is
+// effectively never churned by this check.
+const persistedCertRenewalWindow = 30 * 24 * time.Hour
+
+// validatePersistedCertLifetime parses the leaf certificate in certPEM and
+// reports an error when it is expired or expires within
+// persistedCertRenewalWindow of now. Any parse failure is also an error:
+// callers must fail safe and regenerate rather than load material whose
+// lifetime cannot be established.
+func validatePersistedCertLifetime(certPEM []byte, now time.Time) error {
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		return fmt.Errorf("no CERTIFICATE block in persisted cert PEM")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("parse persisted certificate: %w", err)
+	}
+	if remaining := leaf.NotAfter.Sub(now); remaining <= persistedCertRenewalWindow {
+		return fmt.Errorf("certificate expires at %s (remaining %s within renewal window %s)",
+			leaf.NotAfter.Format(time.RFC3339), remaining.Round(time.Second), persistedCertRenewalWindow)
+	}
+	return nil
 }
 
 func validateKeyPair(certPEM, keyPEM []byte) error {
