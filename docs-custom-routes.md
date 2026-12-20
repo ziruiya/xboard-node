@@ -46,10 +46,39 @@
 
 ## Application Order
 
-1. Structured `custom_route_rules` (highest priority)
-2. Raw `custom_routes`
-3. Built-in blocklist rules
-4. Panel routes
+Rules are evaluated in the order below; the first matching rule wins.
+The order is per kernel, because the two kernels emit panel-issued
+sources in a different relative order (see `buildRoutes` in
+`internal/kernel/singbox/config.go` and `buildRoutingWithBlockTag` in
+`internal/kernel/xray/config.go`).
+
+### Sing-box
+
+1. Local kcfg raw routes (`CustomRoute` from the local node config file)
+2. Built-in private-range block rules (SSRF guard)
+3. Panel raw routes (`CustomRoutes` issued by the panel)
+4. Structured `custom_route_rules` (`CustomRouteRules`)
+5. Panel routes (`Routes`)
+
+### Xray
+
+1. Local kcfg raw routes (`CustomRoute` from the local node config file)
+2. Built-in private-range block rules (SSRF guard)
+3. Structured `custom_route_rules` (`CustomRouteRules`)
+4. Panel raw routes (`CustomRoutes` issued by the panel)
+5. Panel routes (`Routes`)
+
+Notes:
+
+- Local kcfg raw routes are the only source placed before the
+  private-range block. They are the operator's local escape hatch
+  (e.g. allowing one specific loopback target through the block for
+  local health checks).
+- Panel-issued rules — whether raw (`CustomRoutes`) or structured
+  (`CustomRouteRules`) — are always emitted after the private-range
+  block, so they can never allow traffic to private ranges past the
+  block. Panel rules remain the highest-priority overrides for
+  non-private traffic only, in the per-kernel relative order above.
 
 ## Kernel Compatibility
 
