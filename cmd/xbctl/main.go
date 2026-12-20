@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -54,40 +55,46 @@ type instanceRow struct {
 }
 
 type fileRootConfig struct {
-	Log       *fileLogConfig     `yaml:"log,omitempty"`
-	Kernel    *fileKernelConfig  `yaml:"kernel,omitempty"`
-	Node      *fileNodeConfig    `yaml:"node,omitempty"`
-	WS        *config.WSConfig   `yaml:"ws,omitempty"`
-	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
-	Cert      *config.CertConfig `yaml:"cert,omitempty"`
-	Instances []fileInstance     `yaml:"instances,omitempty"`
+	Log        *fileLogConfig           `yaml:"log,omitempty"`
+	Kernel     *fileKernelConfig        `yaml:"kernel,omitempty"`
+	Node       *fileNodeConfig          `yaml:"node,omitempty"`
+	WS         *config.WSConfig         `yaml:"ws,omitempty"`
+	Runtime    *fileRuntimeConfig       `yaml:"runtime,omitempty"`
+	Cert       *config.CertConfig       `yaml:"cert,omitempty"`
+	Log3       *config.Log3Config       `yaml:"log3,omitempty"`
+	Standalone *config.StandaloneConfig `yaml:"standalone,omitempty"`
+	Instances  []fileInstance           `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
-	ID         string             `yaml:"id,omitempty"`
-	Panel      filePanelConfig    `yaml:"panel"`
-	Node       *fileNodeConfig    `yaml:"node,omitempty"`
-	Kernel     fileKernelConfig   `yaml:"kernel"`
-	Log        fileLogConfig      `yaml:"log"`
-	Runtime    *fileRuntimeConfig `yaml:"runtime,omitempty"`
-	HealthPort int                `yaml:"health_port,omitempty"`
-	Machine    *fileMachineConfig `yaml:"machine,omitempty"`
-	Standalone map[string]any     `yaml:"standalone,omitempty"`
-	Cert       *config.CertConfig `yaml:"cert,omitempty"`
-	WS         *config.WSConfig   `yaml:"ws,omitempty"`
-	Nodes      []config.NodeEntry `yaml:"nodes,omitempty"`
+	ID         string                   `yaml:"id,omitempty"`
+	Panel      filePanelConfig          `yaml:"panel"`
+	Node       *fileNodeConfig          `yaml:"node,omitempty"`
+	Kernel     fileKernelConfig         `yaml:"kernel"`
+	Log        fileLogConfig            `yaml:"log"`
+	Runtime    *fileRuntimeConfig       `yaml:"runtime,omitempty"`
+	HealthPort int                      `yaml:"health_port,omitempty"`
+	Machine    *fileMachineConfig       `yaml:"machine,omitempty"`
+	Standalone *config.StandaloneConfig `yaml:"standalone,omitempty"`
+	Log3       *config.Log3Config       `yaml:"log3,omitempty"`
+	Cert       *config.CertConfig       `yaml:"cert,omitempty"`
+	WS         *config.WSConfig         `yaml:"ws,omitempty"`
+	Nodes      []config.NodeEntry       `yaml:"nodes,omitempty"`
 }
 
 type filePanelConfig struct {
 	URL      string `yaml:"url"`
+	Token    string `yaml:"token,omitempty"`
 	TokenEnv string `yaml:"token_env,omitempty"`
 	NodeID   int    `yaml:"node_id,omitempty"`
 	NodeType string `yaml:"node_type,omitempty"`
 }
 
 type fileMachineConfig struct {
-	MachineID int    `yaml:"machine_id"`
-	TokenEnv  string `yaml:"token_env,omitempty"`
+	MachineID           int    `yaml:"machine_id"`
+	Token               string `yaml:"token,omitempty"`
+	TokenEnv            string `yaml:"token_env,omitempty"`
+	DiagnosticsASNTable string `yaml:"diagnostics_asn_table,omitempty"`
 }
 
 type fileNodeConfig struct {
@@ -873,8 +880,12 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 		return fmt.Errorf("binding not found: panel=%s machine_id=%d", panelURL, machineID)
 	}
 	if len(kept) == 0 {
-		// Last binding removed — stop the service to prevent crash-loop
+		// Last binding removed — stop the service to prevent crash-loop.
+		// F-N-01-43: also clear the embedded legacy single-instance config;
+		// otherwise writeRootConfig's legacy fallback would resurrect the
+		// removed binding as the sole instance.
 		root.Instances = nil
+		root.Config = config.Config{}
 		if err := writeRootConfig(defaultConfigPath, root); err != nil {
 			return err
 		}
@@ -909,10 +920,70 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	return nil
 }
 
+// knownRootConfigKeys / knownInstanceKeys list every YAML key that
+// loadWritableRootConfig + writeRootConfig can faithfully round-trip.
+// A config carrying any other key would silently lose data on rewrite
+// (F-N-01-46), so loading it for writing is refused instead.
+var knownRootConfigKeys = map[string]bool{
+	"panel": true, "node": true, "kernel": true, "log3": true,
+	"cert": true, "log": true, "runtime": true, "ws": true,
+	"standalone": true, "health_port": true, "nodes": true,
+	"machine": true, "instances": true,
+}
+
+var knownInstanceKeys = map[string]bool{
+	"id": true, "panel": true, "node": true, "kernel": true,
+	"log3": true, "cert": true, "log": true, "runtime": true,
+	"ws": true, "standalone": true, "health_port": true,
+	"nodes": true, "machine": true,
+}
+
+func validatePreservableConfigKeys(data []byte) error {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("parse config: %w", err)
+	}
+	if len(doc.Content) == 0 {
+		return nil
+	}
+	rootNode := doc.Content[0]
+	if rootNode.Kind != yaml.MappingNode {
+		return errors.New("parse config: top level is not a mapping")
+	}
+	for i := 0; i+1 < len(rootNode.Content); i += 2 {
+		key := rootNode.Content[i].Value
+		if !knownRootConfigKeys[key] {
+			return fmt.Errorf("config field %q is not preserved by xbctl; refusing to rewrite config", key)
+		}
+		if key != "instances" {
+			continue
+		}
+		seq := rootNode.Content[i+1]
+		if seq.Kind != yaml.SequenceNode {
+			continue
+		}
+		for _, item := range seq.Content {
+			if item.Kind != yaml.MappingNode {
+				continue
+			}
+			for j := 0; j+1 < len(item.Content); j += 2 {
+				ikey := item.Content[j].Value
+				if !knownInstanceKeys[ikey] {
+					return fmt.Errorf("instance field %q is not preserved by xbctl; refusing to rewrite config", ikey)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func loadWritableRootConfig(path string) (*config.RootConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config file: %w", err)
+	}
+	if err := validatePreservableConfigKeys(data); err != nil {
+		return nil, err
 	}
 	rc := &config.RootConfig{}
 	if err := yaml.Unmarshal(data, rc); err != nil {
@@ -951,8 +1022,16 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if p.Log.Level != "" || p.Log.Output != "" {
 		out.Log = &fileLogConfig{Level: p.Log.Level, Output: p.Log.Output}
 	}
-	if p.Kernel.Type != "" || p.Kernel.LogLevel != "" {
-		out.Kernel = &fileKernelConfig{Type: p.Kernel.Type, LogLevel: p.Kernel.LogLevel}
+	if p.Kernel.Type != "" || p.Kernel.ConfigDir != "" || p.Kernel.LogLevel != "" || p.Kernel.GeoDataDir != "" || p.Kernel.CustomConfig != "" || len(p.Kernel.CustomRoute) > 0 || len(p.Kernel.CustomOutbound) > 0 {
+		out.Kernel = &fileKernelConfig{
+			Type:         p.Kernel.Type,
+			ConfigDir:    p.Kernel.ConfigDir,
+			LogLevel:     p.Kernel.LogLevel,
+			GeoDataDir:   p.Kernel.GeoDataDir,
+			CustomConfig: p.Kernel.CustomConfig,
+			CustomRoute:  p.Kernel.CustomRoute,
+			CustomOut:    p.Kernel.CustomOutbound,
+		}
 	}
 	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
 		out.Node = &fileNodeConfig{
@@ -965,11 +1044,17 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if p.Runtime.GoMemLimit != "" || p.Runtime.GoGCPercent != 0 {
 		out.Runtime = &fileRuntimeConfig{GoMemLimit: p.Runtime.GoMemLimit, GoGCPercent: p.Runtime.GoGCPercent}
 	}
-	if p.WS.StatusInterval != 0 || p.WS.HandshakeTimeout != 0 || p.WS.BackoffInitial != 0 {
+	if p.WS.StatusInterval != 0 || p.WS.HandshakeTimeout != 0 || p.WS.BackoffInitial != 0 || p.WS.BackoffMax != 0 || p.WS.DiscoveryInterval != 0 {
 		out.WS = &p.WS
 	}
-	if p.Cert.CertMode != "" || p.Cert.Domain != "" || p.Cert.CertFile != "" || p.Cert.AutoTLS {
+	if certConfigNonZero(p.Cert) {
 		out.Cert = &p.Cert
+	}
+	if log3ConfigNonZero(p.Log3) {
+		out.Log3 = &p.Log3
+	}
+	if p.Standalone != nil {
+		out.Standalone = p.Standalone
 	}
 
 	for _, inst := range instances {
@@ -977,6 +1062,7 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 			ID: inst.InstanceID,
 			Panel: filePanelConfig{
 				URL:      inst.Panel.URL,
+				Token:    inst.Panel.Token,
 				TokenEnv: inst.Panel.TokenEnv,
 				NodeID:   inst.Panel.NodeID,
 				NodeType: inst.Panel.NodeType,
@@ -1012,16 +1098,24 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 		}
 		if inst.IsMachineMode() && inst.Machine != nil {
 			fi.Machine = &fileMachineConfig{
-				MachineID: inst.Machine.MachineID,
-				TokenEnv:  inst.Machine.TokenEnv,
+				MachineID:           inst.Machine.MachineID,
+				Token:               inst.Machine.Token,
+				TokenEnv:            inst.Machine.TokenEnv,
+				DiagnosticsASNTable: inst.Machine.DiagnosticsASNTable,
 			}
 			fi.Panel.NodeID = 0
 			fi.Panel.NodeType = ""
 		}
-		if inst.Cert.CertMode != "" || inst.Cert.Domain != "" || inst.Cert.CertFile != "" || inst.Cert.AutoTLS {
+		if certConfigNonZero(inst.Cert) {
 			fi.Cert = &inst.Cert
 		}
-		if inst.WS.StatusInterval != 0 || inst.WS.HandshakeTimeout != 0 || inst.WS.BackoffInitial != 0 {
+		if log3ConfigNonZero(inst.Log3) {
+			fi.Log3 = &inst.Log3
+		}
+		if inst.Standalone != nil {
+			fi.Standalone = inst.Standalone
+		}
+		if inst.WS.StatusInterval != 0 || inst.WS.HandshakeTimeout != 0 || inst.WS.BackoffInitial != 0 || inst.WS.BackoffMax != 0 || inst.WS.DiscoveryInterval != 0 {
 			fi.WS = &inst.WS
 		}
 		if len(inst.Nodes) > 0 {
@@ -1033,7 +1127,69 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	return os.WriteFile(path, data, 0o600)
+	// Write-back validation: the marshalled output must parse and must
+	// still contain every instance we intended to write. Never replace
+	// the live config with output that fails either check (F-N-01-46/75).
+	var check config.RootConfig
+	if err := yaml.Unmarshal(data, &check); err != nil {
+		return fmt.Errorf("validate marshalled config: %w", err)
+	}
+	if got := len(normalizeRootInstances(&check)); got != len(instances) {
+		return fmt.Errorf("validate marshalled config: instance count %d, want %d; refusing to write", got, len(instances))
+	}
+	return writeFileAtomicWithBackup(path, data, 0o600)
+}
+
+func certConfigNonZero(c config.CertConfig) bool {
+	return c.AutoTLS || c.Domain != "" || c.Email != "" || c.CertFile != "" ||
+		c.KeyFile != "" || c.CertDir != "" || c.HTTPPort != 0 ||
+		c.CertMode != "" || c.DNSProvider != "" || len(c.DNSEnv) > 0 ||
+		c.CertContent != "" || c.KeyContent != ""
+}
+
+func log3ConfigNonZero(c config.Log3Config) bool {
+	return c.Disabled || c.DataDir != "" || c.PollEverySeconds != 0 ||
+		c.BrowseLogExport || c.BrowseLogHits != nil
+}
+
+// writeFileAtomicWithBackup writes data to a temp file in the same
+// directory, snapshots any existing target to <path>.bak, then renames
+// the temp file over the target so a crash or failure can never leave
+// a truncated or empty config behind.
+func writeFileAtomicWithBackup(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".xbctl-write-*")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		existing, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read existing config for backup: %w", err)
+		}
+		if err := os.WriteFile(path+".bak", existing, perm); err != nil {
+			return fmt.Errorf("backup existing config: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat config file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("replace config file: %w", err)
+	}
+	return nil
 }
 
 func pruneCredentialKeys(path string, removed []config.Config) error {
@@ -1476,13 +1632,23 @@ func runConfigInit(args []string) error {
 		inst.Runtime.GoGCPercent = gogc
 	}
 
-	// Load existing config (if any).
+	// Load existing config (if any). F-N-01-75: a load failure for an
+	// existing file (corrupt content, permission error, unpreservable
+	// fields) must abort — only a genuinely missing file may start
+	// from an empty config. Continuing with an empty config here would
+	// let the write below silently erase every existing binding.
 	root := &config.RootConfig{}
 	hasExisting := false
 	if configIn != "" {
-		if loaded, loadErr := loadWritableRootConfig(configIn); loadErr == nil {
+		loaded, loadErr := loadWritableRootConfig(configIn)
+		switch {
+		case loadErr == nil:
 			root = loaded
 			hasExisting = len(root.Instances) > 0 || root.Config.Panel.URL != "" || root.Config.Kernel.Type != ""
+		case errors.Is(loadErr, fs.ErrNotExist):
+			// Fresh install: no existing config to preserve.
+		default:
+			return fmt.Errorf("load existing config %s: %w", configIn, loadErr)
 		}
 	}
 

@@ -811,6 +811,19 @@ func (c *Config) ExpandNodes() []*Config {
 			if entry.Kernel.CustomConfig != "" {
 				nodeCfg.Kernel.CustomConfig = entry.Kernel.CustomConfig
 			}
+			if entry.Kernel.ConfigDir == "" {
+				// F-N-03-26: a non-nil override that omits config_dir
+				// must still get an isolated per-node directory;
+				// inheriting the global ConfigDir would make every
+				// such node share (and overwrite) one kernel dir.
+				nodeCfg.Kernel.ConfigDir = fmt.Sprintf("%s/node-%d", c.Kernel.ConfigDir, entry.NodeID)
+				if entry.Kernel.GeoDataDir == "" && nodeCfg.Kernel.GeoDataDir == c.Kernel.ConfigDir {
+					nodeCfg.Kernel.GeoDataDir = c.Kernel.GeoDataDir
+				}
+				if nodeCfg.Cert.CertDir == filepath.Join(c.Kernel.ConfigDir, "certs") {
+					nodeCfg.Cert.CertDir = filepath.Join(nodeCfg.Kernel.ConfigDir, "certs")
+				}
+			}
 		} else {
 			// Auto-derive a unique config_dir per node to avoid conflicts.
 			nodeCfg.Kernel.ConfigDir = fmt.Sprintf("%s/node-%d", c.Kernel.ConfigDir, entry.NodeID)
