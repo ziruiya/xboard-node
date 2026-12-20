@@ -17,9 +17,9 @@ import (
 	"github.com/sagernet/sing/protocol/socks"
 	"github.com/sagernet/sing/protocol/socks/socks5"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/kernel"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 func TestEmptyAuthInbound(t *testing.T) {

@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/ziruiya/xboard-node/internal/kernel"
+	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
 // reloadDebounceWindow is the coalescing window for ordinary config

@@ -3,7 +3,7 @@ package kernel
 import (
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 // NODE-013: a credential rotation (same ID, new UUID) must appear in

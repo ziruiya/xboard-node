@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 	"gopkg.in/yaml.v3"
 )
 

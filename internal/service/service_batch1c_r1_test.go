@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/controlplane"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 func assertWSUsers(t *testing.T, s *Service, wantRevision uint64, wantUsers []model.UserSpec) {

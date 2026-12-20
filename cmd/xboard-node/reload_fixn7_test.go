@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/config"
 )
 
 // F-N-01-101 regression: when a reload snapshot is already pending, a

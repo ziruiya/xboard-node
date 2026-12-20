@@ -1,6 +1,6 @@
 package relay
 
-import "github.com/cedar2025/xboard-node/internal/health"
+import "github.com/ziruiya/xboard-node/internal/health"
 
 // HealthSnapshot exposes the effective per-rule targets for the
 // SB-AUTOHEAL H0 leg_check reporter. Read-only; it never mutates relay

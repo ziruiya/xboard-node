@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/limiter"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/limiter"
+	"github.com/ziruiya/xboard-node/internal/model"
 	"golang.org/x/time/rate"
 )
 

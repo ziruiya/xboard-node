@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/controlplane"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 func revision(n uint64) *uint64 { return &n }

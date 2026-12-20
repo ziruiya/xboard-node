@@ -3,7 +3,7 @@ package service
 import (
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 // SB-GOV G1: a governance-only change (speed_limit_bps appears or is

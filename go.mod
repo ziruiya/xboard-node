@@ -1,4 +1,4 @@
-module github.com/cedar2025/xboard-node
+module github.com/ziruiya/xboard-node
 
 go 1.26.3
 

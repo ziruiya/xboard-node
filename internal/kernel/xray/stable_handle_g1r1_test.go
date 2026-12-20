@@ -3,8 +3,8 @@ package xray
 import (
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/limiter"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/limiter"
+	"github.com/ziruiya/xboard-node/internal/model"
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"
 	"golang.org/x/time/rate"
 )

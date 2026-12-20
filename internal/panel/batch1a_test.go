@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 	"github.com/gorilla/websocket"
 )
 

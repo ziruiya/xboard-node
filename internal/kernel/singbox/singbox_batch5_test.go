@@ -13,9 +13,9 @@ import (
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/kernel"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 func batch5RunningSingBox(t *testing.T) (*SingBox, model.NodeSpec) {

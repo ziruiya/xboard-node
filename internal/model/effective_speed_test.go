@@ -3,7 +3,7 @@ package model
 import (
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/ziruiya/xboard-node/internal/panel"
 )
 
 // SB-GOV G1: unit consistency of the speed_limit_bps field — bytes/sec

@@ -19,8 +19,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/log3"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/log3"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 type fixN5Flow struct {

@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/tracker"
+	"github.com/ziruiya/xboard-node/internal/kernel"
+	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/tracker"
 )
 
 func TestBatch2BSingBoxTrafficAcrossReplacementAndDrain(t *testing.T) {

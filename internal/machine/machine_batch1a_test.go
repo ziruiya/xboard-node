@@ -4,9 +4,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/controlplane"
+	"github.com/ziruiya/xboard-node/internal/panel"
 )
 
 func TestBatch1AWSDiscoveryCoalescesOnMainLoop(t *testing.T) {

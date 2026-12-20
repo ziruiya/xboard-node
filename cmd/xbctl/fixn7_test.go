@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/config"
 )
 
 // F-N-01-46/47/48/51/52 regression: writeRootConfig must round-trip the

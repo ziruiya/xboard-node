@@ -3,10 +3,10 @@ package xray
 import (
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
-	"github.com/cedar2025/xboard-node/internal/kernel"
-	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/ziruiya/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/kernel"
+	"github.com/ziruiya/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/panel"
 )
 
 // F-N-14-65 regression: UDP sessions count toward the device limit.

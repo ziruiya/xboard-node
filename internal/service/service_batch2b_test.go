@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/tracker"
+	"github.com/ziruiya/xboard-node/internal/controlplane"
+	"github.com/ziruiya/xboard-node/internal/tracker"
 )
 
 type batch2bReports struct {

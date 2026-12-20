@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/ziruiya/xboard-node/internal/panel"
 )
 
 type batch2bRelayPanel struct {

@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/diagnostics"
+	"github.com/ziruiya/xboard-node/internal/diagnostics"
 	"github.com/sagernet/sing/common/bufio"
 	singM "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"

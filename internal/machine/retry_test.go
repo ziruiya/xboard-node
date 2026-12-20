@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/config"
 )
 
 func TestDiscoveryRetriesFailedNodeAndResetsBackoff(t *testing.T) {

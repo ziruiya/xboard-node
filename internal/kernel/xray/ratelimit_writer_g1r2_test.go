@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/limiter"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/limiter"
+	"github.com/ziruiya/xboard-node/internal/model"
 	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common/buf"
 	featurebandwidth "github.com/xtls/xray-core/features/bandwidth"

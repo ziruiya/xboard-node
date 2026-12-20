@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
 // Batch is one sampling window of per-user traffic deltas carrying a

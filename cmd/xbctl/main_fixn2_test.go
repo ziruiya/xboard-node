@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/ziruiya/xboard-node/internal/config"
 )
 
 // F-N-01-75: a corrupt existing config must produce an error, not an

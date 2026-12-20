@@ -16,7 +16,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/cedar2025/xboard-node/internal/httpua"
+	"github.com/ziruiya/xboard-node/internal/httpua"
 )
 
 const (

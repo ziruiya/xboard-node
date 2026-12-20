@@ -7,7 +7,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/panel"
+	"github.com/ziruiya/xboard-node/internal/panel"
 )
 
 func resolveRelayTargets(ctx context.Context, desired map[string]panel.RelayRule, running []panel.RelayRule, interfaceAddrs func() ([]net.Addr, error)) (map[string]string, error) {

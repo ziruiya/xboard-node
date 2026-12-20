@@ -17,8 +17,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cedar2025/xboard-node/internal/httpua"
-	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/ziruiya/xboard-node/internal/httpua"
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
 
 // BrowseLog hourly exporter (design SS5): folds one sealed hour of

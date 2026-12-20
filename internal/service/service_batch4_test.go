@@ -9,8 +9,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/ziruiya/xboard-node/internal/controlplane"
+	"github.com/ziruiya/xboard-node/internal/model"
 )
 
 // NODE-012: a node that started with zero users must start its kernel
