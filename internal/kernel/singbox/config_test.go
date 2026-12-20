@@ -701,33 +701,42 @@ func TestBuildRoutes_WithCustomRouteRules(t *testing.T) {
 	}
 	route := buildRoutes(nil, customRules, nil)
 	allRules := route["rules"].([]M)
-	if len(allRules) != 9 {
-		t.Fatalf("rules count: got %d, want 9", len(allRules))
+	// FIX-N5 (F-N-12-4): 2 private-range block rules first, then ONE
+	// combined custom rule (was: 7 split rules placed before the blocks).
+	if len(allRules) != 3 {
+		t.Fatalf("rules count: got %d, want 3", len(allRules))
 	}
-	if allRules[0]["domain"].([]string)[0] != "full.example.com" {
-		t.Fatalf("unexpected exact domain rule: %v", allRules[0])
+	assertMapValue(t, allRules[0], "outbound", "block")
+	assertMapValue(t, allRules[1], "outbound", "block")
+	combined := allRules[2]
+	assertMapValue(t, combined, "outbound", "direct")
+	if combined["domain"].([]string)[0] != "full.example.com" {
+		t.Fatalf("unexpected exact domain in combined rule: %v", combined)
 	}
-	if allRules[1]["domain_suffix"].([]string)[0] != "example.org" {
-		t.Fatalf("unexpected domain suffix rule: %v", allRules[1])
+	if combined["domain_suffix"].([]string)[0] != "example.org" {
+		t.Fatalf("unexpected domain suffix in combined rule: %v", combined)
 	}
-	if allRules[2]["ip_cidr"].([]string)[0] != "1.1.1.0/24" {
-		t.Fatalf("unexpected ip cidr rule: %v", allRules[2])
+	if combined["ip_cidr"].([]string)[0] != "1.1.1.0/24" {
+		t.Fatalf("unexpected ip cidr in combined rule: %v", combined)
 	}
-	if allRules[3]["port"].([]int)[0] != 53 {
-		t.Fatalf("unexpected port rule: %v", allRules[3])
+	if combined["port"].([]int)[0] != 53 {
+		t.Fatalf("unexpected port in combined rule: %v", combined)
 	}
-	if allRules[4]["network"].([]string)[0] != "tcp" {
-		t.Fatalf("unexpected network rule: %v", allRules[4])
+	if combined["port_range"].([]string)[0] != "1000:1002" {
+		t.Fatalf("unexpected port range in combined rule: %v", combined)
 	}
-	if allRules[5]["source_ip_cidr"].([]string)[0] != "10.10.0.0/16" {
-		t.Fatalf("unexpected source cidr rule: %v", allRules[5])
+	if combined["network"].([]string)[0] != "tcp" {
+		t.Fatalf("unexpected network in combined rule: %v", combined)
 	}
-	if allRules[6]["source_port_range"].([]string)[0] != "2000:2001" {
-		t.Fatalf("unexpected source port rule: %v", allRules[6])
+	if combined["source_ip_cidr"].([]string)[0] != "10.10.0.0/16" {
+		t.Fatalf("unexpected source cidr in combined rule: %v", combined)
+	}
+	if combined["source_port_range"].([]string)[0] != "2000:2001" {
+		t.Fatalf("unexpected source port range in combined rule: %v", combined)
 	}
 }
 
-func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
+func TestBuildRoutes_RawEscapeHatchThenBlocksThenStructured(t *testing.T) {
 	raw := []map[string]any{{"domain": []string{"raw.example.com"}, "outbound": "raw-tag"}}
 	custom := []model.CustomRouteRule{{
 		Match:  model.RouteMatch{DomainSuffixes: []string{"structured.example"}},
@@ -735,11 +744,19 @@ func TestBuildRoutes_StructuredCustomRulesRemainFirst(t *testing.T) {
 	}}
 	route := buildRoutes(nil, custom, raw)
 	allRules := route["rules"].([]M)
-	if allRules[0]["outbound"] != "direct" {
-		t.Fatalf("expected structured route first, got %v", allRules[0]["outbound"])
+	// FIX-N5 (F-N-12-4): raw custom routes keep their escape-hatch
+	// precedence, the private blocks follow, and structured custom
+	// rules now come after the blocks so they cannot shadow them.
+	if len(allRules) != 4 {
+		t.Fatalf("rules count: got %d, want 4", len(allRules))
 	}
-	if allRules[1]["outbound"] != "raw-tag" {
-		t.Fatalf("expected raw custom route second, got %v", allRules[1]["outbound"])
+	if allRules[0]["outbound"] != "raw-tag" {
+		t.Fatalf("expected raw custom route first, got %v", allRules[0]["outbound"])
+	}
+	assertMapValue(t, allRules[1], "outbound", "block")
+	assertMapValue(t, allRules[2], "outbound", "block")
+	if allRules[3]["outbound"] != "direct" {
+		t.Fatalf("expected structured route after private blocks, got %v", allRules[3]["outbound"])
 	}
 }
 

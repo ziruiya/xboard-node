@@ -257,20 +257,19 @@ func mergeRouteList(a, b []map[string]any) []map[string]any {
 func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteRule, custom []map[string]any) M {
 	var rules []M
 
-	// Structured custom routes now take the highest priority for panel-managed overrides.
-	for _, rule := range customRules {
-		if rule.Disabled {
-			continue
-		}
-		rules = append(rules, compileCustomRouteRule(rule)...)
-	}
-
-	// Raw custom routes remain the escape hatch, but no longer outrank structured rules.
+	// Raw custom routes are the operator's deliberate escape hatch
+	// (free-form rules from the node config, e.g. allowing one specific
+	// loopback target through the private block for local health
+	// checks); they keep their precedence over the blocks below.
 	for _, cr := range custom {
 		rules = append(rules, M(cr))
 	}
 
 	// Standard blocks for private IPv4 and IPv6 ranges to prevent SSRF.
+	// FIX-N5 (F-N-12-4): the blocks MUST precede the structured custom
+	// rules. Structured rules used to be emitted before them, so a single
+	// broad rule (e.g. network=tcp -> direct) shadowed the blocks and
+	// routed private destinations direct, defeating the SSRF guard.
 	rules = append(rules,
 		M{
 			"outbound": "block",
@@ -294,6 +293,16 @@ func buildRoutes(panelRoutes []model.RouteRule, customRules []model.CustomRouteR
 			},
 		},
 	)
+
+	// Structured custom routes follow the private blocks: they remain
+	// the highest-priority panel-managed overrides for non-private
+	// traffic, but can no longer shadow the SSRF blocks above.
+	for _, rule := range customRules {
+		if rule.Disabled {
+			continue
+		}
+		rules = append(rules, compileCustomRouteRule(rule)...)
+	}
 
 	for _, pr := range panelRoutes {
 		rules = append(rules, compilePanelRouteRule(pr)...)
@@ -356,67 +365,60 @@ func compilePanelRouteRule(pr model.RouteRule) []M {
 	return compiled
 }
 
+// compileCustomRouteRule compiles ONE structured custom rule into ONE
+// sing-box route rule carrying every match dimension. FIX-N5 (F-N-12-4):
+// the dimensions used to be split into separate rules, which turned the
+// rule's AND semantics into OR -- a rule that only intended, say,
+// domain+tcp+port matching also matched on network=tcp alone, sending
+// ALL TCP traffic to the rule's outbound. Fields within a single
+// sing-box route rule are conjunctive, so combining them restores AND.
 func compileCustomRouteRule(rule model.CustomRouteRule) []M {
 	if rule.Disabled {
 		return nil
 	}
 
 	outbound := singboxOutboundForAction(rule.Action)
-	var compiled []M
+	entry := M{"outbound": outbound}
 
 	if len(rule.Match.Domains) > 0 {
-		compiled = append(compiled, M{
-			"domain":   copyStrings(rule.Match.Domains),
-			"outbound": outbound,
-		})
+		entry["domain"] = copyStrings(rule.Match.Domains)
 	}
 	if len(rule.Match.DomainSuffixes) > 0 {
-		compiled = append(compiled, M{
-			"domain_suffix": copyStrings(rule.Match.DomainSuffixes),
-			"outbound":      outbound,
-		})
+		entry["domain_suffix"] = copyStrings(rule.Match.DomainSuffixes)
 	}
 	if len(rule.Match.IPCIDRs) > 0 {
-		compiled = append(compiled, M{
-			"ip_cidr":  copyStrings(rule.Match.IPCIDRs),
-			"outbound": outbound,
-		})
+		entry["ip_cidr"] = copyStrings(rule.Match.IPCIDRs)
 	}
 	if len(rule.Match.Ports) > 0 {
 		ports, portRanges := splitPorts(rule.Match.Ports)
-		entry := M{"outbound": outbound}
 		if len(ports) > 0 {
 			entry["port"] = ports
 		}
 		if len(portRanges) > 0 {
 			entry["port_range"] = portRanges
 		}
-		compiled = append(compiled, entry)
 	}
 	if len(rule.Match.Networks) > 0 {
-		compiled = append(compiled, M{
-			"network":  copyStrings(rule.Match.Networks),
-			"outbound": outbound,
-		})
+		entry["network"] = copyStrings(rule.Match.Networks)
 	}
 	if len(rule.Match.SourceCIDRs) > 0 {
-		compiled = append(compiled, M{
-			"source_ip_cidr": copyStrings(rule.Match.SourceCIDRs),
-			"outbound":       outbound,
-		})
+		entry["source_ip_cidr"] = copyStrings(rule.Match.SourceCIDRs)
 	}
 	if len(rule.Match.SourcePorts) > 0 {
 		ports, portRanges := splitPorts(rule.Match.SourcePorts)
-		entry := M{"outbound": outbound}
 		if len(ports) > 0 {
 			entry["source_port"] = ports
 		}
 		if len(portRanges) > 0 {
 			entry["source_port_range"] = portRanges
 		}
-		compiled = append(compiled, entry)
 	}
-	return compiled
+	if len(entry) == 1 {
+		// No effective match condition: an outbound-only rule would match
+		// every flow, which the source rule never expressed.
+		return nil
+	}
+	return []M{entry}
 }
 
 func singboxOutboundForAction(action model.RouteAction) string {

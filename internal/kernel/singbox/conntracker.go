@@ -1023,13 +1023,8 @@ func (c *trackedConn) Close() error {
 func (c *trackedConn) makeCountFunc(counter *atomic.Int64, upload bool) N.CountFunc {
 	return func(n int64) {
 		counter.Add(n)
-		if c.tracker != nil && c.tracker.destlog != nil {
-			if upload {
-				c.tracker.destlog.AddBytes(c.log3Obs, n, 0)
-			} else {
-				c.tracker.destlog.AddBytes(c.log3Obs, 0, n)
-			}
-		}
+		// FIX-N5 (F-N-12-9): destlog bytes were recorded twice here (the
+		// block was a verbatim duplicate); count exactly once.
 		if c.tracker != nil && c.tracker.destlog != nil {
 			if upload {
 				c.tracker.destlog.AddBytes(c.log3Obs, n, 0)
@@ -1242,6 +1237,17 @@ func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64, upload bool) N.
 	// pacing failure (G1-R3 P0-04-R2).
 	return func(n int64) {
 		counter.Add(n)
+		// FIX-N5: record destlog bytes exactly once, mirroring the TCP
+		// zero-copy path and the non-zero-copy ReadPacket/WritePacket
+		// paths; this callback previously never recorded them, so UDP
+		// zero-copy traffic was missing from the destination log.
+		if c.tracker != nil && c.tracker.destlog != nil {
+			if upload {
+				c.tracker.destlog.AddBytes(c.log3Obs, n, 0)
+			} else {
+				c.tracker.destlog.AddBytes(c.log3Obs, 0, n)
+			}
+		}
 		if c.diagnostic != nil {
 			c.diagnostic.Bytes(n, upload)
 		}
@@ -1258,14 +1264,14 @@ func (c *trackedPacketConn) UnwrapPacketReader() (N.PacketReader, []N.CountFunc)
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download, true)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload, true)} // from inbound = user upload (FIX-N5, F-N-12-10/19: was bound to download)
 }
 
 func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc) {
 	if c.us == nil {
 		return c.PacketConn, nil
 	}
-	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.upload, false)}
+	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download, false)} // to inbound = user download (FIX-N5, F-N-12-11/19: was bound to upload)
 }
 
 func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
