@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,12 +33,15 @@ const (
 	serviceName            = "xboard-node.service"
 	serviceFilePath        = "/etc/systemd/system/xboard-node.service"
 	defaultInstallRoot     = "/etc/xboard-node"
-	downloadBase           = "https://github.com/cedar2025/xboard-node/releases"
 )
 
 var (
 	version   = "dev"
 	buildTime = "unknown"
+
+	// downloadBase is the first-party release source for this fork. It must
+	// stay identical to install.sh's DEFAULT_DOWNLOAD_BASE (F-N-01-15).
+	downloadBase = "https://github.com/ziruiya/xboard-node/releases"
 )
 
 type instanceRow struct {
@@ -54,7 +60,7 @@ type fileRootConfig struct {
 	WS        *config.WSConfig   `yaml:"ws,omitempty"`
 	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
 	Cert      *config.CertConfig `yaml:"cert,omitempty"`
-	Instances []fileInstance      `yaml:"instances,omitempty"`
+	Instances []fileInstance     `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
@@ -406,16 +412,18 @@ func runUpgrade(args []string) error {
 	newBinary := filepath.Join(binaryDir, ".xboard-node.new")
 	newCLI := filepath.Join(cliDir, ".xbctl.new")
 
-	binaryURL := resolveDownloadURL(fmt.Sprintf("xboard-node-linux-%s", arch), version)
-	cliURL := resolveDownloadURL(fmt.Sprintf("xbctl-linux-%s", arch), version)
+	binaryArtifact := fmt.Sprintf("xboard-node-linux-%s", arch)
+	cliArtifact := fmt.Sprintf("xbctl-linux-%s", arch)
+	binaryURL := resolveDownloadURL(binaryArtifact, version)
+	cliURL := resolveDownloadURL(cliArtifact, version)
 
 	fmt.Printf("Downloading %s...\n", binaryURL)
-	if err := downloadFile(binaryURL, newBinary); err != nil {
+	if err := downloadVerifiedFile(binaryURL, binaryArtifact, version, newBinary); err != nil {
 		return fmt.Errorf("download binary: %w", err)
 	}
 
 	fmt.Printf("Downloading %s...\n", cliURL)
-	if err := downloadFile(cliURL, newCLI); err != nil {
+	if err := downloadVerifiedFile(cliURL, cliArtifact, version, newCLI); err != nil {
 		os.Remove(newBinary)
 		return fmt.Errorf("download xbctl: %w", err)
 	}
@@ -616,6 +624,100 @@ func downloadFile(url, dest string) error {
 	defer f.Close()
 	_, err = io.Copy(f, resp.Body)
 	return err
+}
+
+// checksumsURL returns the URL of the SHA256SUMS manifest published in the
+// same release as the artifacts themselves, so the expected digests always
+// come from the same source as the binaries they describe.
+func checksumsURL(version string) string {
+	if version == "latest" {
+		return downloadBase + "/latest/download/SHA256SUMS"
+	}
+	return downloadBase + "/download/" + version + "/SHA256SUMS"
+}
+
+// fetchExpectedSHA256 downloads the release SHA256SUMS manifest and returns
+// the expected digest for artifact. It fails closed: a fetch error, a
+// malformed manifest or a missing entry is an error, never a skip.
+func fetchExpectedSHA256(artifact, version string) (string, error) {
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Get(checksumsURL(version))
+	if err != nil {
+		return "", fmt.Errorf("fetch checksums: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("fetch checksums: HTTP %d from %s", resp.StatusCode, checksumsURL(version))
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("read checksums: %w", err)
+	}
+	return parseSHA256SUMS(string(body), artifact)
+}
+
+// parseSHA256SUMS extracts the digest for artifact from sha256sum-format
+// manifest text ("<hex>  <name>" or "<hex> *<name>" per line).
+func parseSHA256SUMS(manifest, artifact string) (string, error) {
+	for _, line := range strings.Split(manifest, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		if strings.TrimPrefix(fields[1], "*") != artifact {
+			continue
+		}
+		sum := strings.ToLower(fields[0])
+		raw, err := hex.DecodeString(sum)
+		if err != nil || len(raw) != sha256.Size {
+			return "", fmt.Errorf("malformed sha256 for %s in checksums manifest", artifact)
+		}
+		return sum, nil
+	}
+	return "", fmt.Errorf("no sha256 entry for %s in checksums manifest", artifact)
+}
+
+// verifyFileSHA256 reports whether the file at path matches the expected
+// hex digest, comparing in constant time.
+func verifyFileSHA256(path, expected string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	want, err := hex.DecodeString(strings.ToLower(strings.TrimSpace(expected)))
+	if err != nil || len(want) != sha256.Size {
+		return fmt.Errorf("invalid expected sha256 %q", expected)
+	}
+	if subtle.ConstantTimeCompare(h.Sum(nil), want) != 1 {
+		return fmt.Errorf("sha256 mismatch for %s", filepath.Base(path))
+	}
+	return nil
+}
+
+// downloadVerifiedFile downloads url to dest and verifies it against the
+// SHA256SUMS manifest of the same release before returning. The downloaded
+// file must never be executed or installed unless this returns nil; on any
+// failure the unverified file is removed.
+func downloadVerifiedFile(url, artifact, version, dest string) error {
+	if err := downloadFile(url, dest); err != nil {
+		os.Remove(dest)
+		return err
+	}
+	expected, err := fetchExpectedSHA256(artifact, version)
+	if err != nil {
+		os.Remove(dest)
+		return err
+	}
+	if err := verifyFileSHA256(dest, expected); err != nil {
+		os.Remove(dest)
+		return err
+	}
+	return nil
 }
 
 func cleanupFiles(a, b string, err error) error {
@@ -1307,6 +1409,11 @@ func runConfigInit(args []string) error {
 		}
 	}
 
+	if token == "" {
+		// Prefer the environment so installers do not have to expose the
+		// token in the process argument list (/proc/<pid>/cmdline).
+		token = os.Getenv("XBCTL_TOKEN")
+	}
 	if mode == "" {
 		return errors.New("--mode is required (node or machine)")
 	}
