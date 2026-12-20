@@ -40,8 +40,8 @@ const (
 )
 
 var (
-	ErrRingFull           = errors.New("log3 ring is full")
-	ErrFoldedLogTruncated = errors.New("log3 folded-key log reached its entry limit")
+	ErrRingFull           = errors.New("ring log is full")
+	ErrFoldedLogTruncated = errors.New("folded-key ring log reached its entry limit")
 )
 
 const pinStateFilename = ".pins.enc"
@@ -985,7 +985,7 @@ func (r *Ring) StorePinPayload(commandID string, start, end time.Time, payload [
 	pinKey := r.pinKey(commandID, start, end)
 	pin := r.pinSpecs[pinKey]
 	if pin == nil {
-		return nil, fmt.Errorf("log3 pin not found for command %q", commandID)
+		return nil, fmt.Errorf("ring log pin not found for command %q", commandID)
 	}
 	if pin.payload != nil {
 		return append([]byte(nil), pin.payload...), nil
@@ -1040,20 +1040,20 @@ func (r *Ring) loadPinsLocked(now time.Time) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read persisted log3 pins: %w", err)
+		return fmt.Errorf("read persisted ring log pins: %w", err)
 	}
 	plaintext, err := Decrypt(r.key, ciphertext)
 	if err != nil {
-		return fmt.Errorf("decrypt persisted log3 pins: %w", err)
+		return fmt.Errorf("decrypt persisted ring log pins: %w", err)
 	}
 	var persisted persistedPins
 	if err := json.Unmarshal(plaintext, &persisted); err != nil {
-		return fmt.Errorf("parse persisted log3 pins: %w", err)
+		return fmt.Errorf("parse persisted ring log pins: %w", err)
 	}
 	expired := false
 	for _, entry := range persisted.Pins {
 		if entry.Key == "" || entry.CommandID == "" || entry.End.Before(entry.Start) {
-			return fmt.Errorf("invalid persisted log3 pin %q", entry.Key)
+			return fmt.Errorf("invalid persisted ring log pin %q", entry.Key)
 		}
 		if !now.Before(entry.Until) {
 			expired = true
@@ -1101,18 +1101,18 @@ func (r *Ring) savePinsLocked() error {
 	}
 	plaintext, err := json.Marshal(persisted)
 	if err != nil {
-		return fmt.Errorf("marshal persisted log3 pins: %w", err)
+		return fmt.Errorf("marshal persisted ring log pins: %w", err)
 	}
 	ciphertext, err := Encrypt(r.key, plaintext)
 	if err != nil {
-		return fmt.Errorf("encrypt persisted log3 pins: %w", err)
+		return fmt.Errorf("encrypt persisted ring log pins: %w", err)
 	}
 	if err := r.admitWriteLocked(int64(len(ciphertext))); err != nil {
-		return fmt.Errorf("admit persisted log3 pin state: %w", err)
+		return fmt.Errorf("admit persisted ring log pin state: %w", err)
 	}
 	tmp, err := os.CreateTemp(r.dir, ".pins-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create persisted log3 pin file: %w", err)
+		return fmt.Errorf("create persisted ring log pin file: %w", err)
 	}
 	tmpName := tmp.Name()
 	tempSize := int64(len(ciphertext))
@@ -1140,21 +1140,21 @@ func (r *Ring) savePinsLocked() error {
 		return errors.Join(cause, removeTemp())
 	}
 	if err := tmp.Chmod(0600); err != nil {
-		return fmt.Errorf("set persisted log3 pin permissions: %w", fail(err))
+		return fmt.Errorf("set persisted ring log pin permissions: %w", fail(err))
 	}
 	n, err := tmp.Write(ciphertext)
 	if err != nil {
-		return fmt.Errorf("write persisted log3 pins: %w", fail(err))
+		return fmt.Errorf("write persisted ring log pins: %w", fail(err))
 	}
 	if n != len(ciphertext) {
-		return fmt.Errorf("write persisted log3 pins: %w", fail(io.ErrShortWrite))
+		return fmt.Errorf("write persisted ring log pins: %w", fail(io.ErrShortWrite))
 	}
 	if err := tmp.Sync(); err != nil {
-		return fmt.Errorf("sync persisted log3 pins: %w", fail(err))
+		return fmt.Errorf("sync persisted ring log pins: %w", fail(err))
 	}
 	if err := tmp.Close(); err != nil {
 		tmp = nil
-		return fmt.Errorf("close persisted log3 pins: %w", fail(err))
+		return fmt.Errorf("close persisted ring log pins: %w", fail(err))
 	}
 	tmp = nil
 	pinPath := filepath.Join(r.dir, pinStateFilename)
@@ -1162,10 +1162,10 @@ func (r *Ring) savePinsLocked() error {
 	if info, err := os.Stat(pinPath); err == nil && info.Mode().IsRegular() {
 		oldSize = info.Size()
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat persisted log3 pins before replacement: %w", fail(err))
+		return fmt.Errorf("stat persisted ring log pins before replacement: %w", fail(err))
 	}
 	if err := r.rename(tmpName, pinPath); err != nil {
-		return fmt.Errorf("replace persisted log3 pins: %w", fail(err))
+		return fmt.Errorf("replace persisted ring log pins: %w", fail(err))
 	}
 	r.currentBytes -= oldSize
 	return nil
@@ -1562,7 +1562,7 @@ func (a *Aggregator) recordFoldedAppendLocked(g groupKey, err error, context str
 			} else {
 				a.foldedLogGroups[a.spillGroup] = true
 			}
-			nlog.Core().Warn("destlog folded-key log truncated; omitted_count is a lower bound",
+			nlog.Core().Warn("ring log folded-key log truncated; omitted_count is a lower bound",
 				"node_id", g.Node, "user_id", g.User, "window_start_utc", g.Hour,
 				"entry_mapping_id", g.EntryMappingID, "entry_mapping_version", g.EntryMappingVer,
 				"agent_generation", g.AgentGeneration)
@@ -1766,7 +1766,7 @@ func (a *Aggregator) Flush() error {
 		}
 	}()
 	if hasSpilledKeys {
-		nlog.Core().Warn("destlog folded keys omitted from evidence rows due to spill group",
+		nlog.Core().Warn("ring log folded keys omitted from evidence rows due to spill group",
 			"spilled_omitted_keys", omittedCounts[a.spillGroup])
 	}
 

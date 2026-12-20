@@ -42,17 +42,17 @@ var (
 // names so that registration errors surface at process start.
 func Register(p *Provider) {
 	if p == nil || len(p.Names) == 0 || p.Build == nil {
-		panic("dnsproviders: invalid provider registration")
+		panic("dns provider registry: invalid provider registration")
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	for _, n := range p.Names {
 		key := strings.ToLower(strings.TrimSpace(n))
 		if key == "" {
-			panic("dnsproviders: empty provider name")
+			panic("dns provider registry: empty provider name")
 		}
 		if _, exists := registry[key]; exists {
-			panic(fmt.Sprintf("dnsproviders: duplicate name %q", key))
+			panic(fmt.Sprintf("dns provider registry: duplicate name %q", key))
 		}
 		registry[key] = p
 	}

@@ -118,7 +118,7 @@ func (c *FreezeClient) begin() bool {
 func (c *FreezeClient) Start(ctx context.Context) {
 	if c.ring != nil {
 		if err := c.ring.Evict(time.Now().UTC()); err != nil {
-			nlog.Core().Warn("destlog ring eviction failed", "err", err)
+			nlog.Core().Warn("ring log eviction failed", "err", err)
 		}
 	}
 	go func() {
@@ -135,7 +135,7 @@ func (c *FreezeClient) Start(ctx context.Context) {
 				c.ReleaseExpired()
 				if c.ring != nil {
 					if err := c.ring.Evict(time.Now().UTC()); err != nil {
-						nlog.Core().Warn("destlog ring eviction failed", "err", err)
+						nlog.Core().Warn("ring log eviction failed", "err", err)
 					}
 				}
 			}
@@ -156,7 +156,7 @@ func (c *FreezeClient) PollInterval() time.Duration {
 func (c *FreezeClient) ReleaseExpired() {
 	if c.ring != nil {
 		if err := c.ring.ReleaseExpired(time.Now().UTC()); err != nil {
-			nlog.Core().Warn("destlog pin expiry persistence failed", "err", err)
+			nlog.Core().Warn("ring log pin expiry persistence failed", "err", err)
 		}
 	}
 }
@@ -274,7 +274,7 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 			return err
 		}
 		if err := c.ring.Unpin(commandKey); err != nil {
-			nlog.Core().Warn("destlog pin release failed after ack", "command_id", cmd.CommandID, "err", err)
+			nlog.Core().Warn("ring log pin release failed after ack", "command_id", cmd.CommandID, "err", err)
 			return err
 		}
 		return nil
@@ -340,7 +340,7 @@ func (c *FreezeClient) ack(ctx context.Context, cmd FreezeCommand, payload inter
 	path := fmt.Sprintf("/api/v2/diagnostics/dest/commands/%d/ack", cmd.CommandID)
 	status, err := c.do(ctx, http.MethodPost, path, payload, nil)
 	if err != nil {
-		nlog.Core().Warn("destlog ack failed", "command_id", cmd.CommandID, "status", status, "err", err)
+		nlog.Core().Warn("ring log ack failed", "command_id", cmd.CommandID, "status", status, "err", err)
 		return err
 	}
 	return nil

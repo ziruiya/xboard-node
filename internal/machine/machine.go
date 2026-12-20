@@ -212,7 +212,7 @@ func (o *Orchestrator) RunWithGeneration(ctx context.Context, relayMgr *relay.Ma
 		defer hcancel()
 		go hchan.Run(hctx, hcol)
 	} else {
-		nlog.Core().Warn("autoheal health reporter unavailable")
+		nlog.Core().Warn("health reporter unavailable")
 	}
 
 	// Start initial nodes.

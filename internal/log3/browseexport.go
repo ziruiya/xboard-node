@@ -261,7 +261,7 @@ func (c *BrowseClient) post(ctx context.Context, payload browseBatchPayload) (br
 		if ack.Status == "dispute" {
 			return ack, resp.StatusCode, nil
 		}
-		return ack, resp.StatusCode, fmt.Errorf("browse-log ingest http %d: %s", resp.StatusCode, ack.Reason)
+		return ack, resp.StatusCode, fmt.Errorf("access log ingest http %d: %s", resp.StatusCode, ack.Reason)
 	}
 	return ack, resp.StatusCode, nil
 }
@@ -321,7 +321,7 @@ func (e *BrowseExporter) Start(ctx context.Context) {
 			case <-timer.C:
 			}
 			if err := e.RunOnce(ctx); err != nil {
-				nlog.Core().Warn("browse-log export round failed", "error", err.Error())
+				nlog.Core().Warn("access log export round failed", "error", err.Error())
 			}
 			timer.Reset(e.pollEvery)
 		}
@@ -520,7 +520,7 @@ func (e *BrowseExporter) exportHour(ctx context.Context, hour int64, ringRows []
 			e.mu.Unlock()
 			return err
 		default:
-			return fmt.Errorf("browse-log ingest unexpected ack %q for hour %d", ack.Status, hour)
+			return fmt.Errorf("access log ingest unexpected ack %q for hour %d", ack.Status, hour)
 		}
 	}
 	return nil

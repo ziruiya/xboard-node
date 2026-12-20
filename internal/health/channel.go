@@ -30,7 +30,7 @@ func NewChannel(baseURL, token string, machine int) (*Channel, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 		u.RawQuery != "" || u.Fragment != "" || machine <= 0 || len(token) == 0 || len(token) > 255 {
-		return nil, errors.New("invalid autoheal health endpoint or credentials")
+		return nil, errors.New("invalid health endpoint or credentials")
 	}
 	u.Path, u.RawPath = ingestPath, ""
 	return &Channel{
@@ -62,7 +62,7 @@ func (c *Channel) Run(ctx context.Context, col *Collector) {
 func (c *Channel) post(ctx context.Context, col *Collector) {
 	defer func() {
 		if r := recover(); r != nil {
-			nlog.Core().Warn("autoheal health collect panic recovered; heartbeat unaffected")
+			nlog.Core().Warn("health collect panic recovered; heartbeat unaffected")
 		}
 	}()
 	payload := Payload{MachineID: c.machine, Token: c.token, Reports: col.Collect()}
@@ -78,11 +78,11 @@ func (c *Channel) post(ctx context.Context, col *Collector) {
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		nlog.Core().Debug("autoheal health post failed", "error", err.Error())
+		nlog.Core().Debug("health post failed", "error", err.Error())
 		return
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusOK {
-		nlog.Core().Debug("autoheal health post rejected", "status", resp.StatusCode)
+		nlog.Core().Debug("health post rejected", "status", resp.StatusCode)
 	}
 }

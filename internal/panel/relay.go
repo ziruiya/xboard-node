@@ -10,7 +10,7 @@ import (
 
 // SB-RELAY-01 agent channel (relay.config.v1).
 //
-// The panel side lives in suzuboard's RelayAgentController under
+// The panel side implements this in its RelayAgentController under
 // POST /api/v2/server/machine/relay/{config,ack,traffic}, authenticated
 // with the same machine_id + token pair as the other machine endpoints.
 // Field names mirror App\Services\Relay\RelayConfigService /
