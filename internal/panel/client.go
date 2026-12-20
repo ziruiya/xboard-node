@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/httpua"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/go-viper/mapstructure/v2"
 )
@@ -503,6 +504,7 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 		return nil, withoutRequestURL(err)
 	}
 
+	httpua.Apply(req)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if ifNoneMatch != "" {

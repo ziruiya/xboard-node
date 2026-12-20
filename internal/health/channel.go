@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/httpua"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -72,6 +73,7 @@ func (c *Channel) post(ctx context.Context, col *Collector) {
 	if err != nil {
 		return
 	}
+	httpua.Apply(req)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.client.Do(req)
 	if err != nil {

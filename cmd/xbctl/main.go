@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/httpua"
 	"gopkg.in/yaml.v3"
 )
 
@@ -654,7 +655,12 @@ func resolveDownloadURL(artifact, version string) string {
 
 func downloadFile(url, dest string) error {
 	client := &http.Client{Timeout: 120 * time.Second}
-	resp, err := client.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	httpua.Apply(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -686,7 +692,12 @@ func checksumsURL(version string) string {
 // malformed manifest or a missing entry is an error, never a skip.
 func fetchExpectedSHA256(artifact, version string) (string, error) {
 	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(checksumsURL(version))
+	req, err := http.NewRequest(http.MethodGet, checksumsURL(version), nil)
+	if err != nil {
+		return "", fmt.Errorf("fetch checksums: %w", err)
+	}
+	httpua.Apply(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch checksums: %w", err)
 	}
@@ -1553,7 +1564,7 @@ func latestInstanceID(instances []*config.Config) string {
 func regenerateServiceFile() error {
 	unit := fmt.Sprintf(`[Unit]
 Description=Xboard Node Backend
-Documentation=https://github.com/cedar2025/xboard-node
+Documentation=https://github.com/ziruiya/xboard-node
 After=network-online.target
 Wants=network-online.target
 

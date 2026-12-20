@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"github.com/cedar2025/xboard-node/internal/httpua"
 )
 
 const (
@@ -2266,6 +2268,7 @@ func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
 	if err != nil {
 		return false, false
 	}
+	httpua.Apply(req)
 	req.Header.Set("Content-Type", "application/json")
 	start := time.Now()
 	resp, err := c.client.Do(req)
@@ -2320,6 +2323,7 @@ func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, ac
 	if err != nil {
 		return false, false
 	}
+	httpua.Apply(req)
 	req.Header.Set("Content-Type", "application/json")
 	start := time.Now()
 	resp, err := c.client.Do(req)

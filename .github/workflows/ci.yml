@@ -97,10 +97,14 @@ jobs:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
+          # Image name comes from the NODE_IMAGE repository variable
+          # (e.g. <registry>/<node-image>); no registry or image name is
+          # hard-coded in this repository. Set NODE_IMAGE before enabling
+          # this publish job.
           tags: |
-            ghcr.io/cedar2025/xboard-node:latest
-            ghcr.io/cedar2025/xboard-node:${{ github.sha }}
-            ${{ startsWith(github.ref, 'refs/tags/') && format('ghcr.io/cedar2025/xboard-node:{0}', github.ref_name) || '' }}
+            ${{ vars.NODE_IMAGE }}:latest
+            ${{ vars.NODE_IMAGE }}:${{ github.sha }}
+            ${{ startsWith(github.ref, 'refs/tags/') && format('{0}:{1}', vars.NODE_IMAGE, github.ref_name) || '' }}
 
   release:
     name: Release

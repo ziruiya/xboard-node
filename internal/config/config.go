@@ -161,7 +161,7 @@ type CertConfig struct {
 	//   ""       - auto-detect: if CertFile is set → file; if AutoTLS → http; else none
 	//   "http"   - ACME HTTP-01 challenge (requires port 80)
 	//   "dns"    - ACME DNS-01 challenge (requires DNSProvider + DNSEnv)
-	//   "self"   - generate a self-signed certificate (valid 10 years)
+	//   "self"   - generate a self-signed certificate (valid 2 years)
 	//   "file"   - use manually provided CertFile/KeyFile paths
 	//   "content"- cert/key PEM provided directly in CertContent/KeyContent
 	//   "none"   - no TLS

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/httpua"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -75,7 +76,12 @@ func ensureFile(dir, name, url string) error {
 }
 
 func atomicDownload(dst, url string) error {
-	resp, err := httpClient.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return fmt.Errorf("http get %s: %w", url, err)
+	}
+	httpua.Apply(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("http get %s: %w", url, err)
 	}

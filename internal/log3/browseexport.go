@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/httpua"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -241,6 +242,7 @@ func (c *BrowseClient) post(ctx context.Context, payload browseBatchPayload) (br
 	if err != nil {
 		return ack, 0, err
 	}
+	httpua.Apply(req)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

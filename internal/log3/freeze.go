@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/httpua"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
@@ -193,6 +194,7 @@ func (c *FreezeClient) doRaw(ctx context.Context, method, path string, body []by
 	if err != nil {
 		return 0, err
 	}
+	httpua.Apply(req)
 	if hasBody {
 		req.Header.Set("Content-Type", "application/json")
 	}

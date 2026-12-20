@@ -32,3 +32,5 @@ internal/tracker/tracker_bench_test.go
 cmd/xboard-node-bench-compare
 cmd/xboard-node-bench
 .env
+# Development/test run logs (not source; FP-N/NEW-N-02)
+rd*-logs/

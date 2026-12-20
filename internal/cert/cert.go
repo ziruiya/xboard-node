@@ -386,7 +386,7 @@ func (m *Manager) startSelfSigned() error {
 		SerialNumber: serialNumber,
 		Subject:      pkix.Name{CommonName: domain},
 		NotBefore:    time.Now().Add(-1 * time.Hour),
-		NotAfter:     time.Now().Add(10 * 365 * 24 * time.Hour), // 10 years
+		NotAfter:     time.Now().Add(2 * 365 * 24 * time.Hour), // 2 years (730 days)
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
@@ -411,7 +411,7 @@ func (m *Manager) startSelfSigned() error {
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
 	m.storePEM(certPEM, keyPEM)
-	nlog.Core().Info("self-signed certificate generated (in-memory)", "domain", domain, "valid_years", 10)
+	nlog.Core().Info("self-signed certificate generated (in-memory)", "domain", domain, "valid_years", 2)
 	return nil
 }
 
