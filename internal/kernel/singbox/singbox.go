@@ -129,7 +129,15 @@ func (s *SingBox) ConfigureLog3(disabled bool, dataDir string, machineID int, to
 		return
 	}
 	if dataDir == "" {
-		dataDir = filepath.Join(s.cfg.ConfigDir, "log3-ring")
+		dataDir = filepath.Join(s.cfg.ConfigDir, "ring")
+		// FP-N-30: migrate the pre-rename ring directory so existing
+		// browse-log state survives the rename.
+		if _, err := os.Stat(dataDir); os.IsNotExist(err) {
+			legacyDir := filepath.Join(s.cfg.ConfigDir, "log3-ring")
+			if _, err := os.Stat(legacyDir); err == nil {
+				_ = os.Rename(legacyDir, dataDir)
+			}
+		}
 	}
 	ring, err := log3.NewRing(dataDir, machineID, token)
 	if err != nil {

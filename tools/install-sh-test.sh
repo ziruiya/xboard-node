@@ -24,24 +24,24 @@ source "$WORK/lib.sh"
 trap - ERR EXIT
 set +e
 
-CLI_PATH="/nonexistent/xbctl"
+CLI_PATH="/nonexistent/sctl"
 ARCH="amd64"
 RELEASE_VERSION="latest"
 FIX="$WORK/releases/latest/download"
 mkdir -p "$FIX" "$WORK/cwd"
-printf '#!/bin/sh\nexit 0\n' > "$FIX/xboard-node-linux-amd64"
-printf '#!/bin/sh\nexit 0\n' > "$FIX/xbctl-linux-amd64"
+printf '#!/bin/sh\nexit 0\n' > "$FIX/snode-linux-amd64"
+printf '#!/bin/sh\nexit 0\n' > "$FIX/sctl-linux-amd64"
 DEFAULT_DOWNLOAD_BASE="file://$WORK/releases"
 cd "$WORK/cwd" || exit 1
 
-write_manifest() { # binary_sum xbctl_sum
+write_manifest() { # binary_sum sctl_sum
     {
-        [ -n "$1" ] && echo "$1  xboard-node-linux-amd64"
-        [ -n "$2" ] && echo "$2  xbctl-linux-amd64"
+        [ -n "$1" ] && echo "$1  snode-linux-amd64"
+        [ -n "$2" ] && echo "$2  sctl-linux-amd64"
     } > "$FIX/SHA256SUMS"
 }
-BIN_SUM=$(sha256sum "$FIX/xboard-node-linux-amd64" | awk '{print $1}')
-CTL_SUM=$(sha256sum "$FIX/xbctl-linux-amd64" | awk '{print $1}')
+BIN_SUM=$(sha256sum "$FIX/snode-linux-amd64" | awk '{print $1}')
+CTL_SUM=$(sha256sum "$FIX/sctl-linux-amd64" | awk '{print $1}')
 ZERO_SUM="0000000000000000000000000000000000000000000000000000000000000000"
 
 run_stage() { # function tmpdir
@@ -54,14 +54,14 @@ run_stage() { # function tmpdir
 # 1. Good checksums: both artifacts stage successfully.
 write_manifest "$BIN_SUM" "$CTL_SUM"
 run_stage stage_binary "$WORK/t1"; check_rc "stage_binary accepts matching SHA256" 0 $?
-[ -f "$WORK/t1/xboard-node" ] && ok "staged binary present" || bad "staged binary present"
-run_stage stage_xbctl "$WORK/t2"; check_rc "stage_xbctl accepts matching SHA256" 0 $?
+[ -f "$WORK/t1/snode" ] && ok "staged binary present" || bad "staged binary present"
+run_stage stage_sctl "$WORK/t2"; check_rc "stage_sctl accepts matching SHA256" 0 $?
 
 # 2. Bad checksum: must refuse.
 write_manifest "$ZERO_SUM" "$CTL_SUM"
 run_stage stage_binary "$WORK/t3"; [ $? -ne 0 ] && ok "stage_binary rejects mismatched SHA256" || bad "stage_binary rejects mismatched SHA256"
 write_manifest "$BIN_SUM" "$ZERO_SUM"
-run_stage stage_xbctl "$WORK/t4"; [ $? -ne 0 ] && ok "stage_xbctl rejects mismatched SHA256" || bad "stage_xbctl rejects mismatched SHA256"
+run_stage stage_sctl "$WORK/t4"; [ $? -ne 0 ] && ok "stage_sctl rejects mismatched SHA256" || bad "stage_sctl rejects mismatched SHA256"
 
 # 3. Missing manifest: must refuse (fail closed).
 write_manifest "$BIN_SUM" "$CTL_SUM"
@@ -70,7 +70,7 @@ run_stage stage_binary "$WORK/t5"; [ $? -ne 0 ] && ok "stage_binary refuses when
 
 # 4. Manifest without the artifact entry: must refuse.
 printf '%s  unrelated-artifact\n' "$BIN_SUM" > "$FIX/SHA256SUMS"
-run_stage stage_xbctl "$WORK/t6"; [ $? -ne 0 ] && ok "stage_xbctl refuses when manifest entry missing" || bad "stage_xbctl refuses when manifest entry missing"
+run_stage stage_sctl "$WORK/t6"; [ $? -ne 0 ] && ok "stage_sctl refuses when manifest entry missing" || bad "stage_sctl refuses when manifest entry missing"
 
 # 5. load_health_port_from_config honours the configured port (incl. 0=off).
 CFG="$WORK/config.yml"
@@ -97,6 +97,26 @@ PANEL_URL="https://other.example.com"
 FORCE_RECONFIGURE=1
 ( trap - ERR EXIT; require_reconfigure_confirmation ) >/dev/null 2>&1
 check_rc "reconfigure check allows changed panel with --force-reconfigure" 0 $?
+
+
+# 7. migrate_legacy_install: a failed merge move aborts and preserves
+#    the legacy tree; a clean retry merges and removes it.
+LEGACY_INSTALL_ROOT="$WORK/legacy-root"
+INSTALL_ROOT="$WORK/new-root"
+LEGACY_SERVICE_PATH="$WORK/no-legacy.service"
+LEGACY_BINARY_PATH="$WORK/no-legacy-bin"
+LEGACY_CLI_PATH="$WORK/no-legacy-cli"
+mkdir -p "$LEGACY_INSTALL_ROOT/sub" "$INSTALL_ROOT"
+printf 'old\n' > "$LEGACY_INSTALL_ROOT/sub/file.txt"
+printf 'blocker\n' > "$INSTALL_ROOT/sub"
+( trap - ERR EXIT; migrate_legacy_install ) >/dev/null 2>&1
+[ $? -ne 0 ] && ok "migrate merge failure aborts" || bad "migrate merge failure aborts"
+[ -f "$LEGACY_INSTALL_ROOT/sub/file.txt" ] && ok "legacy tree preserved on merge failure" || bad "legacy tree preserved on merge failure"
+rm -f "$INSTALL_ROOT/sub"
+( trap - ERR EXIT; migrate_legacy_install ) >/dev/null 2>&1
+check_rc "migrate merge succeeds on retry" 0 $?
+[ -f "$INSTALL_ROOT/sub/file.txt" ] && ok "legacy file merged after retry" || bad "legacy file merged after retry"
+[ ! -d "$LEGACY_INSTALL_ROOT" ] && ok "legacy tree removed after successful merge" || bad "legacy tree removed after successful merge"
 
 echo "install-sh-test: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

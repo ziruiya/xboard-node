@@ -39,7 +39,7 @@ func sha256Hex(b []byte) string {
 }
 
 func TestDownloadVerifiedFileGoodChecksum(t *testing.T) {
-	artifact := "xboard-node-linux-amd64"
+	artifact := "snode-linux-amd64"
 	payload := []byte("fake-binary-v1")
 	manifest := sha256Hex(payload) + "  " + artifact + "\n"
 	srv := releaseServer(t, artifact, payload, manifest, http.StatusOK)
@@ -55,7 +55,7 @@ func TestDownloadVerifiedFileGoodChecksum(t *testing.T) {
 }
 
 func TestDownloadVerifiedFileBadChecksumRejected(t *testing.T) {
-	artifact := "xbctl-linux-amd64"
+	artifact := "sctl-linux-amd64"
 	payload := []byte("evil-binary")
 	manifest := sha256Hex([]byte("something-else")) + "  " + artifact + "\n"
 	srv := releaseServer(t, artifact, payload, manifest, http.StatusOK)
@@ -71,7 +71,7 @@ func TestDownloadVerifiedFileBadChecksumRejected(t *testing.T) {
 }
 
 func TestDownloadVerifiedFileMissingManifestRejected(t *testing.T) {
-	artifact := "xboard-node-linux-arm64"
+	artifact := "snode-linux-arm64"
 	payload := []byte("fake-binary")
 	srv := releaseServer(t, artifact, payload, "", http.StatusNotFound)
 
@@ -86,7 +86,7 @@ func TestDownloadVerifiedFileMissingManifestRejected(t *testing.T) {
 }
 
 func TestDownloadVerifiedFileMissingEntryRejected(t *testing.T) {
-	artifact := "xbctl-linux-arm64"
+	artifact := "sctl-linux-arm64"
 	payload := []byte("fake-binary")
 	manifest := sha256Hex(payload) + "  some-other-artifact\n"
 	srv := releaseServer(t, artifact, payload, manifest, http.StatusOK)
@@ -100,12 +100,12 @@ func TestDownloadVerifiedFileMissingEntryRejected(t *testing.T) {
 func TestParseSHA256SUMS(t *testing.T) {
 	payload := []byte("abc")
 	good := sha256Hex(payload)
-	manifest := "# comment\n" + good + " *xboard-node-linux-amd64\n" + sha256Hex([]byte("x")) + "  xbctl-linux-amd64\n"
-	got, err := parseSHA256SUMS(manifest, "xboard-node-linux-amd64")
+	manifest := "# comment\n" + good + " *snode-linux-amd64\n" + sha256Hex([]byte("x")) + "  sctl-linux-amd64\n"
+	got, err := parseSHA256SUMS(manifest, "snode-linux-amd64")
 	if err != nil || got != good {
 		t.Fatalf("parse = %q, %v; want %q", got, err, good)
 	}
-	if _, err := parseSHA256SUMS("zzzz  xboard-node-linux-amd64\n", "xboard-node-linux-amd64"); err == nil {
+	if _, err := parseSHA256SUMS("zzzz  snode-linux-amd64\n", "snode-linux-amd64"); err == nil {
 		t.Fatal("malformed digest accepted")
 	}
 	if _, err := parseSHA256SUMS(manifest, "missing-artifact"); err == nil {
@@ -123,7 +123,7 @@ func TestChecksumsURLLayout(t *testing.T) {
 	if got := checksumsURL("v1.2.3"); got != "https://github.com/ziruiya/xboard-node/releases/download/v1.2.3/SHA256SUMS" {
 		t.Fatalf("versioned checksums URL = %s", got)
 	}
-	if !strings.HasPrefix(resolveDownloadURL("xbctl-linux-amd64", "latest"), "https://github.com/ziruiya/xboard-node/releases/") {
-		t.Fatalf("download base is not the first-party repo: %s", resolveDownloadURL("xbctl-linux-amd64", "latest"))
+	if !strings.HasPrefix(resolveDownloadURL("sctl-linux-amd64", "latest"), "https://github.com/ziruiya/xboard-node/releases/") {
+		t.Fatalf("download base is not the first-party repo: %s", resolveDownloadURL("sctl-linux-amd64", "latest"))
 	}
 }

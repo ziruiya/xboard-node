@@ -28,10 +28,15 @@ func rowOffsetKey(row Row) string {
 }
 
 func browseOffsetsPath(dir string, hour int64) string {
+	return filepath.Join(dir, fmt.Sprintf(".off-%d.json", hour))
+}
+
+func legacyBrowseOffsetsPath(dir string, hour int64) string {
 	return filepath.Join(dir, fmt.Sprintf(".browseoff-%d.json", hour))
 }
 
 func loadBrowseOffsets(dir string, hour int64) map[string][2]int {
+	migrateLegacyStateFile(dir, filepath.Base(browseOffsetsPath(dir, hour)), filepath.Base(legacyBrowseOffsetsPath(dir, hour)))
 	out := map[string][2]int{}
 	data, err := os.ReadFile(browseOffsetsPath(dir, hour))
 	if err != nil {
@@ -131,10 +136,15 @@ func pruneBrowseOffsets(dir string, now time.Time) {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasPrefix(name, ".browseoff-") || !strings.HasSuffix(name, ".json") {
+		var num string
+		switch {
+		case strings.HasPrefix(name, ".off-") && strings.HasSuffix(name, ".json"):
+			num = strings.TrimSuffix(strings.TrimPrefix(name, ".off-"), ".json")
+		case strings.HasPrefix(name, ".browseoff-") && strings.HasSuffix(name, ".json"):
+			num = strings.TrimSuffix(strings.TrimPrefix(name, ".browseoff-"), ".json")
+		default:
 			continue
 		}
-		num := strings.TrimSuffix(strings.TrimPrefix(name, ".browseoff-"), ".json")
 		if h, err := strconv.ParseInt(num, 10, 64); err == nil && h < cutoff {
 			_ = os.Remove(filepath.Join(dir, name))
 		}

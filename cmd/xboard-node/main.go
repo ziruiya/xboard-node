@@ -36,7 +36,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("xboard-node %s (built %s)\n", version, buildTime)
+		fmt.Printf("snode %s (built %s)\n", version, buildTime)
 		os.Exit(0)
 	}
 
@@ -128,7 +128,7 @@ func runWithReload(instances []*config.Config, configPath string) {
 				release, err = relay.AcquireGeneration(instance.Kernel.ConfigDir)
 			}
 			if err != nil {
-				nlog.Core().Error("relay cannot acquire traffic state. xboard-node process exiting before startup", "instance", instance.InstanceID, "error", err)
+				nlog.Core().Error("relay cannot acquire traffic state. snode process exiting before startup", "instance", instance.InstanceID, "error", err)
 				os.Exit(exitGenerationLease)
 			}
 			releases = append(releases, release)

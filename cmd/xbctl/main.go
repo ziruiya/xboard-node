@@ -27,14 +27,27 @@ import (
 )
 
 const (
-	defaultConfigPath      = "/etc/xboard-node/config.yml"
-	defaultMetaPath        = "/etc/xboard-node/install-meta.json"
-	defaultCredentialsPath = "/etc/xboard-node/credentials.env"
-	defaultBinaryPath      = "/usr/local/bin/xboard-node"
-	defaultCLIPath         = "/usr/local/bin/xbctl"
-	serviceName            = "xboard-node.service"
-	serviceFilePath        = "/etc/systemd/system/xboard-node.service"
-	defaultInstallRoot     = "/etc/xboard-node"
+	defaultConfigPath      = "/etc/snode/config.yml"
+	defaultMetaPath        = "/etc/snode/install-meta.json"
+	defaultCredentialsPath = "/etc/snode/credentials.env"
+	defaultBinaryPath      = "/usr/local/bin/snode"
+	defaultCLIPath         = "/usr/local/bin/sctl"
+	serviceName            = "snode.service"
+	serviceFilePath        = "/etc/systemd/system/snode.service"
+	defaultInstallRoot     = "/etc/snode"
+
+	// Pre-rename install layout, recognised only so upgrade can
+	// migrate an existing install to the neutral names above.
+	legacyConfigPath      = "/etc/xboard-node/config.yml"
+	legacyMetaPath        = "/etc/xboard-node/install-meta.json"
+	legacyCredentialsPath = "/etc/xboard-node/credentials.env"
+	legacyBinaryPath      = "/usr/local/bin/xboard-node"
+	legacyCLIPath         = "/usr/local/bin/xbctl"
+	legacyServiceName     = "xboard-node.service"
+	legacyServiceFilePath = "/etc/systemd/system/xboard-node.service"
+	legacyInstallRoot     = "/etc/xboard-node"
+	legacyCLISymlink      = "/usr/bin/xbctl"
+	defaultCLISymlink     = "/usr/bin/sctl"
 )
 
 var (
@@ -43,8 +56,20 @@ var (
 
 	// downloadBase is the first-party release source for this fork. It must
 	// stay identical to install.sh's DEFAULT_DOWNLOAD_BASE (F-N-01-15).
+	// SNODE_DOWNLOAD_BASE, when set, overrides it (FP-N-08/09); the
+	// SHA256SUMS manifest is always derived from the same effective
+	// base as the artifacts (FIX-N1 same-source rule).
 	downloadBase = "https://github.com/ziruiya/xboard-node/releases"
 )
+
+// effectiveDownloadBase returns SNODE_DOWNLOAD_BASE when set,
+// otherwise the built-in downloadBase default.
+func effectiveDownloadBase() string {
+	if v := os.Getenv("SNODE_DOWNLOAD_BASE"); v != "" {
+		return strings.TrimSuffix(v, "/")
+	}
+	return downloadBase
+}
 
 type instanceRow struct {
 	ID      string `json:"id"`
@@ -198,7 +223,7 @@ func run(args []string) error {
 	case "uninstall":
 		return runUninstall(args[1:])
 	case "version", "-v", "--version":
-		fmt.Printf("xbctl %s (built %s)\n", version, buildTime)
+		fmt.Printf("sctl %s (built %s)\n", version, buildTime)
 		return nil
 	case "config":
 		return runConfig(args[1:])
@@ -211,41 +236,41 @@ func run(args []string) error {
 }
 
 func printUsage() {
-	fmt.Println(`xbctl commands:
-  xbctl help
-  xbctl status
-  xbctl list [--output text|json]
-  xbctl instance list [--output text|json]
-  xbctl instance get <id> [--output text|json]
-  xbctl config init --mode node|machine --panel-url URL --token TOKEN [flags]
-  xbctl config health-port [--config PATH]
-  xbctl service status|start|stop|restart|enable|disable|logs
-  xbctl health
-  xbctl bind add-node --panel-url URL --token TOKEN --node-id ID [--node-type TYPE] [--kernel singbox|xray]
-  xbctl bind add-machine --panel-url URL --token TOKEN --machine-id ID [--kernel singbox|xray]
-  xbctl bind remove <instance-id>
-  xbctl bind remove-node --panel URL --node-id ID
-  xbctl bind remove-machine --panel URL --machine-id ID
-  xbctl upgrade [--version VERSION]
-  xbctl uninstall [--purge] [--yes]
-  xbctl version
+	fmt.Println(`sctl commands:
+  sctl help
+  sctl status
+  sctl list [--output text|json]
+  sctl instance list [--output text|json]
+  sctl instance get <id> [--output text|json]
+  sctl config init --mode node|machine --panel-url URL --token TOKEN [flags]
+  sctl config health-port [--config PATH]
+  sctl service status|start|stop|restart|enable|disable|logs
+  sctl health
+  sctl bind add-node --panel-url URL --token TOKEN --node-id ID [--node-type TYPE] [--kernel singbox|xray]
+  sctl bind add-machine --panel-url URL --token TOKEN --machine-id ID [--kernel singbox|xray]
+  sctl bind remove <instance-id>
+  sctl bind remove-node --panel URL --node-id ID
+  sctl bind remove-machine --panel URL --machine-id ID
+  sctl upgrade [--version VERSION]
+  sctl uninstall [--purge] [--yes]
+  sctl version
 
 shortcuts:
-  xbctl start|stop|restart        = xbctl service start|stop|restart
-  xbctl log|logs                  = xbctl service logs
-  xbctl bind-node ...             = xbctl bind add-node ...
-  xbctl bind-machine ...          = xbctl bind add-machine ...
-  xbctl unbind-node ...           = xbctl bind remove-node ...
-  xbctl unbind-machine ...        = xbctl bind remove-machine ...`)
+  sctl start|stop|restart        = sctl service start|stop|restart
+  sctl log|logs                  = sctl service logs
+  sctl bind-node ...             = sctl bind add-node ...
+  sctl bind-machine ...          = sctl bind add-machine ...
+  sctl unbind-node ...           = sctl bind remove-node ...
+  sctl unbind-machine ...        = sctl bind remove-machine ...`)
 }
 
 func runStatus() error {
-	fmt.Println("xboard-node status")
+	fmt.Println("snode status")
 	fmt.Println()
 
 	// Version from install-meta.json
 	ver := "unknown"
-	if meta, err := loadInstallMeta(defaultMetaPath); err == nil {
+	if meta, err := loadInstallMetaCompat(); err == nil {
 		ver = meta.Version
 	}
 	fmt.Printf("  version:  %s\n", ver)
@@ -288,7 +313,7 @@ func runInstance(args []string) error {
 		return fmt.Errorf("unknown instance command: %s", args[0])
 	}
 	if len(args) < 2 {
-		return errors.New("usage: xbctl instance get <id> [--output text|json]")
+		return errors.New("usage: sctl instance get <id> [--output text|json]")
 	}
 	id := args[1]
 	output := parseOutput(args[2:])
@@ -306,7 +331,7 @@ func runInstance(args []string) error {
 
 func runService(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: xbctl service <status|start|stop|restart|enable|disable|logs>")
+		return errors.New("usage: sctl service <status|start|stop|restart|enable|disable|logs>")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -336,7 +361,7 @@ func runHealth() error {
 
 func runBind(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: xbctl bind <add-node|add-machine|remove-node|remove-machine> ...")
+		return errors.New("usage: sctl bind <add-node|add-machine|remove-node|remove-machine> ...")
 	}
 	if err := ensureRoot("bind"); err != nil {
 		return err
@@ -362,7 +387,7 @@ func runBind(args []string) error {
 		return removeBinding(panel, 0, machineID, "")
 	case "remove":
 		if len(rest) == 0 {
-			return errors.New("usage: xbctl bind remove <instance-id>")
+			return errors.New("usage: sctl bind remove <instance-id>")
 		}
 		return removeBinding("", 0, 0, rest[0])
 	default:
@@ -406,6 +431,9 @@ func runUpgrade(args []string) error {
 	if err := ensureRoot("upgrade"); err != nil {
 		return err
 	}
+	if err := migrateLegacyInstallIfPresent(); err != nil {
+		return err
+	}
 
 	version := "latest"
 	for i := 0; i < len(args); i++ {
@@ -424,11 +452,11 @@ func runUpgrade(args []string) error {
 
 	binaryDir := filepath.Dir(defaultBinaryPath)
 	cliDir := filepath.Dir(defaultCLIPath)
-	newBinary := filepath.Join(binaryDir, ".xboard-node.new")
-	newCLI := filepath.Join(cliDir, ".xbctl.new")
+	newBinary := filepath.Join(binaryDir, ".snode.new")
+	newCLI := filepath.Join(cliDir, ".sctl.new")
 
-	binaryArtifact := fmt.Sprintf("xboard-node-linux-%s", arch)
-	cliArtifact := fmt.Sprintf("xbctl-linux-%s", arch)
+	binaryArtifact := fmt.Sprintf("snode-linux-%s", arch)
+	cliArtifact := fmt.Sprintf("sctl-linux-%s", arch)
 	binaryURL := resolveDownloadURL(binaryArtifact, version)
 	cliURL := resolveDownloadURL(cliArtifact, version)
 
@@ -440,14 +468,14 @@ func runUpgrade(args []string) error {
 	fmt.Printf("Downloading %s...\n", cliURL)
 	if err := downloadVerifiedFile(cliURL, cliArtifact, version, newCLI); err != nil {
 		os.Remove(newBinary)
-		return fmt.Errorf("download xbctl: %w", err)
+		return fmt.Errorf("download sctl: %w", err)
 	}
 
 	if err := os.Chmod(newBinary, 0o755); err != nil {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("chmod binary: %w", err))
 	}
 	if err := os.Chmod(newCLI, 0o755); err != nil {
-		return cleanupFiles(newBinary, newCLI, fmt.Errorf("chmod xbctl: %w", err))
+		return cleanupFiles(newBinary, newCLI, fmt.Errorf("chmod sctl: %w", err))
 	}
 
 	// Validate downloaded binaries
@@ -455,7 +483,7 @@ func runUpgrade(args []string) error {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("binary version check failed: %s", string(out)))
 	}
 	if out, err := exec.Command(newCLI, "version").CombinedOutput(); err != nil {
-		return cleanupFiles(newBinary, newCLI, fmt.Errorf("xbctl version check failed: %s", string(out)))
+		return cleanupFiles(newBinary, newCLI, fmt.Errorf("sctl version check failed: %s", string(out)))
 	}
 
 	// Backup existing binaries
@@ -469,7 +497,7 @@ func runUpgrade(args []string) error {
 	}
 	if fileExists(defaultCLIPath) {
 		if err := copyFile(defaultCLIPath, backupCLI); err != nil {
-			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup xbctl: %w", err))
+			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup sctl: %w", err))
 		}
 	}
 
@@ -482,12 +510,13 @@ func runUpgrade(args []string) error {
 			os.Rename(backupBinary, defaultBinaryPath)
 		}
 		os.Remove(newCLI)
-		return fmt.Errorf("replace xbctl: %w", err)
+		return fmt.Errorf("replace sctl: %w", err)
 	}
 
-	// Recreate /usr/bin/xbctl symlink
-	os.Remove("/usr/bin/xbctl")
-	os.Symlink(defaultCLIPath, "/usr/bin/xbctl")
+	// Recreate /usr/bin/sctl symlink and drop the legacy sctl one.
+	os.Remove(legacyCLISymlink)
+	os.Remove(defaultCLISymlink)
+	os.Symlink(defaultCLIPath, defaultCLISymlink)
 
 	// Restart service
 	fmt.Println("Restarting service...")
@@ -503,7 +532,7 @@ func runUpgrade(args []string) error {
 		}
 		if fileExists(backupCLI) {
 			if e := os.Rename(backupCLI, defaultCLIPath); e != nil {
-				fmt.Printf("Warning: rollback xbctl failed: %v\n", e)
+				fmt.Printf("Warning: rollback sctl failed: %v\n", e)
 				rollbackOK = false
 			}
 		}
@@ -610,7 +639,7 @@ func runUninstall(args []string) error {
 
 	// Remove binaries
 	// Remove binaries and symlinks
-	for _, p := range []string{defaultBinaryPath, defaultCLIPath, "/usr/bin/xbctl"} {
+	for _, p := range []string{defaultBinaryPath, defaultCLIPath, defaultCLISymlink, legacyBinaryPath, legacyCLIPath, legacyCLISymlink} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			warnings = append(warnings, fmt.Sprintf("remove %s: %v", p, err))
 		}
@@ -648,9 +677,9 @@ func ensureRoot(cmd string) error {
 
 func resolveDownloadURL(artifact, version string) string {
 	if version == "latest" {
-		return downloadBase + "/latest/download/" + artifact
+		return effectiveDownloadBase() + "/latest/download/" + artifact
 	}
-	return downloadBase + "/download/" + version + "/" + artifact
+	return effectiveDownloadBase() + "/download/" + version + "/" + artifact
 }
 
 func downloadFile(url, dest string) error {
@@ -682,9 +711,9 @@ func downloadFile(url, dest string) error {
 // come from the same source as the binaries they describe.
 func checksumsURL(version string) string {
 	if version == "latest" {
-		return downloadBase + "/latest/download/SHA256SUMS"
+		return effectiveDownloadBase() + "/latest/download/SHA256SUMS"
 	}
-	return downloadBase + "/download/" + version + "/SHA256SUMS"
+	return effectiveDownloadBase() + "/download/" + version + "/SHA256SUMS"
 }
 
 // fetchExpectedSHA256 downloads the release SHA256SUMS manifest and returns
@@ -841,7 +870,7 @@ func parseRemoveNodeArgs(args []string) (string, int, error) {
 		}
 	}
 	if strings.TrimSpace(panel) == "" || nodeID <= 0 {
-		return "", 0, errors.New("usage: xbctl bind remove-node --panel URL --node-id ID")
+		return "", 0, errors.New("usage: sctl bind remove-node --panel URL --node-id ID")
 	}
 	return strings.TrimSpace(panel), nodeID, nil
 }
@@ -872,7 +901,7 @@ func parseRemoveMachineArgs(args []string) (string, int, error) {
 		}
 	}
 	if strings.TrimSpace(panel) == "" || machineID <= 0 {
-		return "", 0, errors.New("usage: xbctl bind remove-machine --panel URL --machine-id ID")
+		return "", 0, errors.New("usage: sctl bind remove-machine --panel URL --machine-id ID")
 	}
 	return strings.TrimSpace(panel), machineID, nil
 }
@@ -951,7 +980,7 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 		runCommand("systemctl", "stop", serviceName)
 		fmt.Printf("removed %d binding(s)\n", len(removed))
 		fmt.Println("All bindings removed. Service stopped.")
-		fmt.Println("Use 'xbctl bind add-node/add-machine' to add a new binding, or 'xbctl uninstall' to fully uninstall.")
+		fmt.Println("Use 'sctl bind add-node/add-machine' to add a new binding, or 'sctl uninstall' to fully uninstall.")
 		return nil
 	}
 
@@ -1048,7 +1077,7 @@ func validatePreservableConfigKeys(data []byte) error {
 	for i := 0; i+1 < len(rootNode.Content); i += 2 {
 		key := rootNode.Content[i].Value
 		if !knownRootConfigKeys[key] {
-			return fmt.Errorf("config field %q is not preserved by xbctl; refusing to rewrite config", key)
+			return fmt.Errorf("config field %q is not preserved by sctl; refusing to rewrite config", key)
 		}
 		if key != "instances" {
 			continue
@@ -1064,7 +1093,7 @@ func validatePreservableConfigKeys(data []byte) error {
 			for j := 0; j+1 < len(item.Content); j += 2 {
 				ikey := item.Content[j].Value
 				if !knownInstanceKeys[ikey] {
-					return fmt.Errorf("instance field %q is not preserved by xbctl; refusing to rewrite config", ikey)
+					return fmt.Errorf("instance field %q is not preserved by sctl; refusing to rewrite config", ikey)
 				}
 			}
 		}
@@ -1269,7 +1298,7 @@ func log3ConfigNonZero(c config.Log3Config) bool {
 // a truncated or empty config behind.
 func writeFileAtomicWithBackup(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".xbctl-write-*")
+	tmp, err := os.CreateTemp(dir, ".sctl-write-*")
 	if err != nil {
 		return fmt.Errorf("create temp config: %w", err)
 	}
@@ -1390,7 +1419,7 @@ func collectInstanceRows() ([]instanceRow, error) {
 }
 
 func collectRowsFromMeta() ([]instanceRow, error) {
-	meta, err := loadInstallMeta(defaultMetaPath)
+	meta, err := loadInstallMetaCompat()
 	if err != nil {
 		return nil, err
 	}
@@ -1494,7 +1523,7 @@ func healthStatus() string {
 
 func instanceAwareHealth() string {
 	port := 0
-	if meta, err := loadInstallMeta(defaultMetaPath); err == nil {
+	if meta, err := loadInstallMetaCompat(); err == nil {
 		for _, inst := range meta.Instances {
 			if inst.HealthPort > 0 {
 				port = inst.HealthPort
@@ -1563,7 +1592,7 @@ func latestInstanceID(instances []*config.Config) string {
 
 func regenerateServiceFile() error {
 	unit := fmt.Sprintf(`[Unit]
-Description=Xboard Node Backend
+Description=Node Backend
 Documentation=https://github.com/ziruiya/xboard-node
 After=network-online.target
 Wants=network-online.target
@@ -1598,7 +1627,7 @@ func machineIDPtr(cfg *config.Config) *int {
 
 func runConfig(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: xbctl config <init|health-port>")
+		return errors.New("usage: sctl config <init|health-port>")
 	}
 	switch args[0] {
 	case "init":
@@ -1717,7 +1746,10 @@ func runConfigInit(args []string) error {
 	if token == "" {
 		// Prefer the environment so installers do not have to expose the
 		// token in the process argument list (/proc/<pid>/cmdline).
-		token = os.Getenv("XBCTL_TOKEN")
+		token = os.Getenv("SCTL_TOKEN")
+		if token == "" {
+			token = os.Getenv("XBCTL_TOKEN")
+		}
 	}
 	if mode == "" {
 		return errors.New("--mode is required (node or machine)")
@@ -1766,7 +1798,7 @@ func runConfigInit(args []string) error {
 	inst.InstanceID = instanceID
 
 	if installRoot == "" {
-		installRoot = "/etc/xboard-node"
+		installRoot = "/etc/snode"
 	}
 	inst.Kernel.ConfigDir = filepath.Join(installRoot, "instances", instanceID)
 
@@ -2029,4 +2061,99 @@ func runConfigHealthPort(args []string) error {
 		fmt.Println(root.Config.HealthPort)
 	}
 	return nil
+}
+
+// ── Legacy install migration (FP-N-27 / FP-N-08-09 tail) ──────────
+
+// migrateLegacyInstallFiles moves a pre-rename install tree to the
+// neutral layout using the package-level install paths.
+func migrateLegacyInstallFiles() error {
+	return migrateLegacyInstallFilesAt(legacyInstallRoot, defaultInstallRoot,
+		[]string{legacyBinaryPath, legacyCLIPath, legacyCLISymlink},
+		legacyServiceFilePath, serviceFilePath, defaultBinaryPath, defaultCLIPath)
+}
+
+// migrateLegacyInstallFilesAt is the testable core: the legacy config
+// root is renamed to the new root when the new root does not exist
+// yet; when both exist, files missing at the destination are moved
+// over (never overwriting new-layout state) and the legacy tree is
+// removed. Legacy binaries and the legacy service unit file are
+// removed (their replacements are written by upgrade/install).
+func migrateLegacyInstallFilesAt(legacyRoot, newRoot string, legacyBins []string, legacyUnit, newUnit, newBinary, newCLI string) error {
+	if legacyRoot == newRoot {
+		return nil
+	}
+	if _, err := os.Stat(legacyRoot); err == nil {
+		if _, err := os.Stat(newRoot); os.IsNotExist(err) {
+			if err := os.Rename(legacyRoot, newRoot); err != nil {
+				return fmt.Errorf("migrate legacy install root: %w", err)
+			}
+		} else {
+			err := filepath.Walk(legacyRoot, func(path string, info fs.FileInfo, err error) error {
+				if err != nil {
+					return err
+				}
+				rel, err := filepath.Rel(legacyRoot, path)
+				if err != nil {
+					return err
+				}
+				dst := filepath.Join(newRoot, rel)
+				if info.IsDir() {
+					return os.MkdirAll(dst, info.Mode().Perm())
+				}
+				if _, err := os.Stat(dst); err == nil {
+					return nil // never overwrite new-layout state
+				}
+				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+					return err
+				}
+				return os.Rename(path, dst)
+			})
+			if err != nil {
+				return fmt.Errorf("merge legacy install root: %w", err)
+			}
+			if err := os.RemoveAll(legacyRoot); err != nil {
+				return fmt.Errorf("remove legacy install root: %w", err)
+			}
+		}
+	}
+	for _, legacyBin := range legacyBins {
+		if legacyBin != newBinary && legacyBin != newCLI {
+			_ = os.Remove(legacyBin)
+		}
+	}
+	if legacyUnit != newUnit {
+		_ = os.Remove(legacyUnit)
+	}
+	return nil
+}
+
+// migrateLegacyService stops/disables the pre-rename systemd unit
+// (best effort) before migrateLegacyInstallFiles removes its file.
+func migrateLegacyService() {
+	if !fileExists(legacyServiceFilePath) {
+		return
+	}
+	_ = runCommand("systemctl", "stop", legacyServiceName)
+	_ = runCommand("systemctl", "disable", legacyServiceName)
+}
+
+// migrateLegacyInstallIfPresent runs the full legacy migration when
+// any trace of a pre-rename install exists.
+func migrateLegacyInstallIfPresent() error {
+	if _, err := os.Stat(legacyInstallRoot); err != nil && !fileExists(legacyServiceFilePath) && !fileExists(legacyBinaryPath) {
+		return nil
+	}
+	migrateLegacyService()
+	return migrateLegacyInstallFiles()
+}
+
+// loadInstallMetaCompat reads install meta from the new path,
+// falling back to the legacy path so old meta fields stay readable
+// before migration has run.
+func loadInstallMetaCompat() (*installMeta, error) {
+	if meta, err := loadInstallMeta(defaultMetaPath); err == nil {
+		return meta, nil
+	}
+	return loadInstallMeta(legacyMetaPath)
 }

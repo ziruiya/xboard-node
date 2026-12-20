@@ -18,7 +18,7 @@ Node backend for Xboard. Supports `sing-box` / `xray-core` dual kernels.
 
 ```bash
 docker run -d --restart=always --network=host \
-  -e apiHost=https://panel.com -e apiKey=TOKEN -e nodeID=1 \
+  -e PANEL_URL=https://panel.com -e PANEL_TOKEN=TOKEN -e PANEL_NODE_ID=1 \
   ghcr.io/ziruiya/xboard-node:latest
 ```
 
@@ -42,17 +42,17 @@ curl -fsSL https://raw.githubusercontent.com/ziruiya/xboard-node/dev/install.sh 
 curl -fsSL https://raw.githubusercontent.com/ziruiya/xboard-node/dev/install.sh | \
   sudo bash -s -- --mode machine --panel https://panel.example.com --token TOKEN --machine-id 1
 
-## xbctl
+## sctl
 
-Run `xbctl` after installation for help. Common commands:
+Run `sctl` after installation for help. Common commands:
 
 ```bash
-xbctl list                          # list all instances
-xbctl status                        # running status
-xbctl bind add-node --panel URL --token TOKEN --node-id 1
-xbctl bind add-machine --panel URL --token TOKEN --machine-id 1
-xbctl bind remove-node --panel URL --node-id 1
-xbctl service restart
+sctl list                          # list all instances
+sctl status                        # running status
+sctl bind add-node --panel URL --token TOKEN --node-id 1
+sctl bind add-machine --panel URL --token TOKEN --machine-id 1
+sctl bind remove-node --panel URL --node-id 1
+sctl service restart
 ```
 
 ## Configuration
@@ -68,3 +68,5 @@ Legacy single-panel config is fully compatible. Appending bindings auto-migrates
 ## License
 
 MPL-2.0.
+
+Legacy environment names (apiHost/API_HOST, apiKey/API_KEY, nodeID/NODE_ID, nodeType/NODE_TYPE, kernel/KERNEL_TYPE, domain/DOMAIN) remain accepted as fallbacks for one release; the PANEL_* names above take precedence.

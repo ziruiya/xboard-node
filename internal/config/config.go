@@ -310,7 +310,7 @@ func (rc *RootConfig) assignInstanceIDs() error {
 func configBaseDir(configPath string) string {
 	abs, err := filepath.Abs(configPath)
 	if err != nil {
-		return "/etc/xboard-node"
+		return "/etc/snode"
 	}
 	return filepath.Dir(abs)
 }
@@ -397,21 +397,21 @@ func envFirst(names ...string) string {
 }
 
 func (c *Config) applyEnvOverrides() {
-	if v := envFirst("apiHost", "API_HOST"); v != "" {
+	if v := envFirst("PANEL_URL", "apiHost", "API_HOST"); v != "" {
 		c.Panel.URL = v
 	}
-	if v := envFirst("apiKey", "API_KEY"); v != "" {
+	if v := envFirst("PANEL_TOKEN", "apiKey", "API_KEY"); v != "" {
 		c.Panel.Token = v
 	}
-	if v := envFirst("nodeID", "NODE_ID"); v != "" {
+	if v := envFirst("PANEL_NODE_ID", "nodeID", "NODE_ID"); v != "" {
 		if id, err := strconv.Atoi(v); err == nil {
 			c.Panel.NodeID = id
 		}
 	}
-	if v := envFirst("nodeType", "NODE_TYPE"); v != "" {
+	if v := envFirst("PANEL_NODE_TYPE", "nodeType", "NODE_TYPE"); v != "" {
 		c.Panel.NodeType = v
 	}
-	if v := envFirst("kernel", "KERNEL_TYPE"); v != "" {
+	if v := envFirst("PANEL_KERNEL", "kernel", "KERNEL_TYPE"); v != "" {
 		c.Kernel.Type = v
 	}
 	if v := envFirst("certFile", "CERT_FILE"); v != "" {
@@ -420,7 +420,7 @@ func (c *Config) applyEnvOverrides() {
 	if v := envFirst("keyFile", "KEY_FILE"); v != "" {
 		c.Cert.KeyFile = v
 	}
-	if v := envFirst("domain", "DOMAIN"); v != "" {
+	if v := envFirst("PANEL_DOMAIN", "domain", "DOMAIN"); v != "" {
 		c.Cert.Domain = v
 		c.Cert.AutoTLS = true
 	}

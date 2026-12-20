@@ -1,4 +1,4 @@
-# Xboard Node Configuration
+# Node Configuration
 # Top-level settings are inherited by all instances. Instance overrides take precedence.
 
 # ── Single node (simplest) ──
@@ -24,3 +24,7 @@
 #       token: "machine-token-2"
 #     log:
 #       level: "debug"   # override for this instance only
+
+# Environment variable overrides (neutral names primary, legacy names
+# accepted as fallbacks): PANEL_URL, PANEL_TOKEN, PANEL_NODE_ID,
+# PANEL_NODE_TYPE, PANEL_KERNEL, PANEL_DOMAIN.

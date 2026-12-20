@@ -211,6 +211,7 @@ func NewRing(dir string, machineID int, token string) (*Ring, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	migrateLegacyStateFile(dir, ".spill.log", ".folded-spill.log")
 	r := &Ring{
 		dir: dir, key: key, pins: make(map[string]time.Time), pinSpecs: make(map[string]*pinSpec),
 		activeRunFiles: make(map[string]struct{}), foldedLogLimit: foldedLogLimit,
@@ -364,7 +365,7 @@ func canonicalHash16(v interface{}) [foldedHashSize]byte {
 
 func foldedLogName(g groupKey) string {
 	if g.spill {
-		return ".folded-spill.log"
+		return ".spill.log"
 	}
 	sum := canonicalHash16(g)
 	return ".folded-" + hex.EncodeToString(sum[:]) + ".log"
@@ -832,6 +833,9 @@ func (r *Ring) nonEvictableLocked(name string) bool {
 		return true
 	}
 	if strings.HasPrefix(name, ".folded-") && strings.HasSuffix(name, ".log") {
+		return true
+	}
+	if name == ".spill.log" {
 		return true
 	}
 	return r.isPinnedLocked(name)

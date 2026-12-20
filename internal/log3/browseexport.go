@@ -28,9 +28,10 @@ import (
 // to avoid re-sending applied hours and to honour repair requests.
 
 const (
-	browsePartMaxRows  = 20000
-	browseStateFile    = ".browse-state.json"
-	browseStateVersion = 1
+	browsePartMaxRows     = 20000
+	browseStateFile       = ".state.json"
+	legacyBrowseStateFile = ".browse-state.json"
+	browseStateVersion    = 1
 )
 
 // LiteRow is the wire and fingerprint unit of BrowseLog.
@@ -139,6 +140,9 @@ type browseState struct {
 }
 
 func loadBrowseState(path string, now time.Time) *browseState {
+	if filepath.Base(path) == browseStateFile {
+		migrateLegacyStateFile(filepath.Dir(path), browseStateFile, legacyBrowseStateFile)
+	}
 	st := &browseState{Version: browseStateVersion, StartedAt: now.Unix(), Exported: map[string]string{}, Disputed: map[string]string{}}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -280,6 +284,7 @@ type BrowseExporter struct {
 }
 
 func NewBrowseExporter(baseURL, token string, machineID, nodeID int, ring *Ring, agg *Aggregator, hitsDefault bool) *BrowseExporter {
+	migrateLegacyStateFile(ring.Dir(), browseStateFile, legacyBrowseStateFile)
 	statePath := filepath.Join(ring.Dir(), browseStateFile)
 	return &BrowseExporter{
 		client: NewBrowseClient(baseURL, token, machineID, nodeID),

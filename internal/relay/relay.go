@@ -59,7 +59,8 @@ import (
 const (
 	pollInterval    = 20 * time.Second
 	trafficInterval = 30 * time.Second
-	stateFileName   = "relay-state.json"
+	stateFileName   = "state.json"
+	legacyStateFile = "relay-state.json"
 
 	fdWarnRatio = 0.70
 	fdStopRatio = 0.85
@@ -221,7 +222,7 @@ type Manager struct {
 }
 
 // NewManager creates the relay manager. stateDir is where the durable
-// traffic state lives (the agent's kernel config dir, /etc/xboard-node
+// traffic state lives (the agent's kernel config dir, /etc/snode
 // in production).
 func NewManager(client *panel.Client, machineID int, stateDir string) *Manager {
 	if stateDir == "" {
@@ -1370,6 +1371,7 @@ func AcquireGeneration(stateDir string) (func(), error) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return nil, err
 	}
+	migrateLegacyStateFile(stateDir)
 	lease, err := os.OpenFile(filepath.Join(stateDir, stateFileName)+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -1387,7 +1389,23 @@ func (m *Manager) statePath() string {
 	return filepath.Join(m.stateDir, stateFileName)
 }
 
+// migrateLegacyStateFile renames the pre-rename state file
+// (relay-state.json) to the neutral name (state.json) when only the
+// legacy file exists, so an upgraded node never loses traffic state.
+func migrateLegacyStateFile(dir string) {
+	newPath := filepath.Join(dir, stateFileName)
+	if _, err := os.Stat(newPath); err == nil {
+		return
+	}
+	legacyPath := filepath.Join(dir, legacyStateFile)
+	if _, err := os.Stat(legacyPath); err != nil {
+		return
+	}
+	_ = os.Rename(legacyPath, newPath)
+}
+
 func (m *Manager) loadState() {
+	migrateLegacyStateFile(m.stateDir)
 	m.state = newDiskState()
 	raw, err := os.ReadFile(m.statePath())
 	if err != nil {
