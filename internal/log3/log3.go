@@ -702,8 +702,12 @@ func (r *Ring) consumeFoldedLog(g groupKey, consumed int64) error {
 			writeOffset += int64(n)
 		}
 		if readErr != nil {
-			_ = f.Close()
+			// A short final read reports io.EOF together with n > 0:
+			// the tail has been moved, so fall through to Truncate
+			// while the file is still open (F-N-17-20: truncating a
+			// closed file made every partial consume fail).
 			if !errors.Is(readErr, io.EOF) {
+				_ = f.Close()
 				return readErr
 			}
 			break
@@ -1319,6 +1323,7 @@ type AggregatorStats struct {
 	TruncatedGroups            []TruncatedGroup `json:"truncated_groups"`
 	SpillGroup                 TruncatedGroup   `json:"spill_group"`
 	SpilledOmittedKeys         int64            `json:"spilled_omitted_keys"`
+	LateSealedDropped          int64            `json:"late_sealed_dropped"`
 	MemoryBytes                int              `json:"memory_bytes"`
 	MemoryBudgetBytes          int              `json:"memory_budget_bytes"`
 	FlushWorkspaceReserveBytes int              `json:"flush_workspace_reserve_bytes"`
@@ -1338,6 +1343,9 @@ type Aggregator struct {
 	// has been appended to the ring in full: every observation
 	// timestamped before it is durable in the ring.
 	sealedThrough time.Time
+	// lateSealedDropped counts observations Record refused because
+	// their hour was already sealed (see Record).
+	lateSealedDropped int64
 	// Rows, overflow accumulators, folded keys, and folded-log metadata are charged
 	// from Record until their successful Append or final drop.
 	memoryBytes        int
@@ -1376,6 +1384,7 @@ func (a *Aggregator) Stats() AggregatorStats {
 		TruncatedGroups:    make([]TruncatedGroup, 0, len(a.truncatedGroups)),
 		SpillGroup:         spillGroupStats(a.spillGroup),
 		SpilledOmittedKeys: a.spilledOmittedKeys,
+		LateSealedDropped:  a.lateSealedDropped,
 		MemoryBytes:        a.memoryBytes, MemoryBudgetBytes: MemoryBudget,
 		FlushWorkspaceReserveBytes: FlushWorkspaceReserve,
 	}
@@ -1441,6 +1450,15 @@ func (a *Aggregator) Record(obs Observation) {
 	defer a.mu.Unlock()
 	off := int(obs.Window.Sub(HourStart(obs.Window)).Seconds())
 	obs.Window = HourStart(obs.Window)
+	if !a.sealedThrough.IsZero() && !obs.Window.Add(time.Hour).After(a.sealedThrough) {
+		// The observation's hour ended at or before the published
+		// flush watermark: the hour is sealed and can no longer gain
+		// rows or late folds (F-N-17-44). Refuse the observation
+		// instead of silently reopening the sealed hour, and count
+		// the drop so the loss stays visible via Stats.
+		a.lateSealedDropped++
+		return
+	}
 	if obs.NodeID == 0 {
 		obs.NodeID = a.nodeID
 	}
@@ -1714,6 +1732,13 @@ func (a *Aggregator) Flush() error {
 	for g, truncated := range a.foldedLogGroups {
 		foldedLogGroups[g] = truncated
 	}
+	// Snapshot truncatedGroups while a.mu is still held: the appends
+	// loop below runs unlocked, and reading the live map there raced
+	// with concurrent Record writes (F-N-17-53).
+	truncatedSnapshot := make(map[groupKey]bool, len(a.truncatedGroups))
+	for g := range a.truncatedGroups {
+		truncatedSnapshot[g] = true
+	}
 	recordErr := a.recordErr
 	a.rows = make(map[key]*Row)
 	a.overflowRows = make(map[groupKey]*Row)
@@ -1754,8 +1779,7 @@ func (a *Aggregator) Flush() error {
 			appends = append(appends, appendItem{row: *r, retryRows: []*Row{r}})
 		}
 		budgetOverflow := overflowRows[g]
-		_, truncated := a.truncatedGroups[g]
-		truncated = truncated || foldedLogGroups[g]
+		truncated := truncatedSnapshot[g] || foldedLogGroups[g]
 		if len(omittedRows) > 0 || budgetOverflow != nil || len(foldedKeys[g]) > 0 || groupsWithLogs[g] > 0 || foldedLogGroups[g] || truncated {
 			base := (*Row)(nil)
 			if len(kept) > 0 {
@@ -1819,42 +1843,52 @@ func (a *Aggregator) Flush() error {
 			})
 		}
 	}
+	// requeuePending returns not-yet-appended items to the live
+	// aggregator tables so a later Flush can retry them. The caller
+	// must hold a.mu. Any failure partway through the append loop —
+	// Append itself, folded-log consumption, or the remaining-size
+	// check — must requeue every item it has not appended, otherwise
+	// the swapped-out evidence rows are silently lost (F-N-17-2,
+	// F-N-17-57).
+	requeuePending := func(pending []appendItem) {
+		for _, item := range pending {
+			for _, row := range item.retryRows {
+				a.mergeRowLocked(row)
+			}
+			if item.retryOverflow != nil {
+				g := a.groupKeyFromRow(*item.retryOverflow)
+				if existing := a.overflowRows[g]; existing != nil {
+					addRowStats(existing, item.retryOverflow)
+					a.memoryBytes -= rowMemoryCost
+				} else {
+					copy := *item.retryOverflow
+					a.overflowRows[g] = &copy
+				}
+				if len(item.retryFoldedKeys) > 0 {
+					if a.foldedKeys[g] == nil {
+						a.foldedKeys[g] = make(map[key]struct{}, len(item.retryFoldedKeys))
+					}
+					for foldedKey := range item.retryFoldedKeys {
+						if _, exists := a.foldedKeys[g][foldedKey]; exists {
+							a.memoryBytes -= rowMemoryCost
+						} else {
+							a.foldedKeys[g][foldedKey] = struct{}{}
+						}
+					}
+				}
+				a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g]))
+			}
+			if item.foldedLogGroup {
+				g := a.groupKeyFromRow(item.row)
+				a.restoreFoldedLogGroupLocked(g, item.truncated)
+			}
+		}
+	}
 	for i, item := range appends {
 		if err := a.ring.Append(item.row); err != nil {
 			a.mu.Lock()
 			a.recordErr = errors.Join(a.recordErr, recordErr)
-			for _, pending := range appends[i:] {
-				for _, row := range pending.retryRows {
-					a.mergeRowLocked(row)
-				}
-				if pending.retryOverflow != nil {
-					g := a.groupKeyFromRow(*pending.retryOverflow)
-					if existing := a.overflowRows[g]; existing != nil {
-						addRowStats(existing, pending.retryOverflow)
-						a.memoryBytes -= rowMemoryCost
-					} else {
-						copy := *pending.retryOverflow
-						a.overflowRows[g] = &copy
-					}
-					if len(pending.retryFoldedKeys) > 0 {
-						if a.foldedKeys[g] == nil {
-							a.foldedKeys[g] = make(map[key]struct{}, len(pending.retryFoldedKeys))
-						}
-						for foldedKey := range pending.retryFoldedKeys {
-							if _, exists := a.foldedKeys[g][foldedKey]; exists {
-								a.memoryBytes -= rowMemoryCost
-							} else {
-								a.foldedKeys[g][foldedKey] = struct{}{}
-							}
-						}
-					}
-					a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g]))
-				}
-				if pending.foldedLogGroup {
-					g := a.groupKeyFromRow(pending.row)
-					a.restoreFoldedLogGroupLocked(g, pending.truncated)
-				}
-			}
+			requeuePending(appends[i:])
 			a.mu.Unlock()
 			return err
 		}
@@ -1878,8 +1912,13 @@ func (a *Aggregator) Flush() error {
 		a.mu.Unlock()
 		if item.foldedLogBytes > 0 {
 			if err := a.ring.consumeFoldedLog(group, item.foldedLogBytes); err != nil {
+				// This item's row is already appended and its folded
+				// log is still on disk, so only the folded-log group
+				// is restored for it; every later item is still
+				// unappended and must be requeued, not dropped.
 				a.mu.Lock()
 				a.restoreFoldedLogGroupLocked(group, item.truncated)
+				requeuePending(appends[i+1:])
 				a.mu.Unlock()
 				return fmt.Errorf("consume flushed folded-key log: %w", err)
 			}
@@ -1889,6 +1928,7 @@ func (a *Aggregator) Flush() error {
 			remaining, err := a.ring.foldedLogSize(group)
 			if err != nil {
 				a.restoreFoldedLogGroupLocked(group, item.truncated)
+				requeuePending(appends[i+1:])
 				a.mu.Unlock()
 				return fmt.Errorf("stat remaining folded-key log: %w", err)
 			}

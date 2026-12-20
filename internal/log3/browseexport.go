@@ -392,6 +392,17 @@ func (e *BrowseExporter) candidateHours() ([]int64, map[int64][]Row, error) {
 		candidates[hour] = true
 	}
 	firstHour := HourStart(time.Unix(e.state.StartedAt, 0).UTC()).Unix()
+	// Termination bound for the empty-hour sweep (F-N-16-3): hours
+	// older than the prune cutoff can never be marked exported —
+	// save() prunes their Exported records on every cycle — so
+	// sweeping from StartedAt re-pushed them as empty batches
+	// forever and the work grew with uptime. The ring cannot hold
+	// data that old either, so start the sweep at the oldest hour
+	// whose export record would survive pruning.
+	pruneCutoff := time.Now().Add(-Retention - time.Hour).Unix()
+	if earliest := (pruneCutoff + 3599) / 3600 * 3600; firstHour < earliest {
+		firstHour = earliest
+	}
 	for hour := firstHour; hour+3600 <= sealed.Unix(); hour += 3600 {
 		candidates[hour] = true
 	}

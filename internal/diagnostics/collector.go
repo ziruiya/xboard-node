@@ -577,7 +577,14 @@ func (c *Collector) addCategory(label category, s *Session) {
 }
 
 func (c *Collector) seal(until time.Time) {
-	c.windowState = WindowSealed
+	// An abandoned window stays abandoned: overwriting it with
+	// WindowSealed here would defeat the WindowAbandoned guard in
+	// sealForensic and let a window that was disabled mid-flight
+	// (disable->enable in the same window) emit a forensic report
+	// that pretends to be a complete observation (F-N-06-23).
+	if c.windowState != WindowAbandoned {
+		c.windowState = WindowSealed
+	}
 	r := Report{Type: "diag.m1.v1", NodeID: c.node, Generation: c.generation,
 		Start: c.start, End: c.start.Add(windowSize), ObservedConnections: c.observed,
 		Users: []UserRow{}, Auth: []AuthRow{}, Categories: []CategoryRow{}}

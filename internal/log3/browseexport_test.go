@@ -276,17 +276,16 @@ func TestExporterRepairRebuildsAndUnrepairableReports(t *testing.T) {
 		t.Fatalf("first export applied = %+v, want the seeded hour", original)
 	}
 
-	// The panel wipes the hour and asks for a re-export on the next
-	// ack; a fresh sealed hour provides that ack.
+	// The panel wipes the hour and asks for a re-export. The repair
+	// request is surfaced through an ack directly (the same pattern
+	// used for the unrepairable hour below): recording a fresh
+	// observation into an already-sealed hour is no longer possible
+	// since Record enforces the sealedThrough watermark
+	// (F-N-17-44), so a late hour cannot be used as the ack carrier.
 	delete(panel.applied, key)
 	delete(panel.appliedFP, key)
-	panel.repairs = []int64{hour.Unix()}
-	later := HourStart(time.Now()).Add(-time.Hour)
-	a.Record(Observation{Window: later.Add(5 * time.Second), UserID: 9, FactSource: "dns_query", DestDomain: "later.example", Sessions: 1})
-	if err := a.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.RunOnce(ctx); err != nil {
+	e.noteAck(browseAck{PendingRepairs: []int64{hour.Unix()}})
+	if err := e.handleRepairs(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if fmt.Sprint(panel.applied[key]) != fmt.Sprint(original) {
