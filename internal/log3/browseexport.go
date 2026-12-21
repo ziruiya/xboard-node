@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ziruiya/xboard-node/internal/httpua"
@@ -70,7 +72,10 @@ func LiteRowsFromRing(rows []Row, hitsEnabled bool) []LiteRow {
 			}
 			dest = ip
 			if row.DestPort > 0 {
-				dest = ip + ":" + strconv.Itoa(row.DestPort)
+				// JoinHostPort brackets IPv6 literals; a bare
+				// "ip:port" concatenation is ambiguous for them
+				// (NU-6 M-3442).
+				dest = net.JoinHostPort(ip, strconv.Itoa(row.DestPort))
 			}
 			kind = 1
 		}
@@ -150,6 +155,12 @@ func loadBrowseState(path string, now time.Time) *browseState {
 	}
 	var loaded browseState
 	if err := json.Unmarshal(data, &loaded); err != nil || loaded.Version != browseStateVersion {
+		// A corrupt or foreign-version state file silently reset
+		// StartedAt and every exported-hour record (NU-6 M-3443);
+		// the reset still happens (there is no safe way to trust
+		// the contents) but it must be visible in the node log.
+		nlog.Core().Warn("browse exporter state is unreadable; starting from a fresh state",
+			"path", path)
 		return st
 	}
 	if loaded.Exported == nil {
@@ -170,11 +181,35 @@ func (st *browseState) save(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// Unique temp name, file sync before rename and directory sync
+	// after it (NU-6 M-3444): the previous fixed "<path>.tmp" +
+	// WriteFile + bare Rename could lose the newest state in a
+	// crash and let two writers share one temp file.
+	dir := filepath.Dir(path)
+	tmpFile, err := os.CreateTemp(dir, ".browse-state-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDirPath(dir)
 }
 
 // prune drops bookkeeping older than the ring retention window.
@@ -220,6 +255,7 @@ type BrowseClient struct {
 	token      string
 	machineID  int
 	nodeID     int
+	mu         sync.Mutex
 	httpClient *http.Client
 }
 
@@ -230,7 +266,13 @@ func NewBrowseClient(baseURL, token string, machineID, nodeID int) *BrowseClient
 	}
 }
 
-func (c *BrowseClient) SetHTTPClient(h *http.Client) { c.httpClient = h }
+// SetHTTPClient swaps the HTTP client; it is synchronised with the
+// read in post (NU-6 M-3439), which previously raced with it.
+func (c *BrowseClient) SetHTTPClient(h *http.Client) {
+	c.mu.Lock()
+	c.httpClient = h
+	c.mu.Unlock()
+}
 
 func (c *BrowseClient) post(ctx context.Context, payload browseBatchPayload) (browseAck, int, error) {
 	var ack browseAck
@@ -248,14 +290,27 @@ func (c *BrowseClient) post(ctx context.Context, payload browseBatchPayload) (br
 	}
 	httpua.Apply(req)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.httpClient.Do(req)
+	c.mu.Lock()
+	httpClient := c.httpClient
+	c.mu.Unlock()
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return ack, 0, err
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// Read and parse failures are surfaced (NU-6 M-3445): a 2xx ack
+	// whose body cannot be read or parsed is not evidence the panel
+	// applied anything, and silently treating it as an empty ack
+	// hid ingest problems. Non-2xx handling keeps the status-driven
+	// behaviour below, including the dispute carve-out.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return ack, resp.StatusCode, fmt.Errorf("read access log ingest response: %w", err)
+	}
 	if len(data) > 0 {
-		_ = json.Unmarshal(data, &ack)
+		if uerr := json.Unmarshal(data, &ack); uerr != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return ack, resp.StatusCode, fmt.Errorf("parse access log ingest ack: %w", uerr)
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if ack.Status == "dispute" {
@@ -281,6 +336,7 @@ type BrowseExporter struct {
 	closed         chan struct{}
 	closeOnce      sync.Once
 	done           chan struct{}
+	started        atomic.Bool
 }
 
 func NewBrowseExporter(baseURL, token string, machineID, nodeID int, ring *Ring, agg *Aggregator, hitsDefault bool) *BrowseExporter {
@@ -301,13 +357,29 @@ func NewBrowseExporter(baseURL, token string, machineID, nodeID int, ring *Ring,
 	}
 }
 
+// SetPollInterval changes the export tick; it is synchronised with
+// the read in the Start loop (NU-6 M-3431/M-3398), which previously
+// raced with this write.
 func (e *BrowseExporter) SetPollInterval(d time.Duration) {
-	if d > 0 {
-		e.pollEvery = d
+	if d <= 0 {
+		return
 	}
+	e.mu.Lock()
+	e.pollEvery = d
+	e.mu.Unlock()
+}
+
+func (e *BrowseExporter) PollInterval() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pollEvery <= 0 {
+		return 5 * time.Minute
+	}
+	return e.pollEvery
 }
 
 func (e *BrowseExporter) Start(ctx context.Context) {
+	e.started.Store(true)
 	go func() {
 		defer close(e.done)
 		timer := time.NewTimer(30 * time.Second)
@@ -323,14 +395,20 @@ func (e *BrowseExporter) Start(ctx context.Context) {
 			if err := e.RunOnce(ctx); err != nil {
 				nlog.Core().Warn("access log export round failed", "error", err.Error())
 			}
-			timer.Reset(e.pollEvery)
+			timer.Reset(e.PollInterval())
 		}
 	}()
 }
 
+// Stop signals the export loop to exit and waits for it — but only
+// when Start actually ran: waiting on done unconditionally deadlocked
+// callers that stop an exporter they never started (NU-6
+// M-3441/M-3400).
 func (e *BrowseExporter) Stop() {
 	e.closeOnce.Do(func() { close(e.closed) })
-	<-e.done
+	if e.started.Load() {
+		<-e.done
+	}
 }
 
 func (e *BrowseExporter) hitsEnabled() bool {
@@ -348,7 +426,14 @@ func (e *BrowseExporter) noteAck(ack browseAck) {
 	if ack.BrowseLogHits != nil {
 		if e.state.PanelHits == nil || *e.state.PanelHits != *ack.BrowseLogHits {
 			e.state.PanelHits = ack.BrowseLogHits
-			_ = e.state.save(e.statePath)
+			if err := e.state.save(e.statePath); err != nil {
+				// The hits-mode flip is panel-driven state;
+				// losing it silently (NU-6 M-3402) made the
+				// next round disagree with the panel about
+				// fingerprint inputs.
+				nlog.Core().Warn("browse exporter state save failed",
+					"path", e.statePath, "error", err.Error())
+			}
 		}
 	}
 	for _, hour := range ack.PendingRepairs {
@@ -529,6 +614,13 @@ func (e *BrowseExporter) exportHour(ctx context.Context, hour int64, ringRows []
 // handleRepairs re-exports the hours the panel asked for, rebuilt
 // from whatever the ring still holds; hours the ring no longer has
 // are reported back as unrepairable so the panel can clear them.
+//
+// Repairs are processed one hour at a time: the previous shape
+// detached the whole pending list up front, so one failing repair
+// silently dropped every unprocessed request (NU-6 M-3432), and it
+// discarded the mark-clearing save error (NU-6 M-3404). A failure
+// now requeues the current and all remaining hours and reports the
+// error.
 func (e *BrowseExporter) handleRepairs(ctx context.Context) error {
 	e.mu.Lock()
 	hours := e.pendingRepairs
@@ -539,29 +631,62 @@ func (e *BrowseExporter) handleRepairs(ctx context.Context) error {
 	}
 	sort.Slice(hours, func(i, j int) bool { return hours[i] < hours[j] })
 
-	// A repair supersedes the local marks for the hour.
-	e.mu.Lock()
-	for _, hour := range hours {
+	requeue := func(from int) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		for _, hour := range hours[from:] {
+			found := false
+			for _, existing := range e.pendingRepairs {
+				if existing == hour {
+					found = true
+					break
+				}
+			}
+			if !found {
+				e.pendingRepairs = append(e.pendingRepairs, hour)
+			}
+		}
+	}
+
+	var unavailable []int64
+	for i, hour := range hours {
+		// A repair supersedes the local marks for the hour.
+		e.mu.Lock()
 		key := strconv.FormatInt(hour, 10)
 		delete(e.state.Exported, key)
 		delete(e.state.Disputed, key)
-	}
-	_ = e.state.save(e.statePath)
-	e.mu.Unlock()
-
-	var unavailable []int64
-	for _, hour := range hours {
+		saveErr := e.state.save(e.statePath)
+		e.mu.Unlock()
+		if saveErr != nil {
+			requeue(i)
+			return saveErr
+		}
 		start := time.Unix(hour, 0).UTC()
 		rows, err := e.ring.ReadSlice(nil, start, start.Add(time.Hour))
 		if err != nil {
+			requeue(i)
 			return err
 		}
 		applyBrowseOffsets(e.ring.Dir(), rows)
 		if len(rows) == 0 {
-			unavailable = append(unavailable, hour)
+			// An empty hour inside the retention window is a
+			// genuinely empty hour, not a lost one: export the
+			// empty batch so the panel can close the repair
+			// instead of reporting it unavailable (NU-6
+			// M-3440). Only hours older than retention are
+			// unrepairable.
+			if hour >= HourStart(time.Now().Add(-Retention)).Unix() {
+				if err := e.exportHour(ctx, hour, rows, true); err != nil {
+					requeue(i)
+					return err
+				}
+			} else {
+				unavailable = append(unavailable, hour)
+			}
 			continue
 		}
 		if err := e.exportHour(ctx, hour, rows, true); err != nil {
+			requeue(i)
 			return err
 		}
 	}

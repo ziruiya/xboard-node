@@ -174,7 +174,7 @@ func TestFlushConcurrentWithTruncatedGroupWrites(t *testing.T) {
 			default:
 			}
 			a.mu.Lock()
-			a.truncatedGroups[g] = struct{}{}
+			a.truncatedGroups[g] = a.truncatedEpoch
 			delete(a.truncatedGroups, g)
 			a.mu.Unlock()
 		}

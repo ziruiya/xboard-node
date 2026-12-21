@@ -71,6 +71,9 @@ type FreezeClient struct {
 	stopped         bool
 	inFlight        sync.WaitGroup
 	polling         atomic.Bool
+	started         atomic.Bool
+	pollDone        chan struct{}
+	intervalChanged chan struct{}
 }
 
 func NewFreezeClient(baseURL, token string, machineID, nodeID, agentGeneration int, ring *Ring) *FreezeClient {
@@ -79,6 +82,7 @@ func NewFreezeClient(baseURL, token string, machineID, nodeID, agentGeneration i
 		agentGeneration: agentGeneration, ring: ring,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
 		pollEvery:  30 * time.Second, closed: make(chan struct{}),
+		pollDone: make(chan struct{}), intervalChanged: make(chan struct{}, 1),
 	}
 }
 
@@ -89,13 +93,32 @@ func stringsTrim(s string) string {
 	return s
 }
 
-func (c *FreezeClient) SetPollInterval(d time.Duration) { c.mu.Lock(); c.pollEvery = d; c.mu.Unlock() }
-func (c *FreezeClient) SetHTTPClient(h *http.Client)    { c.mu.Lock(); c.httpClient = h; c.mu.Unlock() }
+func (c *FreezeClient) SetPollInterval(d time.Duration) {
+	c.mu.Lock()
+	c.pollEvery = d
+	c.mu.Unlock()
+	// Wake the Start loop so the new interval applies to the
+	// CURRENT wait, not just the next one (NU-6 M-3430).
+	select {
+	case c.intervalChanged <- struct{}{}:
+	default:
+	}
+}
+func (c *FreezeClient) SetHTTPClient(h *http.Client) { c.mu.Lock(); c.httpClient = h; c.mu.Unlock() }
+
+// Stop prevents new work, then waits for in-flight commands AND
+// for the Start poll goroutine to exit (NU-6 M-3433): the goroutine
+// runs ReleaseExpired/Evict, and returning while it was still
+// inside them raced with caller teardown. When Start never ran
+// there is no goroutine to wait for.
 func (c *FreezeClient) Stop() {
 	c.mu.Lock()
 	c.stopped = true
 	c.closeOnce.Do(func() { close(c.closed) })
 	c.mu.Unlock()
+	if c.started.Load() {
+		<-c.pollDone
+	}
 	c.inFlight.Wait()
 }
 
@@ -115,30 +138,50 @@ func (c *FreezeClient) begin() bool {
 	return true
 }
 
-func (c *FreezeClient) Start(ctx context.Context) {
+// evictRetention runs the periodic ring maintenance the Start loop
+// performs on every tick; it is factored out so tests can drive the
+// exact step deterministically instead of waiting on a wall-clock
+// ticker.
+func (c *FreezeClient) evictRetention() {
 	if c.ring != nil {
 		if err := c.ring.Evict(time.Now().UTC()); err != nil {
 			nlog.Core().Warn("ring log eviction failed", "err", err)
 		}
 	}
+}
+
+func (c *FreezeClient) Start(ctx context.Context) {
+	c.evictRetention()
+	c.started.Store(true)
 	go func() {
-		t := jitter.NewTicker(c.PollInterval())
-		defer t.Stop()
+		defer close(c.pollDone)
 		for {
+			// The wait is resampled from the CURRENT interval on
+			// every cycle (NU-6 M-3430): the jitter ticker
+			// captured its interval at construction, so
+			// SetPollInterval never took effect on a running
+			// client.
+			timer := time.NewTimer(jitter.Periodic(c.PollInterval()))
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
 			case <-c.closed:
+				timer.Stop()
 				return
-			case <-t.C:
-				c.PollOnce(ctx)
-				c.ReleaseExpired()
-				if c.ring != nil {
-					if err := c.ring.Evict(time.Now().UTC()); err != nil {
-						nlog.Core().Warn("ring log eviction failed", "err", err)
-					}
-				}
+			case <-c.intervalChanged:
+				timer.Stop()
+				continue
+			case <-timer.C:
 			}
+			if err := c.PollOnce(ctx); err != nil {
+				// Poll failures were silently discarded here
+				// (NU-6 M-3434); a panel outage looked exactly
+				// like "no commands".
+				nlog.Core().Warn("freeze command poll failed", "err", err)
+			}
+			c.ReleaseExpired()
+			c.evictRetention()
 		}
 	}()
 }
@@ -186,6 +229,11 @@ func (c *FreezeClient) do(ctx context.Context, method, path string, payload inte
 	return c.doRaw(ctx, method, path, body, payload != nil, out)
 }
 
+// freezeResponseLimit bounds panel response bodies read by doRaw
+// (NU-6 M-3429); command polls and slice replies are small JSON
+// documents, so 4 MiB is generous headroom, not a working limit.
+const freezeResponseLimit = 4 << 20
+
 func (c *FreezeClient) doRaw(ctx context.Context, method, path string, body []byte, hasBody bool, out interface{}) (int, error) {
 	var requestBody io.Reader
 	if hasBody {
@@ -207,13 +255,22 @@ func (c *FreezeClient) doRaw(ctx context.Context, method, path string, body []by
 		return 0, err
 	}
 	defer resp.Body.Close()
-	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-			return resp.StatusCode, err
-		}
+	// Status is judged BEFORE any decoding (NU-6 M-3403): the
+	// previous order decoded first, so a non-2xx reply with an
+	// empty or non-JSON body surfaced as a decode error that hid
+	// the real status, and a 2xx reply with an empty body was
+	// misreported as a decode EOF.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, freezeResponseLimit))
+	if err != nil {
+		return resp.StatusCode, fmt.Errorf("read panel response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp.StatusCode, fmt.Errorf("http status %d", resp.StatusCode)
+	}
+	if out != nil && len(bytes.TrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("decode panel response: %w", err)
+		}
 	}
 	return resp.StatusCode, nil
 }
@@ -252,7 +309,11 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 	}
 	defer c.inFlight.Done()
 	if cmd.NodeID != 0 && cmd.NodeID != c.nodeID {
-		return nil
+		// A command addressed to another node must still be
+		// answered (NU-6 M-3435): silently dropping it left the
+		// command pending on the panel, which re-issued it on
+		// every poll forever.
+		return c.failAck(ctx, cmd, "command targets a different node")
 	}
 	start, err := time.Parse(time.RFC3339, cmd.WindowStartUTC)
 	if err != nil {
@@ -311,7 +372,11 @@ func (c *FreezeClient) process(ctx context.Context, cmd FreezeCommand) error {
 		if err == nil && status >= 200 && status < 300 && reply.ExistingSlice && reply.SliceID != 0 && reply.HashOK {
 			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
 		}
-		if err == nil && status >= 200 && status < 300 && !reply.ExistingSlice && reply.HashOK {
+		if err == nil && status >= 200 && status < 300 && !reply.ExistingSlice && reply.SliceID != 0 && reply.HashOK {
+			// SliceID is required on this branch too (NU-6
+			// M-3405): a fresh upload acked with hash_ok but
+			// no slice id recorded a successful freeze under
+			// slice_id 0, which the panel cannot reference.
 			return finish(map[string]interface{}{"status": "uploaded", "slice_id": reply.SliceID})
 		}
 		if err != nil {

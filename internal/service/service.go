@@ -1462,11 +1462,19 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 		"speed_limited_users": s.speedTracker.LimitedUserCount(),
 	}
 	if s.destRing != nil {
-		m["log3"] = map[string]interface{}{
-			"coverage_hours_actual": s.destRing.CoverageHours(time.Now().UTC()),
+		// CoverageHours reports read failures separately (NU-6
+		// M-3448): surface them instead of letting a failed read
+		// pose as zero coverage.
+		coverage, coverageErr := s.destRing.CoverageHours(time.Now().UTC())
+		log3Status := map[string]interface{}{
+			"coverage_hours_actual": coverage,
 			"ring_volume_bytes":     s.destRing.DiskBytes(),
 			"ring_capacity_bytes":   int64(log3pkg.Capacity),
 		}
+		if coverageErr != nil {
+			log3Status["coverage_error"] = coverageErr.Error()
+		}
+		m["log3"] = log3Status
 	}
 
 	return m

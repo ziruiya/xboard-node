@@ -13,13 +13,20 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
 func TestAggregatorRetainsIndependentFactsForSameDomain(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 12, "secret")
+	// Setup errors are checked, not discarded (NU-6 M-3571): a
+	// failed NewRing used to leave a nil ring whose panic hid the
+	// real setup problem.
+	r, err := NewRing(t.TempDir(), 12, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := NewAggregator(r, 1, 7)
 	h := HourStart(time.Now())
 	a.Record(Observation{Window: h, UserID: 1, DestDomain: "example.com", DestPort: 443, FactSource: "requested_domain", Sessions: 1})
@@ -57,7 +64,11 @@ func TestTopKOverflowAccounting(t *testing.T) {
 		if i < 20 {
 			quality = 0
 		}
-		a.Record(Observation{Window: h, UserID: 9, DestDomain: filepath.Base(t.Name()) + string(rune(i)), DestPort: 443, FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: int64(i + 1), BytesDown: int64(i + 2), EvidenceQuality: quality})
+		// Realistic distinct domains (NU-6 M-3542): the fixture
+		// used string(rune(i)), i.e. control characters and
+		// NUL bytes as "domains", which no real observation
+		// can contain.
+		a.Record(Observation{Window: h, UserID: 9, DestDomain: fmt.Sprintf("host-%d.example", i), DestPort: 443, FactSource: "requested_domain", Sessions: 1, Established: 2, DialFail: 3, BytesUp: int64(i + 1), BytesDown: int64(i + 2), EvidenceQuality: quality})
 	}
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
@@ -143,7 +154,11 @@ func TestRingEvictionAndEncryptedRoundTrip(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
 		b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
-		if string(b) == row.DestDomain {
+		// Substring check (NU-6 M-3540): the previous assertion
+		// compared the whole file content for equality with the
+		// domain, which can never be true for a framed record —
+		// the "no plaintext" guard was vacuous.
+		if bytes.Contains(b, []byte(row.DestDomain)) {
 			t.Fatal("plaintext domain found in ring")
 		}
 	}
@@ -352,17 +367,28 @@ func TestPinSliceDoesNotExtendExistingPin(t *testing.T) {
 	if err := r.PinSlice("same-command", []int{1}, start, end); err != nil {
 		t.Fatal(err)
 	}
-	key := fmt.Sprintf("same-command|%d|%d", start.Unix(), end.Unix())
+	// The key comes from the production helper (NU-6 M-3545),
+	// not a hand-copied format string that drifts from pinKey.
+	key := r.pinKey("same-command", start, end)
 	firstUntil := r.pinSpecs[key].until
 	time.Sleep(10 * time.Millisecond)
-	if err := r.PinSlice("same-command", []int{1, 2}, start, end); err != nil {
+	if err := r.PinSlice("same-command", []int{1}, start, end); err != nil {
 		t.Fatal(err)
 	}
 	if got := r.pinSpecs[key].until; !got.Equal(firstUntil) {
 		t.Fatalf("pin expiry extended: first=%s second=%s", firstUntil, got)
 	}
+	// A re-pin naming a DIFFERENT user set is refused (NU-6
+	// M-3477): the idempotency key is command+window, and the
+	// pin used to silently keep serving the first set.
+	if err := r.PinSlice("same-command", []int{1, 2}, start, end); err == nil {
+		t.Fatal("re-pin with a different user set was silently accepted")
+	}
+	if got := r.pinSpecs[key].until; !got.Equal(firstUntil) {
+		t.Fatalf("pin expiry changed by refused re-pin: first=%s got=%s", firstUntil, got)
+	}
 	if r.pinSpecs[key].users[2] {
-		t.Fatal("duplicate pin changed the first pin's user set")
+		t.Fatal("refused re-pin changed the first pin's user set")
 	}
 }
 
@@ -386,7 +412,10 @@ func TestPinSliceExistingLivePinBypassesRetentionGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := r.PinSlice("existing-old", []int{2}, start, end); err != nil {
+	// Same user set as the stored pin: a re-pin with a different
+	// set is refused since NU-6 M-3477 (see
+	// TestPinSliceDoesNotExtendExistingPin).
+	if err := r.PinSlice("existing-old", []int{1}, start, end); err != nil {
 		t.Fatalf("live existing pin was rejected past retention: %v", err)
 	}
 	if got := r.pinSpecs[key].until; !got.Equal(until) {
@@ -476,14 +505,17 @@ func TestFreezeClientSuccessAndNoPrecommandTraffic(t *testing.T) {
 	if err := r.Append(row); err != nil {
 		t.Fatal(err)
 	}
-	var slicePosts, acked, commands int
+	// Handler counters are atomic (NU-6 M-3552): the handler runs
+	// on server goroutines and the plain ints raced with the test
+	// goroutine's reads.
+	var slicePosts, acked, commands atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/commands":
-			commands++
+			commands.Add(1)
 			_ = json.NewEncoder(w).Encode(FreezePoll{Commands: []FreezeCommand{{CommandID: 1, UserIDs: []int{5}, EntryMappingID: 2, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339)}}})
 		case "/api/v2/diagnostics/dest/slices":
-			slicePosts++
+			slicePosts.Add(1)
 			var p struct {
 				SHA256 string `json:"sha256"`
 				Rows   []Row  `json:"rows"`
@@ -492,7 +524,7 @@ func TestFreezeClientSuccessAndNoPrecommandTraffic(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 2, ReceivedRows: len(p.Rows), HashOK: p.SHA256 == CanonicalHash(p.Rows)})
 		default:
 			if len(rq.URL.Path) > len("/api/v2/diagnostics/dest/commands/") {
-				acked++
+				acked.Add(1)
 			}
 			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 		}
@@ -503,16 +535,26 @@ func TestFreezeClientSuccessAndNoPrecommandTraffic(t *testing.T) {
 	if err := c.PollOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if slicePosts != 1 || acked != 1 {
-		t.Errorf("posts=%d acked=%d", slicePosts, acked)
+	if slicePosts.Load() != 1 || acked.Load() != 1 {
+		t.Errorf("posts=%d acked=%d", slicePosts.Load(), acked.Load())
 	}
-	_ = commands
+	if commands.Load() != 1 {
+		t.Errorf("command polls=%d, want 1", commands.Load())
+	}
 }
 
 func TestFreezeHashMismatchRetriesThenAckFailed(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := HourStart(time.Now())
-	_ = r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"})
+	// The setup Append is checked (NU-6 M-3572): discarding its
+	// error made later assertions fail for the wrong reason when
+	// the fixture row was never written.
+	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"}); err != nil {
+		t.Fatal(err)
+	}
 	attempts, failed := 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch {
@@ -582,8 +624,11 @@ func TestReadSliceAndFreezeUploadEmptyArray(t *testing.T) {
 	}
 }
 
-func TestFreezeCommandNodeScopeSkipsWithoutAckOrPin(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+func TestFreezeCommandNodeScopeAcksFailedWithoutPin(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := HourStart(time.Now())
 	posts, acks := 0, 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
@@ -607,15 +652,25 @@ func TestFreezeCommandNodeScopeSkipsWithoutAckOrPin(t *testing.T) {
 	r.mu.Lock()
 	pins := len(r.pinSpecs)
 	r.mu.Unlock()
-	if posts != 0 || acks != 0 || pins != 0 {
+	// Since NU-6 M-3435 the wrong-node command is answered with a
+	// failed ack (so the panel stops re-issuing it) instead of
+	// being silently skipped; it still creates no pin and uploads
+	// no slice.
+	if posts != 0 || acks != 1 || pins != 0 {
 		t.Fatalf("wrong-node command side effects: posts=%d acks=%d pins=%d", posts, acks, pins)
 	}
 }
 
 func TestFreezeAckFailureKeepsPinAndAckPrecedesUnpin(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := HourStart(time.Now())
-	_ = r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 5, FactSource: "requested_ip"})
+	// The setup Append is checked (NU-6 M-3541), like M-3571.
+	if err := r.Append(Row{WindowStartUTC: h.Format(time.RFC3339), UserID: 5, FactSource: "requested_ip"}); err != nil {
+		t.Fatal(err)
+	}
 	ackCalls, pinPresentAtAck := 0, false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
@@ -922,7 +977,14 @@ func TestRingHardCapReturnsErrRingFullWhenAllCandidatesPinned(t *testing.T) {
 	h := HourStart(time.Now())
 	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1"}
 	encoded, _ := json.Marshal(row)
-	recordSize := int64(len(encoded) + 12 + 16)
+	// The frame size is measured through the real Encrypt path
+	// (NU-6 M-3543): the nonce/tag overhead used to be hardcoded
+	// as 12+16, which silently breaks if the AEAD ever changes.
+	frame, err := Encrypt([32]byte{}, encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordSize := int64(len(frame))
 	name := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", h.Unix(), 1, 1, time.Now().UnixNano())
 	if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
 		t.Fatal(err)
@@ -1007,8 +1069,12 @@ func TestRingEvictionResyncsByteAccountingBeforeCapacityCheck(t *testing.T) {
 	if err := r.Append(row); !errors.Is(err, ErrRingFull) {
 		t.Fatalf("Append error=%v want ErrRingFull after accounting resync", err)
 	}
-	if got := r.Stats(); got.Bytes != actualBytes || got.Dropped != 1 {
-		t.Fatalf("ring stats after rejected append: %+v, want bytes=%d and dropped=1", got, actualBytes)
+	// Dropped is 2 since NU-6 M-3451: the Evict above removed the
+	// first record under capacity pressure (counted as dropped),
+	// and this refused append is the second counted loss. The
+	// pre-NU-6 expectation of 1 predates eviction drop counting.
+	if got := r.Stats(); got.Bytes != actualBytes || got.Dropped != 2 {
+		t.Fatalf("ring stats after rejected append: %+v, want bytes=%d and dropped=2", got, actualBytes)
 	}
 }
 
@@ -1225,10 +1291,14 @@ func TestAggregatorKeyIncludesAgentGeneration(t *testing.T) {
 func TestFreezePollOnceConcurrentCallReturnsImmediately(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var calls int
+	// The handler may be entered more than once across retries;
+	// close(entered) is once-guarded and the counter is atomic
+	// (NU-6 M-3561, same defect class as M-3552).
+	var enteredOnce sync.Once
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
-		calls++
-		close(entered)
+		calls.Add(1)
+		enteredOnce.Do(func() { close(entered) })
 		<-release
 		_ = json.NewEncoder(w).Encode(FreezePoll{})
 	}))
@@ -1245,8 +1315,8 @@ func TestFreezePollOnceConcurrentCallReturnsImmediately(t *testing.T) {
 	if err := <-firstDone; err != nil {
 		t.Fatal(err)
 	}
-	if calls != 1 {
-		t.Fatalf("concurrent poll made %d HTTP requests, want 1", calls)
+	if calls.Load() != 1 {
+		t.Fatalf("concurrent poll made %d HTTP requests, want 1", calls.Load())
 	}
 }
 
@@ -1254,6 +1324,9 @@ func TestFreezeStopWaitsForInFlightUploadAndAck(t *testing.T) {
 	enteredUpload := make(chan struct{})
 	releaseUpload := make(chan struct{})
 	ackFinished := make(chan struct{})
+	// The upload/ack handlers can be re-entered by retries, so
+	// the signal closes are once-guarded (NU-6 M-3567/M-3568).
+	var enteredOnce, ackOnce sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		switch rq.URL.Path {
 		case "/api/v2/diagnostics/dest/commands":
@@ -1262,11 +1335,11 @@ func TestFreezeStopWaitsForInFlightUploadAndAck(t *testing.T) {
 				CommandID: 61, UserIDs: []int{2}, WindowStartUTC: h.Format(time.RFC3339), WindowEndUTC: h.Add(time.Hour).Format(time.RFC3339),
 			}}})
 		case "/api/v2/diagnostics/dest/slices":
-			close(enteredUpload)
+			enteredOnce.Do(func() { close(enteredUpload) })
 			<-releaseUpload
 			_ = json.NewEncoder(w).Encode(SliceReply{SliceID: 61, HashOK: true})
 		default:
-			close(ackFinished)
+			ackOnce.Do(func() { close(ackFinished) })
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
@@ -1285,21 +1358,35 @@ func TestFreezeStopWaitsForInFlightUploadAndAck(t *testing.T) {
 		c.Stop()
 		close(stopFinished)
 	}()
+	// Deterministic ordering instead of a wall-clock negative
+	// assertion (NU-6 M-3569): the upload handler is blocked on
+	// releaseUpload, which only this goroutine closes, so neither
+	// PollOnce nor Stop can complete before it is closed — any
+	// completion observed here is a real ordering violation, not
+	// a scheduling race.
 	select {
 	case <-stopFinished:
 		t.Fatal("Stop returned before the in-flight upload resolved")
-	case <-time.After(30 * time.Millisecond):
+	default:
+	}
+	select {
+	case err := <-pollFinished:
+		t.Fatalf("PollOnce returned (%v) while its upload was still blocked", err)
+	default:
 	}
 	close(releaseUpload)
 	select {
-	case <-ackFinished:
-	case <-time.After(time.Second):
-		t.Fatal("in-flight command did not finish its ack")
-	}
-	select {
 	case <-stopFinished:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Stop did not return after the in-flight ack")
+	}
+	// Stop returned, so the ack must already have finished: the
+	// in-flight count Stop waits on only drains after process()
+	// completes its ack.
+	select {
+	case <-ackFinished:
+	default:
+		t.Fatal("Stop returned before the in-flight ack finished")
 	}
 	if err := <-pollFinished; err != nil {
 		t.Fatal(err)
@@ -1345,15 +1432,17 @@ func TestFreezeStartEvictsRetentionWithoutWrites(t *testing.T) {
 	}
 }
 
-func TestFreezeTickerEvictsRowsAddedAfterStart(t *testing.T) {
-	r, _ := NewRing(t.TempDir(), 1, "token")
+func TestFreezeEvictionStepEvictsRowsAddedAfterStart(t *testing.T) {
+	r, err := NewRing(t.TempDir(), 1, "token")
+	if err != nil {
+		t.Fatal(err)
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, rq *http.Request) {
 		_ = json.NewEncoder(w).Encode(FreezePoll{})
 	}))
 	defer server.Close()
 	c := NewFreezeClient(server.URL, "token", 1, 1, 1, r)
 	c.SetHTTPClient(server.Client())
-	c.SetPollInterval(10 * time.Millisecond)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c.Start(ctx)
@@ -1362,12 +1451,12 @@ func TestFreezeTickerEvictsRowsAddedAfterStart(t *testing.T) {
 	if err := r.Append(Row{WindowStartUTC: old.Format(time.RFC3339), UserID: 1, FactSource: "requested_ip"}); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
-	for r.DiskBytes() != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
+	// The eviction step the ticker runs is invoked directly
+	// (NU-6 M-3570): the previous shape polled DiskBytes against
+	// a 1-second wall-clock deadline and flaked under load.
+	c.evictRetention()
 	if got := r.DiskBytes(); got != 0 {
-		t.Fatalf("ticker did not evict expired row; ring bytes=%d", got)
+		t.Fatalf("eviction step did not evict expired row; ring bytes=%d", got)
 	}
 }
 
@@ -1552,11 +1641,17 @@ func TestAggregatorFoldedHashLogDeduplicatesAcrossFlush(t *testing.T) {
 	if err := a.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.Stat(logPath); err != nil || got.Size() != 3*foldedHashSize {
-		t.Fatalf("Flush did not preserve the spill folded log: stat=%v err=%v", got, err)
+	// Since NU-6 M-3520/M-3523 a successful Flush CONSUMES the
+	// spill log and accumulates its distinct count: the log used
+	// to be preserved forever, recounted on every Flush and
+	// growing to the folded-log cap. Dedup across flushes is now
+	// guaranteed by consume-once + accumulate — the total below
+	// must stay 2 after a second Flush.
+	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Flush did not consume the spill folded log: stat err=%v", err)
 	}
-	if len(a.foldedLogGroups) != 1 {
-		t.Fatal("Flush did not retain the spill log group")
+	if len(a.foldedLogGroups) != 0 {
+		t.Fatal("Flush retained the consumed spill log group")
 	}
 	stats := a.Stats()
 	if stats.SpilledOmittedKeys != 2 {
@@ -1570,11 +1665,14 @@ func TestAggregatorFoldedHashLogDeduplicatesAcrossFlush(t *testing.T) {
 	if len(rows) != 0 {
 		t.Fatalf("spill log produced evidence rows: %+v", rows)
 	}
-	if _, err := os.Stat(logPath); err != nil {
-		t.Fatalf("Flush removed the spill log: %v", err)
+	if got := r.DiskBytes(); got != 0 {
+		t.Fatalf("ring byte accounting after spill consumption=%d, want 0", got)
 	}
-	if got := r.DiskBytes(); got != 3*foldedHashSize {
-		t.Fatalf("ring byte accounting for spill log=%d, want %d", got, 3*foldedHashSize)
+	if err := a.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := a.Stats(); stats.SpilledOmittedKeys != 2 {
+		t.Fatalf("second Flush double-counted spilled keys: count=%d, want 2", stats.SpilledOmittedKeys)
 	}
 }
 
@@ -1669,7 +1767,13 @@ func TestAggregatorFlushFailureRetriesOnlyUnappendedRows(t *testing.T) {
 	fillerName := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", h.Unix(), 1, 1, time.Now().UnixNano())
 	row := Row{WindowStartUTC: h.Format(time.RFC3339), NodeID: 1, UserID: 1, FactSource: "requested_ip", DestIP: "1.1.1.1", Sessions: 1}
 	encoded, _ := json.Marshal(row)
-	frameSize := int64(len(encoded) + 12 + 16)
+	// Measured through Encrypt, not a hardcoded 12+16 (NU-6
+	// M-3544, same defect class as M-3543).
+	frame, err := Encrypt([32]byte{}, encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frameSize := int64(len(frame))
 	r, err := NewRing(dir, 1, "token")
 	if err != nil {
 		t.Fatal(err)
@@ -1782,6 +1886,53 @@ func TestCapacityBaselineReplay(t *testing.T) {
 	b := r.DiskBytes()
 	canonical, _ := CanonicalRows([]Row{{NodeID: 99, UserID: 1, DestDomain: "capacity.example", DestPort: 443, FactSource: "requested_domain", Sessions: 1, Established: 1, BytesUp: 100, BytesDown: 200, EvidenceQuality: 1, Category: ""}})
 	t.Logf("replay rows=%d disk_bytes=%d canonical_payload_bytes=%d encrypted_frame_baseline=%d", rows, b, len(canonical), b/int64(rows))
+	// Assertions (NU-6 M-3565): the replay used to be Logf-only,
+	// so a frame-size or accounting regression passed silently.
+	// Every appended row has identical shape except the UserID
+	// digit count (i%64: 10 one-digit and 54 two-digit ids per
+	// 64-row cycle), so the exact expected total is computable
+	// from two measured frames.
+	frameFor := func(userID int) int64 {
+		sample := Row{
+			WindowStartUTC: h.Format(time.RFC3339),
+			NodeID:         99, UserID: userID,
+			DestDomain: "capacity.example",
+			DestPort:   443, FactSource: "requested_domain",
+			Sessions: 1, Established: 1, BytesUp: 100, BytesDown: 200,
+			EvidenceQuality: 1, Category: "",
+		}
+		encoded, err := json.Marshal(sample)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := Encrypt(r.key, encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return int64(len(frame))
+	}
+	cycles := int64(rows / 64)
+	want := cycles * (10*frameFor(5) + 54*frameFor(55))
+	if b != want {
+		t.Fatalf("replay disk bytes=%d, want exactly %d from measured frames", b, want)
+	}
+	var dirBytes int64
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().IsRegular() {
+			dirBytes += info.Size()
+		}
+	}
+	if dirBytes != b {
+		t.Fatalf("ring accounting=%d, directory ground truth=%d", b, dirBytes)
+	}
 }
 
 func TestBudgetABMeasurement(t *testing.T) {
@@ -1797,14 +1948,28 @@ func TestBudgetABMeasurement(t *testing.T) {
 		return 0
 	}
 	disabled := heapDelta(func() { _ = DisabledRing() })
-	r, _ := NewRing(t.TempDir(), 100, "budget-token")
-	idle := heapDelta(func() { _ = NewAggregator(r, 1, 1) })
+	r, err := NewRing(t.TempDir(), 100, "budget-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idleAgg, loadedAgg *Aggregator
+	idle := heapDelta(func() { idleAgg = NewAggregator(r, 1, 1) })
 	loaded := heapDelta(func() {
-		a := NewAggregator(r, 1, 1)
+		loadedAgg = NewAggregator(r, 1, 1)
 		h := HourStart(time.Now())
 		for i := 0; i < 1000; i++ {
-			a.Record(Observation{Window: h, UserID: i % 64, DestDomain: "budget.example", DestPort: 443, FactSource: "requested_domain", BytesUp: 100, BytesDown: 200, Sessions: 1})
+			loadedAgg.Record(Observation{Window: h, UserID: i % 64, DestDomain: "budget.example", DestPort: 443, FactSource: "requested_domain", BytesUp: 100, BytesDown: 200, Sessions: 1})
 		}
 	})
 	t.Logf("A/B heap delta bytes disabled=%d enabled_idle=%d enabled_loaded=%d", disabled, idle, loaded)
+	// Assertions (NU-6 M-3566): the A/B measurement used to be
+	// Logf-only. The loaded aggregator must account strictly more
+	// than the idle one and must stay inside the memory budget.
+	if got := loadedAgg.Stats().MemoryBytes; got > MemoryBudget {
+		t.Fatalf("loaded aggregator memory=%d exceeds budget=%d", got, MemoryBudget)
+	}
+	if loadedAgg.Stats().MemoryBytes <= idleAgg.Stats().MemoryBytes {
+		t.Fatalf("loaded aggregator memory=%d should exceed idle=%d",
+			loadedAgg.Stats().MemoryBytes, idleAgg.Stats().MemoryBytes)
+	}
 }

@@ -2,13 +2,24 @@ package log3
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/ziruiya/xboard-node/internal/nlog"
 )
+
+// browseOffsetsMu serialises the read-modify-write cycle of
+// mergeBrowseOffsetsFile: Flush merges offsets from the aggregator
+// while repairs and exports read them back, and two unsynchronised
+// merges could each load the same base state and silently drop the
+// other's entries (NU-6 M-3426).
+var browseOffsetsMu sync.Mutex
 
 // Browse offsets sidecar. The ring Row JSON schema is frozen
 // (destlog evidence), so the intra-hour first/last offsets the
@@ -42,7 +53,14 @@ func loadBrowseOffsets(dir string, hour int64) map[string][2]int {
 	if err != nil {
 		return out
 	}
-	_ = json.Unmarshal(data, &out)
+	if err := json.Unmarshal(data, &out); err != nil {
+		// A corrupt sidecar silently resetting to empty made offset
+		// loss indistinguishable from "no offsets recorded" (NU-6
+		// M-3425); surface it in the node log instead.
+		nlog.Core().Warn("browse offsets sidecar is corrupt; offsets for the hour are lost",
+			"path", browseOffsetsPath(dir, hour), "error", err.Error())
+		return map[string][2]int{}
+	}
 	return out
 }
 
@@ -50,6 +68,8 @@ func mergeBrowseOffsetsFile(dir string, hour int64, entries map[string][2]int) e
 	if len(entries) == 0 {
 		return nil
 	}
+	browseOffsetsMu.Lock()
+	defer browseOffsetsMu.Unlock()
 	merged := loadBrowseOffsets(dir, hour)
 	for k, v := range entries {
 		if cur, ok := merged[k]; ok {
@@ -68,11 +88,35 @@ func mergeBrowseOffsetsFile(dir string, hour int64, entries map[string][2]int) e
 	if err != nil {
 		return err
 	}
-	tmp := browseOffsetsPath(dir, hour) + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	// Unique temp name (NU-6 M-3397): a fixed "<path>.tmp" name is
+	// shared by every writer of the same hour file. The temp file is
+	// synced before the rename and the directory after it (NU-6
+	// M-3427), so a crash cannot leave a renamed-but-unflushed
+	// sidecar behind.
+	tmpFile, err := os.CreateTemp(dir, ".off-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, browseOffsetsPath(dir, hour))
+	tmp := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, browseOffsetsPath(dir, hour)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncDirPath(dir)
 }
 
 // collectBrowseOffset accumulates one appended row's offsets into a
@@ -146,7 +190,13 @@ func pruneBrowseOffsets(dir string, now time.Time) {
 			continue
 		}
 		if h, err := strconv.ParseInt(num, 10, 64); err == nil && h < cutoff {
-			_ = os.Remove(filepath.Join(dir, name))
+			if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				// Prune failures used to be invisible (NU-6
+				// M-3428); a sidecar that cannot be removed
+				// keeps occupying the ring directory.
+				nlog.Core().Warn("browse offsets sidecar prune failed",
+					"path", filepath.Join(dir, name), "error", err.Error())
+			}
 		}
 	}
 }

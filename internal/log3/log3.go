@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,6 +46,41 @@ var (
 )
 
 const pinStateFilename = ".pins.enc"
+
+// maxRecordFileSize bounds the files ReadSlice and CoverageHours
+// will load as ring records (NU-6 M-3456). A record is one JSON row
+// plus its AEAD frame — orders of magnitude below this cap — so an
+// oversized record-named file is corruption or a planted file, not
+// evidence.
+const maxRecordFileSize = 1 << 20
+
+// syncDirPath flushes a directory entry change (create/rename) to
+// disk; several persistence paths renamed files into place without
+// it, so a crash could lose the newest state (NU-6 M-3449 family).
+func syncDirPath(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// isRecordName reports whether a directory entry name has the ring
+// record shape "%020d-%08d-%08d-%08d.bin". Non-record files in the
+// ring directory (pin state, folded logs, sidecars, temp files)
+// follow other names and must not be fed to record parsers.
+func isRecordName(name string) bool {
+	if !strings.HasSuffix(name, ".bin") {
+		return false
+	}
+	part, _, ok := strings.Cut(name, "-")
+	if !ok {
+		return false
+	}
+	_, err := strconv.ParseInt(part, 10, 64)
+	return err == nil
+}
 
 type RingStats struct {
 	Bytes   int64
@@ -116,6 +152,12 @@ func validFact(s string) bool {
 
 func DeriveKey(machineID int, token string) ([32]byte, error) {
 	var key [32]byte
+	if token == "" {
+		// An empty token silently derived the same well-known key
+		// for every unconfigured node (NU-6 M-3455); refuse it so a
+		// missing credential is a startup error, not a shared key.
+		return key, fmt.Errorf("log3 machine token must not be empty")
+	}
 	k, err := hkdf.Key(sha256.New, []byte(token), []byte(strconv.Itoa(machineID)), "log3-ring-v1", 32)
 	if err != nil {
 		return key, err
@@ -211,6 +253,23 @@ func NewRing(dir string, machineID int, token string) (*Ring, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	// The ring directory is the evidence store boundary (NU-6
+	// M-3519): refuse a symlinked directory (the store would
+	// silently live wherever the link points) and tighten an
+	// existing directory that is group/other-accessible back to
+	// the 0700 the store was designed for.
+	if info, err := os.Lstat(dir); err != nil {
+		return nil, err
+	} else {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("ring log directory %q is a symlink", dir)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("tighten ring log directory permissions: %w", err)
+			}
+		}
+	}
 	migrateLegacyStateFile(dir, ".spill.log", ".folded-spill.log")
 	r := &Ring{
 		dir: dir, key: key, pins: make(map[string]time.Time), pinSpecs: make(map[string]*pinSpec),
@@ -224,7 +283,15 @@ func NewRing(dir string, machineID int, token string) (*Ring, error) {
 		if entry.IsDir() {
 			continue
 		}
-		if info, err := entry.Info(); err == nil && info.Mode().IsRegular() {
+		info, err := entry.Info()
+		if err != nil {
+			// A file that cannot even be stated must not be
+			// silently excluded from capacity accounting
+			// (NU-6 M-3534): the ring would under-report its
+			// bytes and over-admit writes.
+			return nil, fmt.Errorf("stat ring log file %q: %w", entry.Name(), err)
+		}
+		if info.Mode().IsRegular() {
 			r.currentBytes += info.Size()
 		}
 	}
@@ -261,6 +328,16 @@ func (r *Ring) Append(row Row) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Append is the ring's write gate (NU-6 M-3536): a row whose
+	// window does not parse would be filed under hour 0 and poison
+	// every window computation downstream, and a negative user id
+	// is never a real attribution.
+	if _, err := time.Parse(time.RFC3339, row.WindowStartUTC); err != nil {
+		return fmt.Errorf("ring record window_start_utc %q does not parse: %w", row.WindowStartUTC, err)
+	}
+	if row.UserID < 0 {
+		return fmt.Errorf("ring record has negative user_id %d", row.UserID)
+	}
 	row.Category = ""
 	b, err := json.Marshal(row)
 	if err != nil {
@@ -270,7 +347,25 @@ func (r *Ring) Append(row Row) error {
 	if err != nil {
 		return err
 	}
-	name := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", hourUnix(row.WindowStartUTC), row.NodeID, row.UserID, time.Now().UnixNano())
+	// The record name must be unique (NU-6 M-3447/M-3471): it used
+	// to be derived from a single UnixNano reading, so two appends
+	// in the same nanosecond (or a stepped clock) produced the
+	// same name, the rename overwrote the earlier record, and
+	// currentBytes was credited for both files.
+	name := ""
+	nano := time.Now().UnixNano()
+	for attempt := int64(0); attempt < 1000; attempt++ {
+		candidate := fmt.Sprintf("%020d-%08d-%08d-%08d.bin", hourUnix(row.WindowStartUTC), row.NodeID, row.UserID, nano+attempt)
+		if _, err := os.Stat(filepath.Join(r.dir, candidate)); errors.Is(err, os.ErrNotExist) {
+			name = candidate
+			break
+		} else if err != nil {
+			return err
+		}
+	}
+	if name == "" {
+		return fmt.Errorf("could not allocate a unique ring record name")
+	}
 	recordSize := int64(len(ciphertext))
 	if (r.appendCount+1)%4096 == 0 {
 		if err := r.evictLocked(time.Now().UTC()); err != nil {
@@ -285,11 +380,16 @@ func (r *Ring) Append(row Row) error {
 	}
 	tmp, err := os.CreateTemp(r.dir, ".append-*.tmp")
 	if err != nil {
+		// I/O failures after admission count as dropped too
+		// (NU-6 M-3451, second half): Dropped used to cover only
+		// ErrRingFull refusals.
+		r.dropped++
 		return err
 	}
 	tmpName := tmp.Name()
 	removeTemp := true
 	fail := func(cause error) error {
+		r.dropped++
 		var cleanupErr error
 		if tmp != nil {
 			cleanupErr = errors.Join(cleanupErr, tmp.Close())
@@ -335,6 +435,14 @@ func (r *Ring) Append(row Row) error {
 		return fail(err)
 	}
 	removeTemp = false
+	// Flush the directory entry for the renamed record (NU-6
+	// M-3449/M-3482). The record itself is already written and
+	// synced, so a sync failure here is logged, not returned:
+	// reporting the append as failed would make the caller retry
+	// and duplicate the record under a second name.
+	if err := syncDirPath(r.dir); err != nil {
+		nlog.Core().Warn("ring log directory sync after append failed", "error", err.Error())
+	}
 	r.currentBytes += actualSize
 	r.appendCount++
 	return nil
@@ -378,6 +486,11 @@ func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, er
 	info, err := os.Stat(path)
 	size := int64(0)
 	if err == nil {
+		if !info.Mode().IsRegular() {
+			// Refuse to append through a symlink or device
+			// planted at the log path (NU-6 M-3456).
+			return false, fmt.Errorf("folded-key log is not a regular file")
+		}
 		size = info.Size()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, err
@@ -400,8 +513,15 @@ func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, er
 		return false, err
 	}
 	n, writeErr := f.Write(hash[:])
+	// Sync before Close (NU-6 M-3459): without it a crash after a
+	// successful return could lose the hash while the aggregator
+	// already counted the key as persisted.
+	var syncErr error
+	if writeErr == nil && n == len(hash) {
+		syncErr = f.Sync()
+	}
 	closeErr := f.Close()
-	if writeErr != nil || n != len(hash) {
+	if writeErr != nil || syncErr != nil || n != len(hash) {
 		// F-N-17-15: a partial append leaves the file at a size that is
 		// not a multiple of foldedHashSize, which makes every later
 		// call fail the size check at the top of this function. Roll
@@ -413,8 +533,8 @@ func (r *Ring) appendFoldedHash(g groupKey, hash [foldedHashSize]byte) (bool, er
 			r.currentBytes += info.Size() - size
 		}
 	}
-	if writeErr != nil || n != len(hash) || closeErr != nil {
-		return false, errors.Join(writeErr, closeErr, func() error {
+	if writeErr != nil || syncErr != nil || n != len(hash) || closeErr != nil {
+		return false, errors.Join(writeErr, syncErr, closeErr, func() error {
 			if n != len(hash) {
 				return io.ErrShortWrite
 			}
@@ -542,7 +662,17 @@ func (r *Ring) readFoldedHashes(g groupKey, size int64, extra [][foldedHashSize]
 		path := run.Name()
 		if err := run.Chmod(0600); err != nil {
 			_ = run.Close()
-			_ = os.Remove(path)
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				// The temp file could not be removed (NU-6
+				// M-3461): register it as an active run file
+				// and charge its bytes so the residue stays
+				// inside capacity accounting and eviction
+				// protection instead of becoming invisible.
+				if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() {
+					r.activeRunFiles[filepath.Base(path)] = struct{}{}
+					r.currentBytes += info.Size()
+				}
+			}
 			return err
 		}
 		r.activeRunFiles[filepath.Base(path)] = struct{}{}
@@ -635,31 +765,48 @@ func (r *Ring) readFoldedHashes(g groupKey, size int64, extra [][foldedHashSize]
 }
 
 type foldedHashSliceReader struct {
-	hashes [][foldedHashSize]byte
-	offset int
+	hashes  [][foldedHashSize]byte
+	offset  int
+	byteOff int
 }
 
 func extraHashReader(hashes [][foldedHashSize]byte) io.Reader {
 	return &foldedHashSliceReader{hashes: hashes}
 }
 
+// Read honours the io.Reader contract for any buffer size (NU-6
+// M-3463): the previous implementation returned (0, nil) whenever
+// the caller's buffer held less than one full hash, which makes
+// io.ReadFull spin forever. Partial hashes are served across calls
+// via byteOff.
 func (r *foldedHashSliceReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	if r.offset >= len(r.hashes) {
 		return 0, io.EOF
 	}
 	n := 0
-	for r.offset < len(r.hashes) && len(p)-n >= foldedHashSize {
-		copy(p[n:n+foldedHashSize], r.hashes[r.offset][:])
-		n += foldedHashSize
-		r.offset++
+	for n < len(p) && r.offset < len(r.hashes) {
+		m := copy(p[n:], r.hashes[r.offset][r.byteOff:])
+		n += m
+		r.byteOff += m
+		if r.byteOff == foldedHashSize {
+			r.offset++
+			r.byteOff = 0
+		}
 	}
 	return n, nil
 }
 
 func (r *Ring) removeCountRunLocked(path string) error {
-	delete(r.activeRunFiles, filepath.Base(path))
+	// Stat and remove BEFORE dropping the active-run mark (NU-6
+	// M-3465): the mark used to be deleted first, so a failed
+	// remove left the file on disk with neither eviction
+	// protection nor a byte charge correction in the right order.
 	info, statErr := os.Stat(path)
 	if errors.Is(statErr, os.ErrNotExist) {
+		delete(r.activeRunFiles, filepath.Base(path))
 		return nil
 	}
 	if statErr != nil {
@@ -668,6 +815,7 @@ func (r *Ring) removeCountRunLocked(path string) error {
 	if err := r.remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	delete(r.activeRunFiles, filepath.Base(path))
 	r.currentBytes -= info.Size()
 	return nil
 }
@@ -686,6 +834,9 @@ func (r *Ring) consumeFoldedLog(g groupKey, consumed int64) error {
 	if err != nil {
 		return err
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("folded-key log is not a regular file")
+	}
 	oldSize := info.Size()
 	if consumed >= oldSize {
 		if err := r.remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -694,46 +845,63 @@ func (r *Ring) consumeFoldedLog(g groupKey, consumed int64) error {
 		r.currentBytes -= oldSize
 		return nil
 	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0600)
+	// Partial consumption replaces the log with its unconsumed tail
+	// via a temp file + rename (NU-6 M-3470). The previous in-place
+	// shift rewrote the head of the file before truncating, so a
+	// crash mid-shift left a corrupted log that was neither the old
+	// nor the new content; the rename swap is atomic, and any
+	// failure before it leaves the original log untouched.
+	src, err := os.Open(path)
 	if err != nil {
 		return err
 	}
+	tmp, err := os.CreateTemp(r.dir, ".folded-consume-*.tmp")
+	if err != nil {
+		_ = src.Close()
+		return err
+	}
+	tmpName := tmp.Name()
+	fail := func(cause error) error {
+		_ = tmp.Close()
+		_ = src.Close()
+		_ = os.Remove(tmpName)
+		return cause
+	}
 	buf := make([]byte, 32*1024)
-	for readOffset, writeOffset := consumed, int64(0); readOffset < oldSize; {
-		n, readErr := f.ReadAt(buf, readOffset)
+	for readOffset := consumed; readOffset < oldSize; {
+		n, readErr := src.ReadAt(buf, readOffset)
 		if n > 0 {
-			if _, err := f.WriteAt(buf[:n], writeOffset); err != nil {
-				_ = f.Close()
-				return err
+			if _, err := tmp.Write(buf[:n]); err != nil {
+				return fail(err)
 			}
 			readOffset += int64(n)
-			writeOffset += int64(n)
 		}
 		if readErr != nil {
-			// A short final read reports io.EOF together with n > 0:
-			// the tail has been moved, so fall through to Truncate
-			// while the file is still open (F-N-17-20: truncating a
-			// closed file made every partial consume fail).
 			if !errors.Is(readErr, io.EOF) {
-				_ = f.Close()
-				return readErr
+				return fail(readErr)
 			}
 			break
 		}
 	}
-	if err := f.Truncate(oldSize - consumed); err != nil {
-		_ = f.Close()
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = src.Close()
+		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
+	if err := src.Close(); err != nil {
+		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := r.rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
 		return err
 	}
-	if updated, err := os.Stat(path); err == nil && updated.Mode().IsRegular() {
-		r.currentBytes += updated.Size() - oldSize
+	r.currentBytes += (oldSize - consumed) - oldSize
+	if err := syncDirPath(r.dir); err != nil {
+		return err
 	}
 	return nil
 }
@@ -785,44 +953,92 @@ func (r *Ring) evictForAppendLocked(now time.Time, needed int64) error {
 		items = append(items, item{name: e.Name(), mod: st.ModTime(), size: st.Size()})
 	}
 	r.currentBytes = scannedBytes
-	sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
-	for _, it := range items {
-		remove := false
-		if now.Sub(it.mod) >= Retention {
-			remove = true
-		}
-		if ct, err := os.ReadFile(filepath.Join(r.dir, it.name)); err == nil {
-			if pt, err := Decrypt(r.key, ct); err == nil {
-				var row Row
-				if json.Unmarshal(pt, &row) == nil {
-					if t, err := time.Parse(time.RFC3339, row.WindowStartUTC); err == nil && now.Sub(t) >= Retention {
-						remove = true
-					}
-				}
-			}
-		}
-		if r.currentBytes+needed > Capacity {
-			remove = true
-		}
-		if remove && r.nonEvictableLocked(it.name) {
-			remove = false
-		}
-		if remove {
-			if err := os.Remove(filepath.Join(r.dir, it.name)); err == nil {
-				r.currentBytes -= it.size
-			}
-		}
-	}
+	// Persist the pin state BEFORE any file is deleted (NU-6
+	// M-3472): the expired pins are already out of the in-memory
+	// maps, and the previous order deleted files first and saved
+	// afterwards, so a save failure "restored" pins whose records
+	// were already gone. Saving first makes the restore exact:
+	// when the save fails, nothing has been deleted yet.
 	if len(expiredPins) > 0 {
 		if err := r.savePinsLocked(); err != nil {
 			restoreExpired()
 			return err
 		}
 	}
-	return nil
+	sort.Slice(items, func(i, j int) bool { return items[i].mod.Before(items[j].mod) })
+	var removeErr error
+	for _, it := range items {
+		mtimeExpired := now.Sub(it.mod) >= Retention
+		remove := mtimeExpired
+		windowExpired := false
+		var row *Row
+		if isRecordName(it.name) {
+			// Only record files are read and decrypted, and
+			// only once: the parsed row serves both the
+			// window-expiry check and the pin check (NU-6
+			// M-3530/M-3537). Non-record files — folded logs
+			// up to the 16 MiB cap, pin state, sidecars —
+			// are decided by name and mtime alone instead of
+			// a full read+decrypt on every scan.
+			if parsed, ok := r.readRecordRowLocked(it.name); ok {
+				row = parsed
+				if t, err := time.Parse(time.RFC3339, row.WindowStartUTC); err == nil && now.Sub(t) >= Retention {
+					windowExpired = true
+					remove = true
+				}
+			}
+		}
+		if r.currentBytes+needed > Capacity {
+			remove = true
+		}
+		if remove && r.nonEvictableLocked(it.name, it.mod, now, row) {
+			remove = false
+		}
+		if remove {
+			if err := r.remove(filepath.Join(r.dir, it.name)); err != nil {
+				// Removal goes through the remove hook and
+				// its failure is reported, not swallowed
+				// (NU-6 M-3476/M-3487): the caller must
+				// know the ring did not shrink as planned.
+				// Removals that already succeeded stand.
+				if !errors.Is(err, os.ErrNotExist) && removeErr == nil {
+					removeErr = fmt.Errorf("evict ring file %q: %w", it.name, err)
+				}
+				continue
+			}
+			r.currentBytes -= it.size
+			if isRecordName(it.name) && !mtimeExpired && !windowExpired {
+				// A record deleted before its retention
+				// expiry was dropped by capacity pressure,
+				// not by age, and is counted as such
+				// (NU-6 M-3451).
+				r.dropped++
+			}
+		}
+	}
+	return removeErr
 }
 
-func (r *Ring) nonEvictableLocked(name string) bool {
+// readRecordRowLocked reads and decrypts one record file. ok is
+// false for unreadable or undecryptable files; callers fall back to
+// the conservative name-based checks.
+func (r *Ring) readRecordRowLocked(name string) (*Row, bool) {
+	ct, err := os.ReadFile(filepath.Join(r.dir, name))
+	if err != nil {
+		return nil, false
+	}
+	pt, err := Decrypt(r.key, ct)
+	if err != nil {
+		return nil, false
+	}
+	var row Row
+	if err := json.Unmarshal(pt, &row); err != nil {
+		return nil, false
+	}
+	return &row, true
+}
+
+func (r *Ring) nonEvictableLocked(name string, mod time.Time, now time.Time, row *Row) bool {
 	if _, active := r.activeRunFiles[name]; active {
 		return true
 	}
@@ -833,12 +1049,40 @@ func (r *Ring) nonEvictableLocked(name string) bool {
 		return true
 	}
 	if strings.HasPrefix(name, ".folded-") && strings.HasSuffix(name, ".log") {
-		return true
+		// A folded-key log is the only record of its omitted
+		// keys, so it stays protected inside the retention
+		// window. Past it, the log only holds out-of-window
+		// keys and must not block the ring forever (NU-6
+		// M-3454/M-3478): the previous unconditional veto let
+		// folded logs fill the ring until every append failed
+		// with ErrRingFull.
+		return now.Sub(mod) < Retention
 	}
 	if name == ".spill.log" {
-		return true
+		return now.Sub(mod) < Retention
+	}
+	if row != nil {
+		return r.isPinnedRowLocked(row)
 	}
 	return r.isPinnedLocked(name)
+}
+
+// isPinnedRowLocked is the pin check over an already-parsed record
+// row (see readRecordRowLocked).
+func (r *Ring) isPinnedRowLocked(row *Row) bool {
+	ts, err := time.Parse(time.RFC3339, row.WindowStartUTC)
+	if err != nil {
+		return false
+	}
+	for _, pin := range r.pinSpecs {
+		if ts.Before(pin.start) || !ts.Before(pin.end) {
+			continue
+		}
+		if len(pin.users) == 0 || pin.users[row.UserID] {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Ring) isPinnedLocked(name string) bool {
@@ -880,9 +1124,38 @@ func (r *Ring) Evict(now time.Time) error {
 	return r.evictLocked(now.UTC())
 }
 
+// validatePinArgs rejects pin requests the persisted state loader
+// would refuse (NU-6 M-3481) and command ids that would corrupt the
+// "|"-separated composite keys or the Unpin prefix match (NU-6
+// M-3483): a pin created at runtime must never make the next
+// startup fail or let one command unpin another's window.
+func validatePinArgs(commandID string, start, end time.Time) error {
+	if commandID == "" {
+		return fmt.Errorf("ring log pin command id must not be empty")
+	}
+	if strings.Contains(commandID, "|") {
+		return fmt.Errorf("ring log pin command id %q must not contain '|'", commandID)
+	}
+	if end.Before(start) {
+		return fmt.Errorf("ring log pin window end %s is before start %s", end, start)
+	}
+	return nil
+}
+
 func (r *Ring) Pin(commandID, userSetKey string, start, end time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := validatePinArgs(commandID, start, end); err != nil {
+		return err
+	}
+	if strings.Contains(userSetKey, "|") {
+		return fmt.Errorf("ring log pin user set key %q must not contain '|'", userSetKey)
+	}
+	// Same retention coverage invariant as PinSlice (NU-6 M-3475):
+	// a pin cannot promise data older than Retention.
+	if start.Before(time.Now().UTC().Add(-Retention)) {
+		return fmt.Errorf("pin window starts before ring retention coverage")
+	}
 	key := commandID + "|" + userSetKey
 	oldUntil, hadPin := r.pins[key]
 	oldSpec := r.pinSpecs[key]
@@ -907,8 +1180,31 @@ func (r *Ring) Pin(commandID, userSetKey string, start, end time.Time) error {
 func (r *Ring) PinSlice(commandID string, userIDs []int, start, end time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err := validatePinArgs(commandID, start, end); err != nil {
+		return err
+	}
 	key := r.pinKey(commandID, start, end)
 	if until, exists := r.pins[key]; exists && time.Now().UTC().Before(until) {
+		// Idempotent re-pin — but only for the SAME user set
+		// (NU-6 M-3477). The idempotency key is
+		// command+window; a re-issue naming different users
+		// used to succeed silently while the frozen slice
+		// kept serving the first set's payload. Refuse loudly
+		// so the panel hears about the mismatch instead.
+		if existing := r.pinSpecs[key]; existing != nil {
+			requested := make(map[int]bool, len(userIDs))
+			for _, u := range userIDs {
+				requested[u] = true
+			}
+			if len(requested) != len(existing.users) {
+				return fmt.Errorf("pin for command %q already exists with a different user set", commandID)
+			}
+			for u := range requested {
+				if !existing.users[u] {
+					return fmt.Errorf("pin for command %q already exists with a different user set", commandID)
+				}
+			}
+		}
 		return nil
 	}
 	// Coverage invariant: a pin cannot promise data older than Retention; its
@@ -973,7 +1269,9 @@ func (r *Ring) PinPayload(commandID string, start, end time.Time) ([]byte, bool)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	pin := r.pinSpecs[r.pinKey(commandID, start, end)]
-	if pin == nil || pin.payload == nil {
+	// An expired pin whose spec has not been reaped yet must not
+	// serve its payload (NU-6 M-3488).
+	if pin == nil || pin.payload == nil || !time.Now().UTC().Before(pin.until) {
 		return nil, false
 	}
 	return append([]byte(nil), pin.payload...), true
@@ -987,6 +1285,9 @@ func (r *Ring) StorePinPayload(commandID string, start, end time.Time, payload [
 	if pin == nil {
 		return nil, fmt.Errorf("ring log pin not found for command %q", commandID)
 	}
+	if !time.Now().UTC().Before(pin.until) {
+		return nil, fmt.Errorf("ring log pin for command %q has expired", commandID)
+	}
 	if pin.payload != nil {
 		return append([]byte(nil), pin.payload...), nil
 	}
@@ -998,6 +1299,10 @@ func (r *Ring) StorePinPayload(commandID string, start, end time.Time, payload [
 	return append([]byte(nil), pin.payload...), nil
 }
 
+// ReleaseExpiredLocked reaps expired pins and persists the state.
+// The "Locked" suffix is the package convention (NU-6 M-3480): the
+// caller MUST hold r.mu — use ReleaseExpired, which locks, unless
+// the lock is already held.
 func (r *Ring) ReleaseExpiredLocked(now time.Time) error {
 	removedPins, removedSpecs := r.removeExpiredPinsLocked(now)
 	if len(removedPins) == 0 {
@@ -1044,16 +1349,31 @@ func (r *Ring) loadPinsLocked(now time.Time) error {
 	}
 	plaintext, err := Decrypt(r.key, ciphertext)
 	if err != nil {
-		return fmt.Errorf("decrypt persisted ring log pins: %w", err)
+		// A pin state that cannot be decrypted (token rotation,
+		// corruption) must not brick the whole ring (NU-6
+		// M-3491/M-3458): pins are protective metadata the panel
+		// can re-issue, while the records themselves are intact.
+		// Quarantine the file for forensics and start with no
+		// pins, loudly.
+		r.quarantinePinStateLocked(path, "decrypt failed: "+err.Error())
+		return nil
 	}
 	var persisted persistedPins
 	if err := json.Unmarshal(plaintext, &persisted); err != nil {
-		return fmt.Errorf("parse persisted ring log pins: %w", err)
+		r.quarantinePinStateLocked(path, "parse failed: "+err.Error())
+		return nil
 	}
 	expired := false
+	skipped := false
 	for _, entry := range persisted.Pins {
 		if entry.Key == "" || entry.CommandID == "" || entry.End.Before(entry.Start) {
-			return fmt.Errorf("invalid persisted ring log pin %q", entry.Key)
+			// One invalid entry no longer aborts the whole
+			// load (NU-6 M-3460): skip it, keep the valid
+			// pins, and persist the cleaned state below.
+			nlog.Core().Warn("skipping invalid persisted ring log pin",
+				"key", entry.Key, "command_id", entry.CommandID)
+			skipped = true
+			continue
 		}
 		if !now.Before(entry.Until) {
 			expired = true
@@ -1070,10 +1390,25 @@ func (r *Ring) loadPinsLocked(now time.Time) error {
 			payload: append([]byte(nil), entry.Payload...),
 		}
 	}
-	if expired {
+	if expired || skipped {
 		return r.savePinsLocked()
 	}
 	return nil
+}
+
+// quarantinePinStateLocked moves an unreadable pin state file aside
+// and logs the loss. The ring starts with no pins; the file is kept
+// under a .corrupt-<unixnano> name for forensics until retention
+// eviction reaps it.
+func (r *Ring) quarantinePinStateLocked(path, reason string) {
+	aside := path + ".corrupt-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := os.Rename(path, aside); err != nil {
+		nlog.Core().Warn("persisted ring log pins are unreadable and could not be quarantined; pin state ignored",
+			"path", path, "reason", reason, "error", err.Error())
+		return
+	}
+	nlog.Core().Warn("persisted ring log pins are unreadable; quarantined and starting with no pins",
+		"path", path, "quarantined_to", aside, "reason", reason)
 }
 
 func (r *Ring) savePinsLocked() error {
@@ -1118,23 +1453,27 @@ func (r *Ring) savePinsLocked() error {
 	tempSize := int64(len(ciphertext))
 	r.currentBytes += tempSize
 	removeTemp := func() error {
+		// The temp file removal is attempted even when Close
+		// fails (NU-6 M-3495): the previous early return left
+		// the temp file behind — charged, non-evictable while
+		// updating, and never retried.
+		var result error
 		if tmp != nil {
-			err := tmp.Close()
-			tmp = nil
-			if err != nil {
-				return err
+			if err := tmp.Close(); err != nil {
+				result = err
 			}
+			tmp = nil
 		}
 		if err := r.remove(tmpName); err != nil && !errors.Is(err, os.ErrNotExist) {
 			if info, statErr := os.Stat(tmpName); statErr == nil && info.Mode().IsRegular() {
 				r.currentBytes += info.Size() - tempSize
 			} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-				return errors.Join(err, statErr)
+				return errors.Join(result, err, statErr)
 			}
-			return err
+			return errors.Join(result, err)
 		}
 		r.currentBytes -= tempSize
-		return nil
+		return result
 	}
 	fail := func(cause error) error {
 		return errors.Join(cause, removeTemp())
@@ -1168,6 +1507,14 @@ func (r *Ring) savePinsLocked() error {
 		return fmt.Errorf("replace persisted ring log pins: %w", fail(err))
 	}
 	r.currentBytes -= oldSize
+	// Flush the directory entry for the replaced pin state
+	// (NU-6 M-3484). Like Append, a sync failure is logged, not
+	// returned: the new state is already in place, and reporting
+	// failure would make callers roll back in-memory pins that
+	// no longer match the file.
+	if err := syncDirPath(r.dir); err != nil {
+		nlog.Core().Warn("ring log directory sync after pin state save failed", "error", err.Error())
+	}
 	return nil
 }
 
@@ -1185,6 +1532,20 @@ func (r *Ring) ReadSlice(userIDs []int, start, end time.Time) ([]Row, error) {
 	rows := make([]Row, 0)
 	for _, e := range entries {
 		if e.IsDir() {
+			continue
+		}
+		// Only regular files of plausible record size are loaded
+		// (NU-6 M-3456): the previous shape ReadFile'd anything
+		// in the directory, so a symlink or an oversized planted
+		// file would be followed and loaded wholesale.
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() > maxRecordFileSize {
+			if isRecordName(e.Name()) && fileInWindow(e.Name(), start, end) {
+				return nil, fmt.Errorf("ring record %q exceeds the maximum record size", e.Name())
+			}
 			continue
 		}
 		ct, err := os.ReadFile(filepath.Join(r.dir, e.Name()))
@@ -1255,31 +1616,58 @@ func fileInWindow(name string, start, end time.Time) bool {
 	return !ts.Before(start) && ts.Before(end)
 }
 
-func (r *Ring) CoverageHours(now time.Time) int {
+// CoverageHours counts the distinct in-retention hours that hold
+// at least one record. It returns an error alongside the count
+// (NU-6 M-3448): the previous shape swallowed every failure, so a
+// caller could not distinguish "the ring holds nothing" from "the
+// ring could not be read" — and 0 was reported as fact either way.
+func (r *Ring) CoverageHours(now time.Time) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	hours := make(map[int64]bool)
-	entries, _ := os.ReadDir(r.dir)
+	entries, err := os.ReadDir(r.dir)
+	if err != nil {
+		return 0, err
+	}
+	var firstErr error
+	noteErr := func(format string, args ...interface{}) {
+		if firstErr == nil {
+			firstErr = fmt.Errorf(format, args...)
+		}
+	}
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || !isRecordName(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxRecordFileSize {
 			continue
 		}
 		ct, err := os.ReadFile(filepath.Join(r.dir, e.Name()))
 		if err != nil {
+			noteErr("read ring record %q: %w", e.Name(), err)
 			continue
 		}
 		pt, err := Decrypt(r.key, ct)
 		if err != nil {
+			noteErr("decrypt ring record %q: %w", e.Name(), err)
 			continue
 		}
 		var row Row
-		if json.Unmarshal(pt, &row) == nil {
-			if t, err := time.Parse(time.RFC3339, row.WindowStartUTC); err == nil && t.After(now.Add(-Retention)) && !t.After(now) {
-				hours[t.Unix()/3600] = true
-			}
+		if err := json.Unmarshal(pt, &row); err != nil {
+			noteErr("parse ring record %q: %w", e.Name(), err)
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, row.WindowStartUTC)
+		if err != nil {
+			noteErr("parse ring record window %q: %w", e.Name(), err)
+			continue
+		}
+		if t.After(now.Add(-Retention)) && !t.After(now) {
+			hours[t.Unix()/3600] = true
 		}
 	}
-	return len(hours)
+	return len(hours), firstErr
 }
 
 func (r *Ring) DiskBytes() int64 {
@@ -1335,6 +1723,8 @@ type AggregatorStats struct {
 	SpillGroup                 TruncatedGroup   `json:"spill_group"`
 	SpilledOmittedKeys         int64            `json:"spilled_omitted_keys"`
 	LateSealedDropped          int64            `json:"late_sealed_dropped"`
+	SuppressedRecordErrors     int64            `json:"suppressed_record_errors"`
+	FoldedStatsDropped         int64            `json:"folded_stats_dropped"`
 	MemoryBytes                int              `json:"memory_bytes"`
 	MemoryBudgetBytes          int              `json:"memory_budget_bytes"`
 	FlushWorkspaceReserveBytes int              `json:"flush_workspace_reserve_bytes"`
@@ -1348,8 +1738,27 @@ type Aggregator struct {
 	overflowRows    map[groupKey]*Row
 	foldedKeys      map[groupKey]map[key]struct{}
 	foldedLogGroups map[groupKey]bool
-	truncatedGroups map[groupKey]struct{}
-	recordErr       error
+	// truncatedGroups maps a group to the flush epoch that marked
+	// it (NU-6 M-3526): Flush only clears a marker whose epoch is
+	// its own snapshot's, so a marker re-created by a concurrent
+	// Record during the append phase is never deleted by the
+	// in-flight flush.
+	truncatedGroups map[groupKey]uint64
+	truncatedEpoch  uint64
+	// truncatedNotice remembers which groups already produced the
+	// truncation warning, independently of whether the marker
+	// itself could be charged (NU-6 M-3492).
+	truncatedNotice map[groupKey]struct{}
+	// pendingConsume records folded logs whose hashes were already
+	// counted into an appended overflow row but whose consumption
+	// failed (NU-6 M-3502): the next Flush consumes them without
+	// counting them a second time.
+	pendingConsume map[groupKey]int64
+	recordErr      error
+	// recordErrCount/suppressedErrs bound the retained recordErr
+	// chain (NU-6 M-3516).
+	recordErrCount int
+	suppressedErrs int64
 	// sealedThrough is published by Flush only after a swapped table
 	// has been appended to the ring in full: every observation
 	// timestamped before it is durable in the ring.
@@ -1357,6 +1766,10 @@ type Aggregator struct {
 	// lateSealedDropped counts observations Record refused because
 	// their hour was already sealed (see Record).
 	lateSealedDropped int64
+	// foldedStatsDropped counts observations whose counters could
+	// not be retained anywhere (no overflow row could be charged)
+	// and were reduced to their key hash alone (NU-6 M-3496).
+	foldedStatsDropped int64
 	// Rows, overflow accumulators, folded keys, and folded-log metadata are charged
 	// from Record until their successful Append or final drop.
 	memoryBytes        int
@@ -1370,7 +1783,9 @@ func NewAggregator(ring *Ring, nodeID, agentGeneration int) *Aggregator {
 	a := &Aggregator{
 		ring: ring, rows: make(map[key]*Row), overflowRows: make(map[groupKey]*Row),
 		foldedKeys: make(map[groupKey]map[key]struct{}), foldedLogGroups: make(map[groupKey]bool),
-		truncatedGroups: make(map[groupKey]struct{}),
+		truncatedGroups: make(map[groupKey]uint64),
+		truncatedNotice: make(map[groupKey]struct{}),
+		pendingConsume:  make(map[groupKey]int64),
 		spillGroup:      sharedSpillGroup,
 		nodeID:          nodeID, agentGeneration: agentGeneration,
 	}
@@ -1392,11 +1807,13 @@ func (a *Aggregator) Stats() AggregatorStats {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	stats := AggregatorStats{
-		TruncatedGroups:    make([]TruncatedGroup, 0, len(a.truncatedGroups)),
-		SpillGroup:         spillGroupStats(a.spillGroup),
-		SpilledOmittedKeys: a.spilledOmittedKeys,
-		LateSealedDropped:  a.lateSealedDropped,
-		MemoryBytes:        a.memoryBytes, MemoryBudgetBytes: MemoryBudget,
+		TruncatedGroups:        make([]TruncatedGroup, 0, len(a.truncatedGroups)),
+		SpillGroup:             spillGroupStats(a.spillGroup),
+		SpilledOmittedKeys:     a.spilledOmittedKeys,
+		LateSealedDropped:      a.lateSealedDropped,
+		SuppressedRecordErrors: a.suppressedErrs,
+		FoldedStatsDropped:     a.foldedStatsDropped,
+		MemoryBytes:            a.memoryBytes, MemoryBudgetBytes: MemoryBudget,
 		FlushWorkspaceReserveBytes: FlushWorkspaceReserve,
 	}
 	truncated := make(map[groupKey]struct{}, len(a.truncatedGroups))
@@ -1477,11 +1894,19 @@ func (a *Aggregator) Record(obs Observation) {
 		obs.AgentGeneration = a.agentGeneration
 	}
 	a.recordLocked(obs, off)
+	seenIPs := make(map[string]struct{}, len(obs.ResolvedIPs))
 	for _, ip := range obs.ResolvedIPs {
 		ip = strings.TrimSpace(ip)
-		if ip == "" {
+		// Resolved IPs are validated and deduplicated (NU-6
+		// M-3512): invalid strings used to become verbatim
+		// resolved_ip rows and duplicates double-counted.
+		if ip == "" || net.ParseIP(ip) == nil {
 			continue
 		}
+		if _, dup := seenIPs[ip]; dup {
+			continue
+		}
+		seenIPs[ip] = struct{}{}
 		res := obs
 		res.DestDomain = ""
 		res.DestIP = ip
@@ -1491,11 +1916,37 @@ func (a *Aggregator) Record(obs Observation) {
 	}
 }
 
+// addSatInt64 adds with saturation at the int64 extremes (NU-6
+// M-3514): evidence counters merged with plain += could wrap to
+// negative values on overflow and corrupt every downstream sum.
+func addSatInt64(a, b int64) int64 {
+	if b > 0 && a > (1<<63-1)-b {
+		return 1<<63 - 1
+	}
+	if b < 0 && a < (-1<<63)-b {
+		return -1 << 63
+	}
+	return a + b
+}
+
 func (a *Aggregator) recordLocked(obs Observation, off int) {
 	if !validFact(obs.FactSource) {
 		return
 	}
-	if obs.FactSource == "dns_query" && obs.DestDomain == "" {
+	// Observation validation (NU-6 M-3505/M-3510): domain-shaped
+	// facts without a domain (only dns_query was checked before),
+	// out-of-range ports and negative counters are corrupt input,
+	// not evidence, and are refused here at the single entry point.
+	switch obs.FactSource {
+	case "requested_domain", "sni_observed", "dns_query":
+		if obs.DestDomain == "" {
+			return
+		}
+	}
+	if obs.DestPort < 0 || obs.DestPort > 65535 {
+		return
+	}
+	if obs.Sessions < 0 || obs.Established < 0 || obs.DialFail < 0 || obs.BytesUp < 0 || obs.BytesDown < 0 {
 		return
 	}
 	k := key{Node: obs.NodeID, User: obs.UserID, Hour: obs.Window, Domain: obs.DestDomain, IP: obs.DestIP, Port: obs.DestPort, Fact: obs.FactSource, Entry: obs.EntryMappingID, EntryVer: obs.EntryMappingVer, AgentGeneration: obs.AgentGeneration}
@@ -1523,11 +1974,11 @@ func (a *Aggregator) recordLocked(obs Observation, off int) {
 		r.EvidenceQuality = obs.EvidenceQuality
 	}
 	mergeRowOffsets(r, &Row{FirstOff: off, LastOff: off})
-	r.Sessions += obs.Sessions
-	r.Established += obs.Established
-	r.DialFail += obs.DialFail
-	r.BytesUp += obs.BytesUp
-	r.BytesDown += obs.BytesDown
+	r.Sessions = addSatInt64(r.Sessions, obs.Sessions)
+	r.Established = addSatInt64(r.Established, obs.Established)
+	r.DialFail = addSatInt64(r.DialFail, obs.DialFail)
+	r.BytesUp = addSatInt64(r.BytesUp, obs.BytesUp)
+	r.BytesDown = addSatInt64(r.BytesDown, obs.BytesDown)
 }
 
 func (a *Aggregator) foldedLogTargetLocked(g groupKey) (groupKey, bool) {
@@ -1553,15 +2004,31 @@ func (a *Aggregator) restoreFoldedLogGroupLocked(g groupKey, truncated bool) {
 	a.foldedLogGroups[g] = a.foldedLogGroups[g] || truncated
 }
 
+// maxRetainedRecordErrs bounds the recordErr chain (NU-6 M-3516):
+// during a sustained folded-log outage every failed append used to
+// join another error, growing the retained chain (and the Flush
+// error string) without bound. Further failures are counted in
+// suppressedErrs instead.
+const maxRetainedRecordErrs = 8
+
 func (a *Aggregator) recordFoldedAppendLocked(g groupKey, err error, context string) {
 	if errors.Is(err, ErrFoldedLogTruncated) {
 		a.foldedLogGroups[g] = true
 		if _, exists := a.truncatedGroups[g]; !exists {
 			if a.chargeLocked(rowMemoryCost) {
-				a.truncatedGroups[g] = struct{}{}
+				a.truncatedGroups[g] = a.truncatedEpoch
 			} else {
 				a.foldedLogGroups[a.spillGroup] = true
 			}
+		}
+		// The warning fires once per group per flush cycle
+		// (NU-6 M-3492): when the marker above could not be
+		// charged, the group never entered truncatedGroups and
+		// every later truncated append re-warned, flooding the
+		// log. truncatedNotice remembers the warning without a
+		// memory charge; Flush clears it with its snapshot.
+		if _, warned := a.truncatedNotice[g]; !warned {
+			a.truncatedNotice[g] = struct{}{}
 			nlog.Core().Warn("ring log folded-key log truncated; omitted_count is a lower bound",
 				"node_id", g.Node, "user_id", g.User, "window_start_utc", g.Hour,
 				"entry_mapping_id", g.EntryMappingID, "entry_mapping_version", g.EntryMappingVer,
@@ -1570,7 +2037,12 @@ func (a *Aggregator) recordFoldedAppendLocked(g groupKey, err error, context str
 		return
 	}
 	if err != nil {
-		a.recordErr = errors.Join(a.recordErr, fmt.Errorf("%s: %w", context, err))
+		if a.recordErrCount < maxRetainedRecordErrs {
+			a.recordErr = errors.Join(a.recordErr, fmt.Errorf("%s: %w", context, err))
+			a.recordErrCount++
+		} else {
+			a.suppressedErrs++
+		}
 		return
 	}
 }
@@ -1625,6 +2097,11 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation, off int) {
 		}
 	}
 	if o == nil {
+		// No overflow row could be charged: the key hash is
+		// kept (above) but the observation's counters have
+		// nowhere to live. That loss used to be silent; count
+		// it (NU-6 M-3496).
+		a.foldedStatsDropped++
 		return
 	}
 	o.OmittedCount = int64(len(folded))
@@ -1632,11 +2109,11 @@ func (a *Aggregator) foldLocked(g groupKey, k key, obs Observation, off int) {
 		o.EvidenceQuality = obs.EvidenceQuality
 	}
 	mergeRowOffsets(o, &Row{FirstOff: off, LastOff: off})
-	o.Sessions += obs.Sessions
-	o.Established += obs.Established
-	o.DialFail += obs.DialFail
-	o.BytesUp += obs.BytesUp
-	o.BytesDown += obs.BytesDown
+	o.Sessions = addSatInt64(o.Sessions, obs.Sessions)
+	o.Established = addSatInt64(o.Established, obs.Established)
+	o.DialFail = addSatInt64(o.DialFail, obs.DialFail)
+	o.BytesUp = addSatInt64(o.BytesUp, obs.BytesUp)
+	o.BytesDown = addSatInt64(o.BytesDown, obs.BytesDown)
 }
 
 func (a *Aggregator) AddBytes(obs Observation, up, down int64) {
@@ -1718,7 +2195,31 @@ func (a *Aggregator) Flush() error {
 		}
 		groupsWithLogs[g] = size
 	}
+	// Consume-only groups (NU-6 M-3502): a previous Flush appended
+	// the overflow row for this log but failed to consume the log
+	// itself. If the log is byte-identical and the group gained no
+	// new in-memory activity, the next Flush must consume it
+	// WITHOUT counting it again — recounting minted a second
+	// overflow row for the same hashes. A size mismatch means the
+	// log changed underneath the marker; drop the marker and fall
+	// back to a full count.
+	consumeOnly := make(map[groupKey]bool)
+	for g, marked := range a.pendingConsume {
+		if groupsWithLogs[g] != marked {
+			delete(a.pendingConsume, g)
+			continue
+		}
+		if a.overflowRows[g] == nil && len(a.foldedKeys[g]) == 0 && len(omittedRowsByGroup[g]) == 0 && len(keptRows[g]) == 0 {
+			consumeOnly[g] = true
+		} else {
+			delete(a.pendingConsume, g)
+		}
+	}
 	for g := range groups {
+		if consumeOnly[g] {
+			omittedCounts[g] = 0
+			continue
+		}
 		extra := groupExtras(g)
 		if groupsWithLogs[g] > 0 {
 			count, err := a.ring.readFoldedHashes(g, groupsWithLogs[g], extra)
@@ -1735,8 +2236,13 @@ func (a *Aggregator) Flush() error {
 		}
 		omittedCounts[g] = int64(len(distinct))
 	}
-	a.spilledOmittedKeys = omittedCounts[a.spillGroup]
-	hasSpilledKeys := a.spilledOmittedKeys > 0
+	// The spill count is accumulated only once the spill log has
+	// actually been consumed (below, on the success path): the
+	// previous shape overwrote the counter from a persistent log
+	// that was never consumed, so the same keys were recounted on
+	// every Flush and the log grew to its cap (NU-6 M-3520/M-3523).
+	spillCounted := omittedCounts[a.spillGroup]
+	hasSpilledKeys := spillCounted > 0
 	overflowRows := a.overflowRows
 	foldedKeys := a.foldedKeys
 	foldedLogGroups := make(map[groupKey]bool, len(a.foldedLogGroups))
@@ -1745,29 +2251,56 @@ func (a *Aggregator) Flush() error {
 	}
 	// Snapshot truncatedGroups while a.mu is still held: the appends
 	// loop below runs unlocked, and reading the live map there raced
-	// with concurrent Record writes (F-N-17-53).
-	truncatedSnapshot := make(map[groupKey]bool, len(a.truncatedGroups))
-	for g := range a.truncatedGroups {
-		truncatedSnapshot[g] = true
+	// with concurrent Record writes (F-N-17-53). The snapshot stores
+	// each marker's epoch and the epoch advances before the swap
+	// (NU-6 M-3526): markers a concurrent Record creates during the
+	// append phase carry the new epoch, so the appends loop can
+	// tell them apart from the snapshot's markers and never clears
+	// a marker it did not snapshot.
+	a.truncatedEpoch++
+	truncatedSnapshot := make(map[groupKey]uint64, len(a.truncatedGroups))
+	for g, epoch := range a.truncatedGroups {
+		truncatedSnapshot[g] = epoch
+	}
+	// Truncation notices snapshot-clear with the same generation
+	// rule: notices for snapshotted groups are spent once this
+	// Flush has dealt with them.
+	for g := range truncatedSnapshot {
+		delete(a.truncatedNotice, g)
 	}
 	recordErr := a.recordErr
 	a.rows = make(map[key]*Row)
 	a.overflowRows = make(map[groupKey]*Row)
 	a.foldedKeys = make(map[groupKey]map[key]struct{})
 	a.recordErr = nil
+	a.recordErrCount = 0
 	swapTime := time.Now()
 	a.mu.Unlock()
 	browseOff := make(map[int64]map[string][2]int)
-	defer func() {
+	// mergeOffsets merges the collected offsets into the sidecar
+	// files and reports the first failure (NU-6 M-3507): the
+	// merge used to be warn-only from a defer, so a lost offsets
+	// write was indistinguishable from success. Successfully
+	// merged hours are drained; failed hours stay in the map so
+	// the deferred call below retries them once at return.
+	mergeOffsets := func() error {
+		var firstErr error
 		for hour, entries := range browseOff {
 			if err := mergeBrowseOffsetsFile(a.ring.Dir(), hour, entries); err != nil {
 				nlog.Core().Warn("browse offsets sidecar write failed", "error", err.Error())
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
 			}
+			delete(browseOff, hour)
 		}
-	}()
+		return firstErr
+	}
+	defer func() { _ = mergeOffsets() }()
 	if hasSpilledKeys {
 		nlog.Core().Warn("ring log folded keys omitted from evidence rows due to spill group",
-			"spilled_omitted_keys", omittedCounts[a.spillGroup])
+			"spilled_omitted_keys", spillCounted)
 	}
 
 	type appendItem struct {
@@ -1778,10 +2311,27 @@ func (a *Aggregator) Flush() error {
 		foldedLogBytes  int64
 		foldedLogGroup  bool
 		truncated       bool
+		// consumeOnly items carry no row to append: their folded
+		// log was already counted into an earlier overflow row
+		// and only the consumption is retried (NU-6 M-3502).
+		consumeOnly bool
 	}
 	var appends []appendItem
 	for g := range groups {
 		if g.spill {
+			continue
+		}
+		_, wasTruncated := truncatedSnapshot[g]
+		if consumeOnly[g] {
+			appends = append(appends, appendItem{
+				row: Row{WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
+					EntryMappingID: g.EntryMappingID, EntryMappingVer: g.EntryMappingVer,
+					AgentGeneration: g.AgentGeneration, Overflow: true},
+				foldedLogBytes: groupsWithLogs[g],
+				foldedLogGroup: true,
+				truncated:      wasTruncated || foldedLogGroups[g],
+				consumeOnly:    true,
+			})
 			continue
 		}
 		kept := keptRows[g]
@@ -1790,7 +2340,7 @@ func (a *Aggregator) Flush() error {
 			appends = append(appends, appendItem{row: *r, retryRows: []*Row{r}})
 		}
 		budgetOverflow := overflowRows[g]
-		truncated := truncatedSnapshot[g] || foldedLogGroups[g]
+		truncated := wasTruncated || foldedLogGroups[g]
 		if len(omittedRows) > 0 || budgetOverflow != nil || len(foldedKeys[g]) > 0 || groupsWithLogs[g] > 0 || foldedLogGroups[g] || truncated {
 			base := (*Row)(nil)
 			if len(kept) > 0 {
@@ -1829,22 +2379,22 @@ func (a *Aggregator) Flush() error {
 				if r.EvidenceQuality < o.EvidenceQuality {
 					o.EvidenceQuality = r.EvidenceQuality
 				}
-				o.Sessions += r.Sessions
-				o.Established += r.Established
-				o.DialFail += r.DialFail
-				o.BytesUp += r.BytesUp
-				o.BytesDown += r.BytesDown
+				o.Sessions = addSatInt64(o.Sessions, r.Sessions)
+				o.Established = addSatInt64(o.Established, r.Established)
+				o.DialFail = addSatInt64(o.DialFail, r.DialFail)
+				o.BytesUp = addSatInt64(o.BytesUp, r.BytesUp)
+				o.BytesDown = addSatInt64(o.BytesDown, r.BytesDown)
 			}
 			if budgetOverflow != nil {
 				mergeOff(budgetOverflow)
 				if budgetOverflow.EvidenceQuality < o.EvidenceQuality {
 					o.EvidenceQuality = budgetOverflow.EvidenceQuality
 				}
-				o.Sessions += budgetOverflow.Sessions
-				o.Established += budgetOverflow.Established
-				o.DialFail += budgetOverflow.DialFail
-				o.BytesUp += budgetOverflow.BytesUp
-				o.BytesDown += budgetOverflow.BytesDown
+				o.Sessions = addSatInt64(o.Sessions, budgetOverflow.Sessions)
+				o.Established = addSatInt64(o.Established, budgetOverflow.Established)
+				o.DialFail = addSatInt64(o.DialFail, budgetOverflow.DialFail)
+				o.BytesUp = addSatInt64(o.BytesUp, budgetOverflow.BytesUp)
+				o.BytesDown = addSatInt64(o.BytesDown, budgetOverflow.BytesDown)
 			}
 			appends = append(appends, appendItem{
 				row: o, retryRows: omittedRows, retryOverflow: budgetOverflow,
@@ -1866,8 +2416,8 @@ func (a *Aggregator) Flush() error {
 			for _, row := range item.retryRows {
 				a.mergeRowLocked(row)
 			}
+			g := a.groupKeyFromRow(item.row)
 			if item.retryOverflow != nil {
-				g := a.groupKeyFromRow(*item.retryOverflow)
 				if existing := a.overflowRows[g]; existing != nil {
 					addRowStats(existing, item.retryOverflow)
 					a.memoryBytes -= rowMemoryCost
@@ -1875,27 +2425,74 @@ func (a *Aggregator) Flush() error {
 					copy := *item.retryOverflow
 					a.overflowRows[g] = &copy
 				}
-				if len(item.retryFoldedKeys) > 0 {
-					if a.foldedKeys[g] == nil {
-						a.foldedKeys[g] = make(map[key]struct{}, len(item.retryFoldedKeys))
-					}
-					for foldedKey := range item.retryFoldedKeys {
-						if _, exists := a.foldedKeys[g][foldedKey]; exists {
-							a.memoryBytes -= rowMemoryCost
-						} else {
-							a.foldedKeys[g][foldedKey] = struct{}{}
-						}
+			}
+			// Folded keys are restored whether or not the item
+			// carried an overflow row (NU-6 M-3525): they used
+			// to be restored only inside the retryOverflow
+			// branch, so an item whose overflow row was nil
+			// (its budget overflow could not be charged when
+			// the snapshot was built) silently lost every
+			// folded key it carried.
+			if len(item.retryFoldedKeys) > 0 {
+				if a.foldedKeys[g] == nil {
+					a.foldedKeys[g] = make(map[key]struct{}, len(item.retryFoldedKeys))
+				}
+				for foldedKey := range item.retryFoldedKeys {
+					if _, exists := a.foldedKeys[g][foldedKey]; exists {
+						a.memoryBytes -= rowMemoryCost
+					} else {
+						a.foldedKeys[g][foldedKey] = struct{}{}
 					}
 				}
-				a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g]))
+				if a.overflowRows[g] != nil {
+					a.overflowRows[g].OmittedCount = int64(len(a.foldedKeys[g]))
+				}
 			}
 			if item.foldedLogGroup {
-				g := a.groupKeyFromRow(item.row)
 				a.restoreFoldedLogGroupLocked(g, item.truncated)
 			}
 		}
 	}
 	for i, item := range appends {
+		group := a.groupKeyFromRow(item.row)
+		if item.consumeOnly {
+			// No row to append and no charges to release: the
+			// hashes were counted by an earlier Flush. Only
+			// the consumption is retried (NU-6 M-3502).
+			if err := a.ring.consumeFoldedLog(group, item.foldedLogBytes); err != nil {
+				a.mu.Lock()
+				requeuePending(appends[i+1:])
+				a.mu.Unlock()
+				return fmt.Errorf("consume flushed folded-key log: %w", err)
+			}
+			a.mu.Lock()
+			delete(a.pendingConsume, group)
+			if item.truncated {
+				if epoch, exists := a.truncatedGroups[group]; exists && epoch == truncatedSnapshot[group] {
+					delete(a.truncatedGroups, group)
+					a.memoryBytes -= rowMemoryCost
+				}
+			}
+			remaining, err := a.ring.foldedLogSize(group)
+			if err != nil {
+				a.restoreFoldedLogGroupLocked(group, item.truncated)
+				requeuePending(appends[i+1:])
+				a.mu.Unlock()
+				return fmt.Errorf("stat remaining folded-key log: %w", err)
+			}
+			if remaining == 0 {
+				if _, exists := a.foldedLogGroups[group]; exists {
+					delete(a.foldedLogGroups, group)
+					if !group.spill {
+						a.memoryBytes -= rowMemoryCost
+					}
+				}
+			} else {
+				a.restoreFoldedLogGroupLocked(group, item.truncated)
+			}
+			a.mu.Unlock()
+			continue
+		}
 		if err := a.ring.Append(item.row); err != nil {
 			a.mu.Lock()
 			a.recordErr = errors.Join(a.recordErr, recordErr)
@@ -1911,12 +2508,15 @@ func (a *Aggregator) Flush() error {
 		if item.retryOverflow != nil {
 			charges++
 		}
-		group := a.groupKeyFromRow(item.row)
 		a.memoryBytes -= charges * rowMemoryCost
 		if item.truncated {
-			g := group
-			if _, exists := a.truncatedGroups[g]; exists {
-				delete(a.truncatedGroups, g)
+			// Clear the marker only if it is still the
+			// snapshot's generation (NU-6 M-3526): a marker
+			// re-created by a concurrent Record during the
+			// append phase carries the new epoch and must
+			// survive this Flush.
+			if epoch, exists := a.truncatedGroups[group]; exists && epoch == truncatedSnapshot[group] {
+				delete(a.truncatedGroups, group)
 				a.memoryBytes -= rowMemoryCost
 			}
 		}
@@ -1927,7 +2527,11 @@ func (a *Aggregator) Flush() error {
 				// log is still on disk, so only the folded-log group
 				// is restored for it; every later item is still
 				// unappended and must be requeued, not dropped.
+				// The log is also marked pendingConsume so the
+				// next Flush consumes it without recounting
+				// (NU-6 M-3502).
 				a.mu.Lock()
+				a.pendingConsume[group] = item.foldedLogBytes
 				a.restoreFoldedLogGroupLocked(group, item.truncated)
 				requeuePending(appends[i+1:])
 				a.mu.Unlock()
@@ -1936,6 +2540,7 @@ func (a *Aggregator) Flush() error {
 		}
 		if item.foldedLogGroup {
 			a.mu.Lock()
+			delete(a.pendingConsume, group)
 			remaining, err := a.ring.foldedLogSize(group)
 			if err != nil {
 				a.restoreFoldedLogGroupLocked(group, item.truncated)
@@ -1955,6 +2560,41 @@ func (a *Aggregator) Flush() error {
 			}
 			a.mu.Unlock()
 		}
+	}
+	// Consume the spill log now that its keys have been counted
+	// into this Flush (NU-6 M-3520/M-3523): the spill group never
+	// produces evidence rows, so nothing else ever consumed its
+	// log — it grew to the folded-log cap, every later spill
+	// truncated, and every Flush recounted the whole history. The
+	// count is accumulated exactly once, here, on the success
+	// path; a failed Flush leaves the log untouched and recounts
+	// it (set-based, so still exact) next time.
+	if groupsWithLogs[a.spillGroup] > 0 {
+		if err := a.ring.consumeFoldedLog(a.spillGroup, groupsWithLogs[a.spillGroup]); err != nil {
+			return fmt.Errorf("consume spilled folded-key log: %w", err)
+		}
+		a.mu.Lock()
+		a.spilledOmittedKeys += spillCounted
+		if remaining, err := a.ring.foldedLogSize(a.spillGroup); err == nil && remaining == 0 {
+			delete(a.foldedLogGroups, a.spillGroup)
+		}
+		a.mu.Unlock()
+	} else if spillCounted > 0 {
+		a.mu.Lock()
+		a.spilledOmittedKeys += spillCounted
+		a.mu.Unlock()
+	}
+	// Merge the browse offsets sidecar BEFORE the watermark is
+	// published below (NU-6 M-3531): the merge used to run only
+	// from the deferred call, i.e. after sealedThrough was already
+	// visible, so the exporter could read a sealed hour whose
+	// offsets had not landed yet. A merge failure is a Flush
+	// failure (NU-6 M-3507): the watermark is not published and
+	// the caller sees the error instead of a silent offsets loss.
+	// The deferred call stays as the failure-path fallback and
+	// retries whatever this call could not merge.
+	if err := mergeOffsets(); err != nil {
+		return errors.Join(recordErr, fmt.Errorf("merge browse offsets sidecar: %w", err))
 	}
 	a.mu.Lock()
 	// F-N-17-61: when recording folded hashes failed during this
@@ -2003,9 +2643,26 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 	o := a.overflowRows[g]
 	folded := a.foldedKeys[g]
 	if _, exists := folded[k]; exists {
+		if o == nil {
+			// The key is already folded, but its counters
+			// still deserve an overflow row (NU-6 M-3498):
+			// try to create one before giving up on the
+			// stats. The key needs no second charge — it
+			// is already counted in folded.
+			if a.chargeLocked(rowMemoryCost) {
+				o = &Row{
+					WindowStartUTC: g.Hour, NodeID: g.Node, UserID: g.User,
+					AgentGeneration: g.AgentGeneration, EntryMappingID: g.EntryMappingID,
+					EntryMappingVer: g.EntryMappingVer, EvidenceQuality: row.EvidenceQuality, Overflow: true, FirstOff: row.FirstOff, LastOff: row.LastOff,
+				}
+				a.overflowRows[g] = o
+			}
+		}
 		if o != nil {
 			addRowStats(o, row)
 			o.OmittedCount = int64(len(folded))
+		} else {
+			a.foldedStatsDropped++
 		}
 		a.memoryBytes -= rowMemoryCost
 		return
@@ -2013,6 +2670,7 @@ func (a *Aggregator) mergeRetryRowIntoOverflowLocked(g groupKey, k key, row *Row
 	if o == nil {
 		if !a.chargeLocked(rowMemoryCost) {
 			a.appendFoldedHashLocked(g, canonicalHash16(k), "append folded-key hash during retry")
+			a.foldedStatsDropped++
 			a.memoryBytes -= rowMemoryCost
 			return
 		}
@@ -2049,11 +2707,11 @@ func mergeRowOffsets(dst, src *Row) {
 
 func addRowStats(dst, src *Row) {
 	mergeRowOffsets(dst, src)
-	dst.Sessions += src.Sessions
-	dst.Established += src.Established
-	dst.DialFail += src.DialFail
-	dst.BytesUp += src.BytesUp
-	dst.BytesDown += src.BytesDown
+	dst.Sessions = addSatInt64(dst.Sessions, src.Sessions)
+	dst.Established = addSatInt64(dst.Established, src.Established)
+	dst.DialFail = addSatInt64(dst.DialFail, src.DialFail)
+	dst.BytesUp = addSatInt64(dst.BytesUp, src.BytesUp)
+	dst.BytesDown = addSatInt64(dst.BytesDown, src.BytesDown)
 	if src.EvidenceQuality < dst.EvidenceQuality {
 		dst.EvidenceQuality = src.EvidenceQuality
 	}
