@@ -122,7 +122,9 @@ func TestM06R3R1PopZeroesSlot(t *testing.T) {
 	defer q.drain()
 	r := Report{NodeID: 7, Users: make([]UserRow, 3)}
 	q.push(r, time.Now(), func() {})
+	q.mu.Lock()
 	backing := q.items[:cap(q.items)]
+	q.mu.Unlock()
 	if _, ok := q.pop(); !ok {
 		t.Fatal("pop failed")
 	}

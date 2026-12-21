@@ -246,10 +246,13 @@ func TestRD2_LIFE_L4_UnsealedWindowAbandoned(t *testing.T) {
 	stopChannel()
 	rd2Await(t, channelDone, 2500*time.Millisecond, "channel shutdown")
 	durableAfter, historyAfter := ch.forensicWatermarkSnapshot()
-	if c.windowState != WindowAbandoned || received.Load() != 0 || ch.forensicQueue.len() != 0 ||
+	c.mu.Lock()
+	finalWindowState := c.windowState
+	c.mu.Unlock()
+	if finalWindowState != WindowAbandoned || received.Load() != 0 || ch.forensicQueue.len() != 0 ||
 		ch.forensicDrops.Load() != before || durableAfter != durableBefore || historyAfter != historyBefore {
 		t.Fatalf("state=%s received=%d queued=%d drops=%d->%d watermark=(%d,%v)->(%d,%v)",
-			c.windowState, received.Load(), ch.forensicQueue.len(), before, ch.forensicDrops.Load(),
+			finalWindowState, received.Load(), ch.forensicQueue.len(), before, ch.forensicDrops.Load(),
 			durableBefore, historyBefore, durableAfter, historyAfter)
 	}
 	if state := rd2ReadState(t, ch.forensicState); state.Value != before || !state.CleanShutdown {

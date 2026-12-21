@@ -17,6 +17,9 @@ import (
 )
 
 func TestHLLR1BFinalAcceptanceMatrix(t *testing.T) {
+	if testing.Short() {
+		t.Skip("HLL acceptance matrix (~7.6e8 adds) runs only in full test mode")
+	}
 	const (
 		seed   int64 = 0x6c6f67322d696630
 		trials       = 20000

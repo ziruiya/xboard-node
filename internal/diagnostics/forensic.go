@@ -9,6 +9,7 @@ import (
 	"math/bits"
 	"net/netip"
 	"sort"
+	"strings"
 	"time"
 	"unsafe"
 )
@@ -108,10 +109,14 @@ func (s *SpaceSaving) Add(key uint64) {
 		s.counters = append(s.counters, ssCounter{key: key, count: 1})
 		return
 	}
-	sort.Slice(s.counters, func(i, j int) bool {
-		return s.counters[i].count+s.counters[i].estimate < s.counters[j].count+s.counters[j].estimate
-	})
+	// Evict the minimum counter. A linear scan finds it without
+	// re-sorting the whole slice on every eviction.
 	victim := &s.counters[0]
+	for i := range s.counters {
+		if s.counters[i].count+s.counters[i].estimate < victim.count+victim.estimate {
+			victim = &s.counters[i]
+		}
+	}
 	victim.key = key
 	victim.estimate = victim.count + victim.estimate
 	victim.count = 1
@@ -127,6 +132,9 @@ func (s *SpaceSaving) Top(n int) []ssSort {
 	sort.Slice(values, func(i, j int) bool {
 		return values[i].count+values[i].estimate > values[j].count+values[j].estimate
 	})
+	if n < 0 {
+		n = 0
+	}
 	if n > len(values) {
 		n = len(values)
 	}
@@ -213,6 +221,7 @@ func (c *Collector) addForensicSession(s *Session) *forensicSessionState {
 			c.forensicSessionMapHandle = 0
 			c.forensicSessionMapCharge = 0
 			c.forensicSessions = nil
+			c.forensicSessionCapacity = 0
 		}
 		return nil
 	}
@@ -288,16 +297,28 @@ func (c *Collector) compactForensicSessions() bool {
 	live := c.forensicSessions.Len()
 	floor := 8
 	if c.forensicSessionCapacity <= live || c.forensicSessionCapacity <= max(8, 2*live) {
+		// No migration this rollover, but retired sidecars are not
+		// part of the table: release their budget handles now
+		// instead of letting them accumulate until a migration
+		// happens to run.
+		c.releaseRetiredForensicSessions()
 		return true
 	}
 	next := floor
-	for next < live {
+	for next <= live {
+		// Strictly greater than live: landing exactly on live would
+		// leave the migrated table instantly full, degrading the
+		// next new session.
 		next *= 2
 	}
 	oldHandle := c.forensicSessionMapHandle
 	newCharge := sessionOpenTableCost[*forensicSessionState](next)
 	handle, ok := agentForensicBudget.reserveHandle(forensicSessionClass, newCharge)
 	if !ok {
+		// Migration is off this rollover, but retired sidecars are
+		// not part of the table: release them anyway so a persistent
+		// reserve failure cannot pin their budget indefinitely.
+		c.releaseRetiredForensicSessions()
 		return false
 	}
 	if forensicCompactionHook != nil {
@@ -338,7 +359,12 @@ const (
 
 func randomSalt() [16]byte {
 	var salt [16]byte
-	_, _ = rand.Read(salt[:])
+	if _, err := rand.Read(salt[:]); err != nil {
+		// A failed CSPRNG read would leave a predictable (zero) salt
+		// and silently defeat per-window identity salting. Fail loud
+		// instead, like maphash.MakeSeed does.
+		panic("diagnostics: crypto/rand failed for forensic salt: " + err.Error())
+	}
 	return salt
 }
 
@@ -382,6 +408,11 @@ func (c *Channel) clockState(windowStart, windowEnd time.Time) (int64, string, b
 	}
 	sort.Slice(values, func(i, j int) bool { return values[i] < values[j] })
 	offset := values[n/2]
+	if n%2 == 0 {
+		// True median for an even sample count: the upper-middle
+		// element alone is biased high by half the middle gap.
+		offset = (values[n/2-1] + values[n/2]) / 2
+	}
 	abs := offset
 	if abs < 0 {
 		abs = -abs
@@ -420,8 +451,13 @@ func (c *Collector) DestKey(addr netip.Addr) uint64 {
 
 // DomainKey returns the 64-bit salted target identity for a domain name.
 // The plaintext domain is intentionally used only at this call boundary.
+// Names are canonicalized (DNS names are case-insensitive and a trailing
+// root dot is not significant) so the same name always maps to the same
+// identity, and the key is derived in a tagged key space so a domain can
+// never collide with a raw address key by construction.
 func (c *Collector) DomainKey(fqdn string) uint64 {
-	return c.saltKey([]byte(fqdn))
+	normalized := strings.TrimSuffix(strings.ToLower(fqdn), ".")
+	return c.saltKey([]byte("domain\x00"), []byte(normalized))
 }
 
 func ClassifyPortCategory(port uint16, udp bool) string {
@@ -657,10 +693,18 @@ func (c *Collector) releaseForensicUsers() {
 		}
 	}
 	if c.forensicOverflowMapBaseHandle != 0 {
-		agentForensicBudget.releaseHandle(c.forensicOverflowMapBaseHandle)
+		if c.forensicOverflowUsers == nil {
+			agentForensicBudget.abortHandle(c.forensicOverflowMapBaseHandle)
+		} else {
+			agentForensicBudget.releaseHandle(c.forensicOverflowMapBaseHandle)
+		}
 	}
 	if c.forensicUserMapBaseHandle != 0 {
-		agentForensicBudget.releaseHandle(c.forensicUserMapBaseHandle)
+		if c.forensicUsers == nil {
+			agentForensicBudget.abortHandle(c.forensicUserMapBaseHandle)
+		} else {
+			agentForensicBudget.releaseHandle(c.forensicUserMapBaseHandle)
+		}
 	}
 	c.forensicUsers = nil
 	c.forensicCounts = nil
@@ -675,6 +719,10 @@ func (c *Collector) releaseForensicUsers() {
 	c.forensicUserMapBaseHandle = 0
 	c.sketchOverflowUsers = 0
 	c.forensicOverflowSaturated = false
+	// The two degradation flags are a pair: every call site of this
+	// release is a window/lifecycle boundary, so both reset together
+	// instead of leaving untracked-degraded stuck across a release.
+	c.forensicUntrackedDegraded = false
 }
 
 func (c *Collector) addSaltedSketchKey(h *HyperLogLog, raw []byte) {
@@ -694,10 +742,14 @@ func (c *Collector) observeForensic(s *Session) {
 	}
 	if u != nil {
 		u.observed++
-		u.histogram.Add(forensic.port, s.shape.udp)
+		if forensic.hasPort {
+			u.histogram.Add(forensic.port, s.shape.udp)
+		}
 	} else {
 		counts.observed++
-		counts.histogram.Add(forensic.port, s.shape.udp)
+		if forensic.hasPort {
+			counts.histogram.Add(forensic.port, s.shape.udp)
+		}
 	}
 	if u == nil {
 		return
@@ -741,10 +793,14 @@ func (c *Collector) observeDomainForensic(s *Session) {
 	}
 	if u != nil {
 		u.observed++
-		u.histogram.Add(forensic.port, s.shape.udp)
+		if forensic.hasPort {
+			u.histogram.Add(forensic.port, s.shape.udp)
+		}
 	} else {
 		counts.observed++
-		counts.histogram.Add(forensic.port, s.shape.udp)
+		if forensic.hasPort {
+			counts.histogram.Add(forensic.port, s.shape.udp)
+		}
 	}
 	if u == nil {
 		return
@@ -845,7 +901,13 @@ func suppressForensicSketchFields(row *ForensicRow) {
 }
 
 func forensicRowJSONSize(row ForensicRow) int {
-	body, _ := json.Marshal(row)
+	body, err := json.Marshal(row)
+	if err != nil {
+		// An unmarshalable row must never be treated as tiny: report
+		// it as oversized so it can only ever form its own shard,
+		// which the queue's hard cap then rejects and counts.
+		return ForensicShardMaxBytes + 1
+	}
 	return len(body)
 }
 

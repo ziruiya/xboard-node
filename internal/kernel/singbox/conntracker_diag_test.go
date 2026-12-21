@@ -70,7 +70,7 @@ func TestTrackedCloseKeepsM1SetupFailureAndForensicReasonIndependent(t *testing.
 				t.Fatal(err)
 			}
 			tablePath := filepath.Join(t.TempDir(), "asn.json")
-			if err := os.WriteFile(tablePath, []byte(`{"version":1,"groups":{},"ranges":{}}`), 0o600); err != nil {
+			if err := os.WriteFile(tablePath, []byte(`{"version":1,"groups":{},"ranges":{"64512":["192.0.2.0/24"]}}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			table, err := diagnostics.LoadASNTable(tablePath)

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,11 @@ const (
 	minQueueReports = 128
 	maxQueueReports = 4096
 	maxQueueBytes   = 32 << 20
+	// maxReportUsers bounds one M1 report's user rows at enqueue: at
+	// the estimator's ~160 bytes per row, 5000 rows stay well under
+	// maxBody, and a larger candidate is a producer bug, not a fleet
+	// size this channel serves (F-N-05-23).
+	maxReportUsers = 5000
 	nodeHeadroom    = 4
 	nodeMargin      = 32
 	// maxTrackedNodes hard-bounds the node-statistics map: entries are
@@ -90,6 +96,15 @@ func (c *Channel) recordForensicDrop() {
 	if previous < maxCounter {
 		value = previous + 1
 		c.forensicDrops.Store(value)
+	}
+	if c.forensicSeq == ^uint64(0) {
+		// Sequence space exhausted (the state-file parser already
+		// rejects Seq above maxCounter, so this needs ~2^64 drops):
+		// never wrap to zero — degrade persistence instead
+		// (F-N-05-3).
+		c.forensicPersistenceDegraded.Store(true)
+		c.persistenceMu.Unlock()
+		return
 	}
 	c.forensicSeq++
 	request := forensicPersistRequest{seq: c.forensicSeq, value: value}
@@ -153,6 +168,7 @@ type reportQueue struct {
 	forensicAuxHandle     uint64
 	scratchNodes          []int
 	scratchCounts         []int
+	scratchStale          []int
 	pos                   *intOpenTable[int]
 	rot                   int
 	lastStart             time.Time
@@ -163,42 +179,11 @@ type reportQueue struct {
 	forensicPosHandle     uint64
 }
 
-func (c *Channel) persistForensic() error {
-	total := c.forensicDrops.Load()
-	c.persistenceMu.Lock()
-	c.forensicSeq++
-	seq := c.forensicSeq
-	historical := c.historicalUnverified
-	c.persistenceMu.Unlock()
-	if c.forensicPersistFn != nil {
-		err := c.forensicPersistFn()
-		if err != nil {
-			c.forensicPersistenceDegraded.Store(true)
-			return err
-		}
-		c.persistenceMu.Lock()
-		c.forensicPersisted = total
-		c.publishedTotal = total
-		c.persistenceMu.Unlock()
-		return nil
-	}
-	if total == c.forensicPersisted && c.historicalUnverified == historical {
-		return nil
-	}
-	state := forensicStateFile{
-		Value: total, Seq: seq, CleanShutdown: false,
-		CounterBaseUnverified: c.historicalUnverified,
-	}
-	if err := c.writeForensicState(state); err != nil {
-		c.forensicPersistenceDegraded.Store(true)
-		return err
-	}
-	c.persistenceMu.Lock()
-	c.forensicPersisted = total
-	c.publishedTotal = total
-	c.persistenceMu.Unlock()
-	return nil
-}
+// persistForensic was removed in NU-4 (F-N-05-4/F-N-05-5): it was a
+// direct-write path that bypassed the single persistence owner, read
+// the watermark fields without the persistence lock, and had no
+// callers left. persistSnapshot, executed by the owner, is the only
+// forensic state writer.
 
 type forensicStateWriteStage int
 
@@ -276,7 +261,8 @@ func (c *Channel) writeForensicState(state forensicStateFile) error {
 func queueTablesCharge() int {
 	return intOpenTableCost[time.Time](maxTrackedNodes) +
 		intOpenTableCost[int](maxTrackedNodes) +
-		intOpenTableCost[int](maxTrackedNodes)
+		intOpenTableCost[int](maxTrackedNodes) +
+		maxTrackedNodes*int(unsafe.Sizeof(int(0))) // scratchStale backing
 }
 
 // queueAuxCharge is the exact backing cost of the order slice and the
@@ -315,6 +301,7 @@ func (q *reportQueue) installTablesLocked() {
 	q.nodes = newIntOpenTable[time.Time](maxTrackedNodes)
 	q.pos = newIntOpenTable[int](maxTrackedNodes)
 	q.forensicNodeCounts = newIntOpenTable[int](maxTrackedNodes)
+	q.scratchStale = make([]int, 0, maxTrackedNodes)
 	agentForensicBudget.commitHandle(handle)
 	agentForensicBudget.commitHandle(posHandle)
 	q.forensicNodeMapHandle = handle
@@ -390,16 +377,16 @@ func (q *reportQueue) softLimit() int {
 // A single report whose estimated size alone exceeds the byte hard
 // cap is rejected and counted, never queued (LOG1-M-06-R3-R1).
 //
-// Eviction order (LOG1-M-06 fairness): a node that holds several
-// queued reports gives up its oldest first — starting with the
-// incoming report's own node — so a node never loses its last queued
-// report while another node keeps duplicates. Only when every queued
-// node holds exactly one report does the fallback apply: the report
-// of the node with the lowest retention priority is sacrificed,
-// where priority is a per-window rotation over stable node identity
-// (see the reportQueue fields), so even when capacity is below the
-// node count the retained set rotates across windows and no fixed
-// node starves (LOG1-M-06-R2-R1).
+// Eviction order (LOG1-M-06 fairness): the fair selector sacrifices
+// the oldest report of the node with the largest queued backlog;
+// ties are decided by the per-window retention rotation over stable
+// node identity (see the reportQueue fields), so a node holding
+// duplicates gives up reports before a node holding one, and even
+// when capacity is below the node count the retained set rotates
+// across windows and no fixed node starves (LOG1-M-06-R2-R1). An
+// earlier description claimed the incoming report's own node is
+// drained first; the selector has never done that — it is a single
+// backlog-and-rotation rule for every eviction (F-N-05-14/F-N-05-17).
 // trackNodeLocked records a reporting node in the nodes table (with
 // the same capacity/staleness pruning push applies) and registers its
 // stable position. It reports whether any entry was pruned.
@@ -410,34 +397,42 @@ func (q *reportQueue) trackNodeLocked(node int, now time.Time) bool {
 	}
 	pruned := false
 	if q.nodes.Len() >= q.nodes.Capacity() {
-		oldest, oldestSeen := 0, time.Time{}
-		found := false
-		q.nodes.Range(func(id int, seen time.Time) bool {
-			if !found || seen.Before(oldestSeen) {
-				oldest, oldestSeen, found = id, seen, true
+		// Evict the least recently seen node only when the incoming
+		// node is not already tracked: refreshing an existing node
+		// must never evict a different, still-live node (F-N-05-11).
+		if _, tracked := q.nodes.Get(node); !tracked {
+			oldest, oldestSeen := 0, time.Time{}
+			found := false
+			q.nodes.Range(func(id int, seen time.Time) bool {
+				if !found || seen.Before(oldestSeen) {
+					oldest, oldestSeen, found = id, seen, true
+				}
+				return true
+			})
+			if found {
+				q.nodes.Delete(oldest)
+				// F-N-05-12: this eviction previously did not set pruned,
+				// so the pos/order cleanup below never ran for it and
+				// stale positions accumulated.
+				pruned = true
 			}
-			return true
-		})
-		if found {
-			q.nodes.Delete(oldest)
-			// F-N-05-12: this eviction previously did not set pruned,
-			// so the pos/order cleanup below never ran for it and
-			// stale positions accumulated.
-			pruned = true
 		}
 	}
 	q.nodes.Set(node, now)
 	q.registerNodeLocked(node)
-	var stale [maxTrackedNodes]int
-	staleCount := 0
+	// The stale set is collected in a reusable queue scratch slice:
+	// a fixed [maxTrackedNodes]int array here cost ~64 KiB of stack
+	// on every push (F-N-05-10).
+	stale := q.scratchStale[:0]
 	q.nodes.Range(func(id int, seen time.Time) bool {
 		if now.Sub(seen) > nodeStaleIn {
-			stale[staleCount] = id
-			staleCount++
+			stale = append(stale, id)
 			pruned = true
 		}
 		return true
 	})
+	staleCount := len(stale)
+	q.scratchStale = stale
 	for i := 0; i < staleCount; i++ {
 		q.nodes.Delete(stale[i])
 	}
@@ -453,18 +448,27 @@ func (q *reportQueue) trackNodeLocked(node int, now time.Time) bool {
 		pruned = true
 	}
 	if pruned && !q.auxCovered {
+		// Collect first, then apply: mutating pos inside its own
+		// Range (with a nested Range re-numbering by a position the
+		// outer callback captured before earlier compactions) left
+		// stale, conflicting positions when several nodes were
+		// pruned in one pass (F-N-05-12).
+		type posEntry struct{ node, position int }
+		entries := make([]posEntry, 0, q.pos.Len())
 		q.pos.Range(func(n, position int) bool {
-			if _, ok := q.nodes.Get(n); !ok {
-				q.pos.Delete(n)
-				q.pos.Range(func(other, index int) bool {
-					if index > position {
-						q.pos.Set(other, index-1)
-					}
-					return true
-				})
-			}
+			entries = append(entries, posEntry{n, position})
 			return true
 		})
+		sort.Slice(entries, func(i, j int) bool { return entries[i].position < entries[j].position })
+		next := 0
+		for _, entry := range entries {
+			if _, ok := q.nodes.Get(entry.node); !ok {
+				q.pos.Delete(entry.node)
+				continue
+			}
+			q.pos.Set(entry.node, next)
+			next++
+		}
 	}
 	return pruned
 }
@@ -501,6 +505,25 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 			agentForensicBudget.releaseHandle(q.forensicPosHandle)
 			q.forensicPosHandle = handle
 		} else {
+			// The rebuild RESERVE failed: rewrite positions in
+			// place, but delete the pruned nodes' entries first —
+			// leaving them in pos kept dead nodes occupying the
+			// fixed-capacity table and colliding with live
+			// positions (F-N-05-13/F-N-05-14).
+			keptSet := make(map[int]bool, len(kept))
+			for _, id := range kept {
+				keptSet[id] = true
+			}
+			var dropped []int
+			q.pos.Range(func(n, _ int) bool {
+				if !keptSet[n] {
+					dropped = append(dropped, n)
+				}
+				return true
+			})
+			for _, n := range dropped {
+				q.pos.Delete(n)
+			}
 			for i, id := range kept {
 				q.pos.Set(id, i)
 			}
@@ -514,7 +537,7 @@ func (q *reportQueue) push(r Report, now time.Time, onDrop func()) {
 	q.bytes += size
 	limit := q.softLimit()
 	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
-		idx := q.evictionIndex(r.NodeID)
+		idx := q.evictionIndex()
 		q.bytes -= q.items[idx].size
 		q.removeAt(idx)
 		onDrop()
@@ -547,12 +570,12 @@ func (q *reportQueue) observeWindowLocked(start time.Time) {
 	}
 }
 
-// evictionIndex picks which queued report to sacrifice: the oldest
-// report of the incoming node when it holds at least two, otherwise
-// the oldest report of any node holding at least two, otherwise the
-// report whose node has the largest rotation rank (lowest retention
-// priority this window).
-func (q *reportQueue) evictionIndex(incoming int) int {
+// evictionIndex picks which queued report to sacrifice, via the one
+// fair selector: largest node backlog first, ties by rotation rank,
+// oldest report of the victim node. (It previously took an incoming
+// node parameter it never used, implying an incoming-first rule that
+// the selector does not implement.)
+func (q *reportQueue) evictionIndex() int {
 	return q.fairEvictionIndexLocked()
 }
 
@@ -656,6 +679,15 @@ func (q *reportQueue) pop() (Report, bool) {
 // enqueueForensic admits to the independent forensic queue and accounts
 // rejected or evicted shards only on the forensic loss counter.
 func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop func()) bool {
+	// Bound the marshal input before encoding: a report can never
+	// legitimately carry more rows than the per-window user tables
+	// hold, and an unbounded Rows slice would make the encoder
+	// allocate far beyond the reserved marshal buffer before the
+	// size check below can reject it (F-N-05-19).
+	if len(r.Rows) > MaxForensicUsers+MaxForensicCountsOnlyUsers {
+		onDrop()
+		return false
+	}
 	handle, ok := agentForensicBudget.reserveHandle(forensicBufferClass, forensicMarshalBufferCharge)
 	if !ok {
 		onDrop()
@@ -755,7 +787,7 @@ func (q *reportQueue) enqueueForensic(r ForensicReport, now time.Time, onDrop fu
 	for len(q.items) > 0 && (len(q.items) > limit || len(q.items) > q.maxReports || q.bytes > q.maxBytes) {
 		idx := q.evictIndexForensicLocked()
 		if idx < 0 {
-			idx = q.evictionIndex(r.NodeID)
+			idx = q.evictionIndex()
 		}
 		q.bytes -= q.items[idx].size
 		agentForensicBudget.releaseHandle(q.items[idx].budgetHandle)
@@ -961,6 +993,10 @@ func (q *reportQueue) drain() int {
 	q.order = nil
 	q.scratchNodes = nil
 	q.scratchCounts = nil
+	q.scratchStale = nil
+	q.rot = 0
+	q.lastStart = time.Time{}
+	q.hasStart = false
 	q.budgetCovered = false
 	q.tablesCovered = false
 	q.auxCovered = false
@@ -1005,8 +1041,17 @@ type Channel struct {
 
 	persistenceMu        sync.Mutex
 	forensicSeq          uint64
+	forensicPersistedSeq uint64
 	publishedTotal       uint64
 	historicalUnverified bool
+	// forensicOwnerKey is the registry key computed once at claim
+	// time; release must not recompute it (a working-directory change
+	// between claim and release would orphan the registry entry).
+	forensicOwnerKey string
+	// forensicLockFile holds the cross-process flock on the forensic
+	// state file's lock sibling while this channel owns the lineage.
+	forensicLockFile *os.File
+	runActive        atomic.Bool
 	subsystemState       SubsystemState
 	subsystemStateMu     sync.Mutex
 	ownerMu              sync.Mutex
@@ -1113,6 +1158,31 @@ const FirstInitMarkerName = "diag-forensic-first-init.authorized"
 
 const firstInitMarkerVoid = "VOID"
 
+// State and marker files are tiny fixed-shape documents. They are read
+// with a hard size bound: an abnormal local file (or a symlink to a
+// large one) must not be loaded into memory unbounded (F-N-05-29).
+const (
+	maxM1StateBytes       = 64
+	maxForensicStateBytes = 8192
+	maxMarkerBytes        = 1024
+)
+
+func readBoundedStateFile(path string, limit int64) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("diagnostic state file exceeds size limit")
+	}
+	return data, nil
+}
+
 func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) {
 	url, err := url.Parse(baseURL)
 	if err != nil || url.Scheme != "https" || url.Hostname() == "" || url.User != nil ||
@@ -1148,7 +1218,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 			c.commitForensicControl(handle, total)
 		}
 	}
-	raw, err := os.ReadFile(c.state)
+	raw, err := readBoundedStateFile(c.state, maxM1StateBytes)
 	switch {
 	case err == nil:
 		value, parseErr := strconv.ParseUint(string(raw), 10, 64)
@@ -1166,7 +1236,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 		c.releaseForensicControlCharge()
 		return nil, errors.New("cannot read diagnostic drop state")
 	}
-	raw, err = os.ReadFile(c.forensicState)
+	raw, err = readBoundedStateFile(c.forensicState, maxForensicStateBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		// A dangling symlink is still a present, unusable lineage path.
 		if _, statErr := os.Lstat(c.forensicState); !errors.Is(statErr, os.ErrNotExist) {
@@ -1189,6 +1259,7 @@ func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) 
 			c.forensicDrops.Store(state.Value)
 			c.forensicPersisted = state.Value
 			c.forensicSeq = state.Seq
+			c.forensicPersistedSeq = state.Seq
 			c.publishedTotal = state.Value
 			c.historicalUnverified = state.CounterBaseUnverified
 			if !state.CleanShutdown {
@@ -1257,7 +1328,7 @@ func firstInitMarkerAuthorizes(marker string) bool {
 		!firstInitMarkerArtifactAbsent(marker+".consumed") {
 		return false
 	}
-	content, err := os.ReadFile(marker)
+	content, err := readBoundedStateFile(marker, maxMarkerBytes)
 	return err == nil && string(content) != firstInitMarkerVoid
 }
 
@@ -1308,7 +1379,10 @@ func voidResidualFirstInitMarker(marker string) error {
 	if spentErr != nil && renameErr != nil {
 		_ = replaceFirstInitMarkerWithVoid(marker)
 	}
-	return renameErr
+	// Report both failures: returning only the rename error hid a
+	// failed tombstone write whenever the rename happened to succeed
+	// (F-N-05-36).
+	return errors.Join(renameErr, spentErr)
 }
 
 func replaceFirstInitMarkerWithVoid(marker string) error {
@@ -1398,6 +1472,14 @@ func (c *Channel) releaseForensicControlCharge() {
 	c.forensicControlHandles = [3]uint64{}
 	c.forensicControlHandleCount = 0
 	c.forensicControlCharge = 0
+	// Make the settled persistence channels actually unreachable, as
+	// this function's contract requires (F-N-05-40): a late wake or
+	// persist attempt must observe nil, not a live channel whose
+	// budget was already returned. stateLog is deliberately kept:
+	// lifecycle logging after release is part of the shutdown
+	// protocol and the sink is drained independently.
+	c.forensicPersistSignal = nil
+	c.forensicWake = nil
 }
 
 func (c *Channel) commitForensicControl(handle uint64, charge int) {
@@ -1472,6 +1554,13 @@ func parseForensicStateFile(raw []byte) (forensicStateFile, bool) {
 	if state.Value > maxCounter {
 		return forensicStateFile{}, false
 	}
+	// Seq must keep the same headroom below the uint64 wrap point as
+	// Value: accepting a near-maximum Seq would let the next
+	// increment wrap the persisted sequence to zero and break the
+	// acknowledgement ordering (F-N-05-42).
+	if state.Seq > maxCounter {
+		return forensicStateFile{}, false
+	}
 	return state, true
 }
 
@@ -1514,6 +1603,15 @@ func (c *Channel) InitializeBrandNewLineage() bool {
 
 // finalizeExitResult records the runtime exit result exactly once; a late
 // disk completion must never retroactively change it (RF-02).
+// ownerRunning reports ownerStarted under ownerMu: shutdown paths
+// previously read the field unlocked while startForensicOwner writes
+// it under the mutex (F-N-05-21).
+func (c *Channel) ownerRunning() bool {
+	c.ownerMu.Lock()
+	defer c.ownerMu.Unlock()
+	return c.ownerStarted
+}
+
 func (c *Channel) finalizeExitResult(result ExitResult) {
 	c.ownerMu.Lock()
 	defer c.ownerMu.Unlock()
@@ -1544,30 +1642,42 @@ func (c *Channel) admitsForensic() bool {
 	// before any producer can connect. A zero-value Channel (embedded
 	// construction in tests) has no lifecycle owner and no state, and
 	// is treated as admitted.
-	return state == SubsystemActive || state == ""
+	if state != SubsystemActive && state != "" {
+		return false
+	}
+	// Persistence degradation is fail-closed for admission too:
+	// persistSnapshot refuses every write once degraded, so keeping
+	// collection open would accumulate reports whose watermark can
+	// never be persisted (F-N-05-47).
+	return !c.forensicPersistenceDegraded.Load()
+}
+
+// subsystemTransitions is the legal lifecycle transition table,
+// built once: setSubsystemState runs on hot paths and previously
+// rebuilt both map layers on every call (F-N-05-20).
+var subsystemTransitions = map[SubsystemState]map[SubsystemState]bool{
+	SubsystemInit: {
+		SubsystemActive: true, SubsystemDegradedDisabled: true,
+	},
+	SubsystemActive: {
+		SubsystemDraining: true, SubsystemDegradedDisabled: true,
+	},
+	SubsystemDraining: {
+		SubsystemPersisting: true, SubsystemStoppedUnclean: true,
+	},
+	SubsystemPersisting: {
+		SubsystemStopped: true, SubsystemStoppedUnclean: true,
+	},
+	SubsystemDegradedDisabled: {
+		SubsystemStopped: true,
+	},
 }
 
 func (c *Channel) setSubsystemState(next SubsystemState) bool {
 	c.subsystemStateMu.Lock()
 	defer c.subsystemStateMu.Unlock()
 	current := c.subsystemState
-	legal := map[SubsystemState]map[SubsystemState]bool{
-		SubsystemInit: {
-			SubsystemActive: true, SubsystemDegradedDisabled: true,
-		},
-		SubsystemActive: {
-			SubsystemDraining: true, SubsystemDegradedDisabled: true,
-		},
-		SubsystemDraining: {
-			SubsystemPersisting: true, SubsystemStoppedUnclean: true,
-		},
-		SubsystemPersisting: {
-			SubsystemStopped: true, SubsystemStoppedUnclean: true,
-		},
-		SubsystemDegradedDisabled: {
-			SubsystemStopped: true,
-		},
-	}
+	legal := subsystemTransitions
 	if legal[current] != nil && legal[current][next] {
 		c.subsystemState = next
 		return true
@@ -1635,11 +1745,29 @@ func claimForensicOwner(c *Channel) bool {
 	}
 	key := forensicOwnerKey(c.forensicState)
 	forensicOwnerRegistry.Lock()
-	defer forensicOwnerRegistry.Unlock()
 	if existing, ok := forensicOwnerRegistry.owners[key]; ok && existing != c {
+		forensicOwnerRegistry.Unlock()
 		return false
 	}
 	forensicOwnerRegistry.owners[key] = c
+	forensicOwnerRegistry.Unlock()
+	// The registry is process-local: a second agent process on the
+	// same machine would not see it. Hold an OS-level exclusive
+	// flock on a lock sibling of the state file for the owner's
+	// lifetime so cross-process ownership is exclusive too
+	// (F-N-05-45). The in-process claim is rolled back if the flock
+	// is already held.
+	lockFile, err := lockForensicStateFile(c.forensicState)
+	if err != nil {
+		forensicOwnerRegistry.Lock()
+		if forensicOwnerRegistry.owners[key] == c {
+			delete(forensicOwnerRegistry.owners, key)
+		}
+		forensicOwnerRegistry.Unlock()
+		return false
+	}
+	c.forensicOwnerKey = key
+	c.forensicLockFile = lockFile
 	return true
 }
 
@@ -1647,7 +1775,16 @@ func releaseForensicOwner(c *Channel) {
 	if c.forensicState == "" {
 		return
 	}
-	key := forensicOwnerKey(c.forensicState)
+	key := c.forensicOwnerKey
+	if key == "" {
+		key = forensicOwnerKey(c.forensicState)
+	}
+	if c.forensicLockFile != nil {
+		// Closing the file releases the flock.
+		_ = c.forensicLockFile.Close()
+		c.forensicLockFile = nil
+	}
+	c.forensicOwnerKey = ""
 	forensicOwnerRegistry.Lock()
 	defer forensicOwnerRegistry.Unlock()
 	if forensicOwnerRegistry.owners[key] == c {
@@ -1674,19 +1811,24 @@ func (c *Channel) startForensicOwner() bool {
 	}
 	c.ownerMu.Unlock()
 
+	// Snapshot the persistence channels: releaseForensicControlCharge
+	// nils the fields once the owner has exited (F-N-05-40), and the
+	// owner must never race that write by re-reading the fields.
+	signal := c.forensicPersistSignal
+	wake := c.forensicWake
 	go func() {
 		defer close(c.ownerExited)
 		defer releaseForensicOwner(c)
 		for {
 			select {
-			case request, ok := <-c.forensicPersistSignal:
+			case request, ok := <-signal:
 				if !ok {
 					return
 				}
 				if c.handleOwnerRequest(request) {
 					return
 				}
-			case <-c.forensicWake:
+			case <-wake:
 				for {
 					request, ok := c.takePendingPersist()
 					if !ok {
@@ -1752,6 +1894,14 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 		c.persistenceMu.Unlock()
 		return errors.New("stale forensic persist below confirmed watermark")
 	}
+	if request.value == c.forensicPersisted && request.seq < c.forensicPersistedSeq {
+		// Same cumulative value but an older sequence: accepting it
+		// would regress the persisted Seq and break the ordering
+		// the anti-rollback check above exists to protect
+		// (F-N-05-48).
+		c.persistenceMu.Unlock()
+		return errors.New("stale forensic persist sequence below confirmed watermark")
+	}
 	c.forensicSeq = max(c.forensicSeq, request.seq)
 	c.persistenceMu.Unlock()
 	if c.forensicPersistFn != nil {
@@ -1763,6 +1913,7 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 		if request.value >= c.forensicPersisted {
 			c.forensicPersisted = request.value
 			c.publishedTotal = request.value
+			c.forensicPersistedSeq = max(c.forensicPersistedSeq, request.seq)
 		}
 		c.persistenceMu.Unlock()
 		return nil
@@ -1779,6 +1930,7 @@ func (c *Channel) persistSnapshot(request forensicPersistRequest) error {
 	if request.value >= c.forensicPersisted {
 		c.forensicPersisted = request.value
 		c.publishedTotal = request.value
+		c.forensicPersistedSeq = max(c.forensicPersistedSeq, request.seq)
 	}
 	c.persistenceMu.Unlock()
 	return nil
@@ -1813,24 +1965,34 @@ func (c *Channel) dirtyMarkForensic() error {
 	request.ack = make(chan forensicPersistAck, 1)
 	request.ackHandle = ackHandle
 	agentForensicBudget.commitHandle(ackHandle)
+	// One deadline covers both the send wait and the ACK wait: two
+	// full exit budgets back to back let startup block for twice the
+	// declared budget (F-N-05-49).
+	deadline := time.NewTimer(c.exitBudget())
+	defer deadline.Stop()
 	select {
 	case c.forensicPersistSignal <- request:
-	case <-time.After(c.exitBudget()):
+	case <-deadline.C:
 		agentForensicBudget.releaseHandle(ackHandle)
 		return errors.New("startup persistence timeout")
 	}
 	select {
 	case ack := <-request.ack:
-		if ack.Seq != seq {
+		// The ACK must echo the full request, not just the sequence:
+		// a bare Seq match cannot distinguish a genuine confirmation
+		// from a zero/default ACK after a sequence anomaly
+		// (F-N-05-50).
+		if ack.Seq != seq || ack.Value != value || ack.Clean {
 			return errors.New("startup persistence not acknowledged")
 		}
 		c.persistenceMu.Lock()
 		c.forensicPersisted = ack.Value
 		c.publishedTotal = ack.Value
+		c.forensicPersistedSeq = max(c.forensicPersistedSeq, ack.Seq)
 		c.persistenceMu.Unlock()
 		c.forensicDirtyDone = true
 		return nil
-	case <-time.After(c.exitBudget()):
+	case <-deadline.C:
 		return errors.New("startup persistence timeout")
 	}
 }
@@ -1858,7 +2020,7 @@ func (c *Channel) enqueue(r Report) {
 		// that no sender will ever drain.
 		return
 	}
-	if len(r.Users) > 5000 {
+	if len(r.Users) > maxReportUsers {
 		c.drop()
 		return
 	}
@@ -1971,6 +2133,15 @@ func (c *Channel) prepareFinalPersist() (forensicPersistRequest, bool) {
 // a retryable failure keeps the existing 30s backoff, and the 7-day
 // report TTL is unchanged (LOG1-M-06, semantics per M06-06 preserved).
 func (c *Channel) Run(ctx context.Context) {
+	// Run-once-concurrent guard (F-N-05-55): a second Run racing the
+	// first would start a second sender and a second shutdown over
+	// the same queues and persistence state. A sequential Run after
+	// the first has returned (test stop helpers do this) stays legal;
+	// only overlap is refused.
+	if !c.runActive.CompareAndSwap(false, true) {
+		return
+	}
+	defer c.runActive.Store(false)
 	defer c.client.CloseIdleConnections()
 	// B09: lazily created channels (embedded/test construction) are
 	// RESERVEd before they are made, exactly like the NewChannel
@@ -2107,7 +2278,7 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 	defer deadline.Stop()
 	ownerStopping := false
 	stopOwner := func() {
-		if ownerStopping || !c.ownerStarted || c.forensicPersistSignal == nil {
+		if ownerStopping || !c.ownerRunning() || c.forensicPersistSignal == nil {
 			return
 		}
 		ownerStopping = true
@@ -2138,7 +2309,7 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 			}
 			c.releaseForensicControlCharge()
 		}
-		if !c.ownerStarted {
+		if !c.ownerRunning() {
 			release()
 		} else {
 			select {
@@ -2176,7 +2347,14 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 		case <-deadline.C:
 			c.finalizeExitResult(ExitOwnerUnjoined)
 			go func() {
-				<-delivery
+				// Settle the late delivery exactly as an on-time
+				// shutdown settlement would: an unaccepted shard is
+				// a counted forensic drop, not a silent release
+				// (F-N-05-61).
+				result := <-delivery
+				if !result.accepted {
+					c.recordForensicDrop()
+				}
 				agentForensicBudget.releaseHandle(pendingHandle)
 				c.forensicPending.Store(false)
 			}()
@@ -2218,7 +2396,7 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 	request, ok := c.prepareFinalPersist()
 	if !ok {
 		stopOwner()
-		if c.ownerStarted {
+		if c.ownerRunning() {
 			select {
 			case <-c.ownerExited:
 			case <-deadline.C:
@@ -2243,6 +2421,27 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 		c.finalizeExitResult(ExitOwnerUnjoined)
 		return
 	}
+	if request.ack == nil {
+		// The ACK channel RESERVE failed above, so no ACK can ever
+		// arrive: waiting on the nil channel would burn the whole
+		// deadline and report OWNER_UNJOINED even when the owner
+		// completes the write and exits cleanly (F-N-05-66). Fall
+		// back to the owner's recorded disk result.
+		select {
+		case <-c.ownerExited:
+			c.ownerMu.Lock()
+			disk := c.diskExitResult
+			c.ownerMu.Unlock()
+			if disk == ExitCleanStop {
+				c.finalizeExitResult(ExitCleanStop)
+			} else {
+				c.finalizeExitResult(ExitUncleanStop)
+			}
+		case <-deadline.C:
+			c.finalizeExitResult(ExitOwnerUnjoined)
+		}
+		return
+	}
 	select {
 	case ack := <-request.ack:
 		select {
@@ -2258,6 +2457,27 @@ func (c *Channel) shutdown(pending *Report, pendingForensic *ForensicReport, pen
 	case <-deadline.C:
 		c.finalizeExitResult(ExitOwnerUnjoined)
 	}
+}
+
+// decodeIngestAck decodes the ingest acknowledgement strictly: exactly
+// one JSON object and nothing after it. A response with trailing data
+// or a second object is not a well-formed ACK and must not be treated
+// as acceptance (F-N-05-77).
+type ingestAck struct {
+	Ack  bool
+	Code string
+}
+
+func decodeIngestAck(body io.Reader) (ingestAck, bool) {
+	var ack ingestAck
+	decoder := json.NewDecoder(io.LimitReader(body, 16<<10))
+	if decoder.Decode(&ack) != nil {
+		return ack, false
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return ack, false
+	}
+	return ack, true
 }
 
 func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
@@ -2281,11 +2501,8 @@ func (c *Channel) send(ctx context.Context, r Report) (retry, accepted bool) {
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return true, false
 	}
-	var ack struct {
-		Ack  bool
-		Code string
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ack) != nil {
+	ack, ok := decodeIngestAck(resp.Body)
+	if !ok {
 		return false, false
 	}
 	accepted = ack.Ack && ((resp.StatusCode == http.StatusAccepted && ack.Code == "QUEUED") ||
@@ -2336,11 +2553,8 @@ func (c *Channel) sendForensic(ctx context.Context, r ForensicReport) (retry, ac
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		return true, false
 	}
-	var ack struct {
-		Ack  bool
-		Code string
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&ack) != nil {
+	ack, ok := decodeIngestAck(resp.Body)
+	if !ok {
 		return false, false
 	}
 	accepted = ack.Ack && ((resp.StatusCode == http.StatusAccepted && ack.Code == "QUEUED") ||

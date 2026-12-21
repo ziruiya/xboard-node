@@ -181,7 +181,7 @@ func TestM06R3EstimateCoversInMemoryFootprint(t *testing.T) {
 		},
 	}
 	for i := range r.Users {
-		r.Users[i].Quality = "complete"
+		r.Users[i].Quality = "full"
 	}
 	for i := range r.Auth {
 		r.Auth[i].Protocol = "vless"

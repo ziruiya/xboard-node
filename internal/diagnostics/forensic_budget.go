@@ -98,6 +98,7 @@ func (b *forensicBudgetLedger) resetForTest() {
 	b.nextID = 0
 	b.selfBacking = [forensicBudgetClassCount]int{}
 	b.records = [forensicBudgetClassCount][]ledgerRecord{}
+	b.recordMigrationHook = nil
 	b.mu.Unlock()
 }
 
@@ -271,6 +272,7 @@ func auditReportQueueMemory(q *reportQueue) int {
 	cost += cap(q.order) * int(unsafe.Sizeof(int(0)))
 	cost += cap(q.scratchNodes) * int(unsafe.Sizeof(int(0)))
 	cost += cap(q.scratchCounts) * int(unsafe.Sizeof(int(0)))
+	cost += cap(q.scratchStale) * int(unsafe.Sizeof(int(0)))
 	return cost
 }
 
@@ -283,6 +285,9 @@ func auditCollectorMemory(c *Collector) int {
 	return total
 }
 
+// auditCollectorMemoryByClass walks the collector's live containers
+// without taking c.mu: callers must hold c.mu or otherwise guarantee the
+// collector is quiesced (all current callers are tests).
 func auditCollectorMemoryByClass(c *Collector) [forensicBudgetClassCount]int {
 	var costs [forensicBudgetClassCount]int
 	if c == nil {

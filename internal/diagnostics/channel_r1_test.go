@@ -132,8 +132,8 @@ func netipAddr(value string) netip.Addr {
 
 func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
 	totalCaps := 0
-	for _, cap := range forensicBudgetCaps {
-		totalCaps += cap
+	for _, classCap := range forensicBudgetCaps {
+		totalCaps += classCap
 	}
 	if totalCaps > ForensicMemoryBudget {
 		t.Fatalf("forensic budget class caps=%d exceed global cap=%d", totalCaps, ForensicMemoryBudget)
@@ -209,7 +209,7 @@ func TestR1GlobalForensicBudgetAcrossCollectors(t *testing.T) {
 				t.Fatalf("represented users=%d (full=%d counts-only=%d), want all %d users accounted",
 					fullUsers+countsUsers, fullUsers, countsUsers, collectorsCount*1024)
 			}
-			if heapDelta := after.HeapAlloc - before.HeapAlloc; heapDelta > ForensicMemoryBudget {
+			if heapDelta := int64(after.HeapAlloc) - int64(before.HeapAlloc); heapDelta > int64(ForensicMemoryBudget) {
 				t.Fatalf("heap increase=%d exceeds %d-byte forensic budget", heapDelta, ForensicMemoryBudget)
 			}
 			rssAllowance := uint64(0)
@@ -318,8 +318,12 @@ func TestA02R2LedgerFourItemAssertions(t *testing.T) {
 		q.enqueueForensic(report, time.Now(), func() {
 			t.Fatal("first forensic report dropped")
 		})
-		if q.forensicNodeMapCharge != q.nodes.Cost()+q.pos.Cost()+q.forensicNodeCounts.Cost() {
-			t.Fatalf("first node map charge=%d, want explicit table capacity %d", q.forensicNodeMapCharge, q.nodes.Cost()+q.pos.Cost()+q.forensicNodeCounts.Cost())
+		// The node-map charge covers the three tables plus the
+		// reusable stale-scan scratch backing (NU-4, M-2417).
+		wantCharge := q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost() +
+			cap(q.scratchStale)*int(unsafe.Sizeof(int(0)))
+		if q.forensicNodeMapCharge != wantCharge {
+			t.Fatalf("first node map charge=%d, want explicit table capacity %d", q.forensicNodeMapCharge, wantCharge)
 		}
 		if _, classes := agentForensicBudget.snapshot(); classes[forensicQueueClass] == 0 {
 			t.Fatal("node map entry did not contribute queue ledger charge")
@@ -349,13 +353,13 @@ func TestA02R2LedgerFourItemAssertions(t *testing.T) {
 			})
 		}
 		if cap(q.items) != 8 {
-			t.Fatalf("initial nextCap=%d, want 8", cap(q.items))
+			t.Fatalf("initial cap=%d, want 8", cap(q.items))
 		}
 		q.enqueueForensic(testForensicReport(9, testBase), time.Now(), func() {
 			t.Fatal("report unexpectedly dropped at doubling")
 		})
 		if cap(q.items) != 16 {
-			t.Fatalf("doubled nextCap=%d, want 16", cap(q.items))
+			t.Fatalf("doubled cap=%d, want 16", cap(q.items))
 		}
 		wantCharge := 16 * int(unsafe.Sizeof(queuedReport{}))
 		if q.forensicItemsCharge != wantCharge {

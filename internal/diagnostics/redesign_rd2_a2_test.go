@@ -23,7 +23,11 @@ var (
 )
 
 func rd2A2Activity(c *Collector, now time.Time, id int, reason CloseReason) {
-	c.open(now, id, rd2A2Source, rd2A2Target, false, 443).closeReason(now, reason)
+	// open can return nil (collector disabled or budget exhausted);
+	// dereferencing it would panic and hide the real setup failure.
+	if s := c.open(now, id, rd2A2Source, rd2A2Target, false, 443); s != nil {
+		s.closeReason(now, reason)
+	}
 }
 
 func rd2A2Exhaust(t *testing.T, class forensicBudgetClass) func() {
@@ -319,7 +323,7 @@ func TestRD2A2_F4_T6_LateJoinLeaveAndRetry(t *testing.T) {
 
 func rd2A2ScheduleCost(q *reportQueue) int {
 	return q.nodes.Cost() + q.pos.Cost() + q.forensicNodeCounts.Cost() +
-		(cap(q.order)+cap(q.scratchNodes)+cap(q.scratchCounts))*int(unsafe.Sizeof(int(0)))
+		(cap(q.order)+cap(q.scratchNodes)+cap(q.scratchCounts)+cap(q.scratchStale))*int(unsafe.Sizeof(int(0)))
 }
 
 func rd2A2SendAudit(t *testing.T, ch *Channel) func(string, int, bool, int, int) {
@@ -349,6 +353,7 @@ func TestRD2A2_F5_T5_ChannelSendRetainsChargeUntilACKOrTTL(t *testing.T) {
 	reachedServer, ack := make(chan struct{}), make(chan struct{})
 	dispatchRequest := sync.OnceFunc(func() { close(dispatch) })
 	sendACK := sync.OnceFunc(func() { close(ack) })
+	reachServer := sync.OnceFunc(func() { close(reachedServer) })
 	requests := make(chan ForensicReport, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var report ForensicReport
@@ -359,7 +364,9 @@ func TestRD2A2_F5_T5_ChannelSendRetainsChargeUntilACKOrTTL(t *testing.T) {
 		}
 		requests <- report
 		if report.NodeID == 1 {
-			close(reachedServer)
+			// OnceFunc: a duplicate delivery must be recorded as a
+			// duplicate (via requests), not panic on a double close.
+			reachServer()
 			<-ack
 		}
 		w.WriteHeader(http.StatusAccepted)

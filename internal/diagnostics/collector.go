@@ -69,6 +69,11 @@ type Collector struct {
 	segments                          [4]uint64
 	udp, routed                       int
 	observed                          uint64
+	// forensicObserved counts only sessions opened in this window. The
+	// forensic report denominator is opened-plus-carried by contract;
+	// unauthenticated attempts inflate c.observed (the M1 denominator)
+	// but must not dilute forensic concentration shares.
+	forensicObserved                  uint64
 	forensicSalt                      [16]byte
 	forensicUsers                     *intOpenTable[*forensicUserWindow]
 	forensicCounts                    *intOpenTable[*forensicCountsOnlyUser]
@@ -161,10 +166,19 @@ func (c *Collector) SetGeneration(revision *uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if generation > math.MaxInt32 {
+		// Generation space exhausted: disable with the same full
+		// cleanup Run performs on exit, so no half-live window state
+		// (active sessions, per-user windows, auth rows) survives
+		// alongside enabled=false.
 		c.enabled = false
+		c.windowState = WindowAbandoned
 		c.releaseForensicUsers()
 		c.releaseForensicSessions()
-		c.channel.drop()
+		clear(c.active)
+		c.users, c.previous, c.auth = nil, nil, nil
+		if c.channel != nil {
+			c.channel.drop()
+		}
 		return
 	}
 	if c.enabled {
@@ -192,7 +206,7 @@ func (c *Collector) Run(ctx context.Context) {
 			c.mu.Lock()
 			if c.enabled {
 				c.advance(time.Now().UTC())
-				if c.observed != 0 || len(c.users) != 0 || len(c.auth) != 0 {
+				if c.channel != nil && (c.observed != 0 || len(c.users) != 0 || len(c.auth) != 0) {
 					c.channel.drop()
 				}
 			}
@@ -215,6 +229,7 @@ func (c *Collector) Run(ctx context.Context) {
 }
 
 func (c *Collector) advance(now time.Time) {
+	sealed := 0
 	for !now.Before(c.start.Add(windowSize)) {
 		end := c.start.Add(windowSize)
 		c.seal(end)
@@ -222,6 +237,18 @@ func (c *Collector) advance(now time.Time) {
 			c.afterWindowSeal()
 		}
 		c.reset(end, end)
+		sealed++
+		if sealed >= 8 && now.After(c.start.Add(windowSize)) {
+			// The process was suspended or the wall clock jumped
+			// forward (advance uses wall-clock window boundaries).
+			// The remaining whole windows contain no observations
+			// this process made, so fast-forward to the current
+			// window instead of sealing an unbounded run of empty
+			// windows while holding mu.
+			start := now.Truncate(windowSize)
+			c.reset(start, start)
+			break
+		}
 	}
 	if now.After(c.last) {
 		c.last = now
@@ -252,6 +279,7 @@ func (c *Collector) reset(start, since time.Time) {
 	c.categories = [categoryCount]categoryWindow{}
 	c.segments = [4]uint64{}
 	c.udp, c.routed, c.observed = 0, 0, 0
+	c.forensicObserved = 0
 	for s := range c.active {
 		s.contribution = CategoryRow{}
 		c.addActive(s)
@@ -409,6 +437,7 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 	c.addActive(s)
 	c.observeShape(s)
 	c.observed++
+	c.forensicObserved++
 	c.bucket(c.users[user]).Opened++
 	s.contribution.Connections++
 	if c.forensicCollecting() && forensic != nil {
@@ -433,8 +462,23 @@ func (c *Collector) openSession(now time.Time, user int, source, target netip.Ad
 	return s
 }
 
+// minuteIndex maps a timestamp to its per-minute bucket inside the
+// current window. The minutes array is sized by the window length, so
+// the index is clamped: a rewound clock or a session opened in an
+// earlier window must never index out of range.
+func minuteIndex(start, t time.Time, buckets int) int {
+	idx := int(t.Sub(start) / time.Minute)
+	if idx < 0 {
+		return 0
+	}
+	if idx >= buckets {
+		return buckets - 1
+	}
+	return idx
+}
+
 func (c *Collector) bucket(u *userWindow) *counters {
-	return &u.minutes[int(c.last.Sub(c.start)/time.Minute)]
+	return &u.minutes[minuteIndex(c.start, c.last, len(u.minutes))]
 }
 
 func (s *Session) Bytes(n int64, upload bool) {
@@ -548,7 +592,7 @@ func (s *Session) closeWithFacts(now time.Time, setupFailed bool, reason CloseRe
 		bucket.Short++
 	}
 	if setupFailed && s.contribution.Connections != 0 {
-		u.minutes[int(s.open.Sub(c.start)/time.Minute)].Errors++
+		u.minutes[minuteIndex(c.start, s.open, len(u.minutes))].Errors++
 	}
 	segments := 0
 	for _, word := range c.segments {
@@ -596,7 +640,10 @@ func (c *Collector) seal(until time.Time) {
 	previous := make(map[int]map[uint64]struct{}, len(c.users))
 	for id, u := range c.users {
 		u.account(until)
-		avg := math.Round(float64(u.area)/float64(observed)*100) / 100
+		avg := 0.0
+		if observed > 0 {
+			avg = math.Round(float64(u.area)/float64(observed)*100) / 100
+		}
 		row := UserRow{UserID: id, Peak: u.peak, Average: min(avg, 999999.99),
 			Seconds: max(1, int(observed/time.Second)), Quality: quality,
 			ConcurrentSources: u.sourcePeak, DistinctSources: len(u.seen)}
@@ -636,10 +683,14 @@ func (c *Collector) seal(until time.Time) {
 		size := float64(len(cat.users) * 64)
 		cat.row.Users = min(len(c.users), int(math.Round(-size*math.Log1p(-float64(min(occupied, int(size)-1))/size))))
 		cat.row.Category = categoryNames[label]
-		cat.row.ASNVersion = c.table.version
+		if c.table != nil {
+			cat.row.ASNVersion = c.table.version
+		}
 		r.Categories = append(r.Categories, cat.row)
 	}
-	c.channel.enqueue(r)
+	if c.channel != nil {
+		c.channel.enqueue(r)
+	}
 	c.sealForensic()
 }
 
@@ -653,7 +704,14 @@ func (c *Collector) sealForensic() {
 		c.windowState = WindowAbandoned
 		return
 	}
-	if c.channel != nil && !c.channel.admitsForensic() {
+	if c.channel == nil {
+		// A channel-less collector is a supported configuration
+		// (forensicCollecting admits it); the window simply has
+		// nowhere to deliver.
+		c.windowState = WindowSealed
+		return
+	}
+	if !c.channel.admitsForensic() {
 		return
 	}
 	c.channel.observeForensicWindow(c.start, c.node)
@@ -716,7 +774,7 @@ func (c *Collector) sealForensic() {
 		fr := ForensicReport{Type: "diag.forensic.v1", NodeID: c.node,
 			Generation: c.generation, Start: c.start, End: c.start.Add(windowSize),
 			ShardIndex: i + 1, ShardTotal: len(chunks),
-			Dropped: droppedTotal, ObservedConnections: c.observed,
+			Dropped: droppedTotal, ObservedConnections: c.forensicObserved,
 			DroppedCounterBaseUnverified:      counterUnverifiedPtr,
 			SketchOverflowUsers:               c.sketchOverflowUsers,
 			SketchOverflowSaturated:           c.forensicUntrackedDegraded || c.forensicOverflowSaturated,

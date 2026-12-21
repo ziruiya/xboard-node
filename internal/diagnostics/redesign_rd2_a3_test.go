@@ -141,7 +141,11 @@ func TestRD_A3_BUD_T1_PropertySeeds(t *testing.T) {
 					Rows: []ForensicRow{{UserID: 1 + rng.Intn(128)}}}, now, drop)
 			}
 			open := func() {
-				active = append(active, c.open(now, 1+rng.Intn(128), rd2A2Source, rd2A2Target, false, 443))
+				// open returns nil under budget pressure; a nil entry
+				// would panic closeAt instead of exercising the model.
+				if s := c.open(now, 1+rng.Intn(128), rd2A2Source, rd2A2Target, false, 443); s != nil {
+					active = append(active, s)
+				}
 			}
 			closeAt := func(i int) {
 				active[i].closeReason(now, ReasonEstablished)
@@ -292,7 +296,9 @@ func TestRDRework_BUD_T2_ConcurrentOwnershipHardCap(t *testing.T) {
 			for i := 0; i < 500; i++ {
 				now := base.Add(time.Duration(i/125)*windowSize + time.Second)
 				s := c.open(now, 1+worker*64+i%64, rd2A2Source, rd2A2Target, false, 443)
-				s.closeReason(now, ReasonEstablished)
+				if s != nil {
+					s.closeReason(now, ReasonEstablished)
+				}
 				ch.dropForensic() // Force real owner wakeups and on-disk watermark updates.
 			}
 		}()

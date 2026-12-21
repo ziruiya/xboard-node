@@ -217,7 +217,7 @@ func TestBlockedForensicPersistDoesNotStallM1(t *testing.T) {
 
 func windowReport(node int, start time.Time) Report {
 	return Report{
-		Type:   "log1_window",
+		Type:   "diag.m1.v1",
 		NodeID: node,
 		Start:  start,
 		End:    start.Add(windowSize),
