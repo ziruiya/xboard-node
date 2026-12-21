@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ziruiya/xboard-node/internal/panel"
 	coreservice "github.com/go-gost/core/service"
+	"github.com/ziruiya/xboard-node/internal/panel"
 )
 
 type h17Service struct {
