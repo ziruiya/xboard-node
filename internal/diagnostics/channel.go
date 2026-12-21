@@ -1183,6 +1183,8 @@ func readBoundedStateFile(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+var firstInitMarkerRenameHook atomic.Pointer[func(string, string) error]
+
 func NewChannel(baseURL, token, stateDir string, machine int) (*Channel, error) {
 	url, err := url.Parse(baseURL)
 	if err != nil || url.Scheme != "https" || url.Hostname() == "" || url.User != nil ||
@@ -1325,6 +1327,7 @@ func firstInitMarkerArtifactAbsent(path string) bool {
 
 func firstInitMarkerAuthorizes(marker string) bool {
 	if !firstInitMarkerArtifactAbsent(marker+".spent") ||
+		!firstInitMarkerArtifactAbsent(marker+".spending") ||
 		!firstInitMarkerArtifactAbsent(marker+".consumed") {
 		return false
 	}
@@ -1407,8 +1410,60 @@ func replaceFirstInitMarkerWithVoid(marker string) error {
 	return syncFirstInitMarkerDirectory(marker)
 }
 
+// consumeFirstInitMarker spends the one-time first-initialization
+// marker crash-safely: a durable .spending intent artifact is written
+// (and the directory synced) before the rename, so a failed or
+// interrupted rename can never leave a still-authorizing live marker
+// behind — firstInitMarkerAuthorizes refuses while .spending exists.
+// The intent artifact is removed once the rename lands. It is kept
+// distinct from the .spent tombstone, which in this lineage means
+// "voided" (see checkFirstInitMarkerConsumed) and must never be
+// produced by a successful consumption.
 func consumeFirstInitMarker(marker string) error {
-	if err := os.Rename(marker, marker+".consumed"); err != nil {
+	if err := writeFirstInitMarkerSpending(marker); err != nil {
+		return err
+	}
+	if hook := firstInitMarkerRenameHook.Load(); hook != nil {
+		if err := (*hook)(marker, marker+".consumed"); err != nil {
+			return err
+		}
+	} else if err := os.Rename(marker, marker+".consumed"); err != nil {
+		return err
+	}
+	if err := os.Remove(marker + ".spending"); err != nil {
+		return err
+	}
+	return syncFirstInitMarkerDirectory(marker)
+}
+
+func writeFirstInitMarkerSpending(marker string) error {
+	file, err := os.OpenFile(marker+".spending", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		file, err := os.Open(marker + ".spending")
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("forensic first initialization spending marker is not a regular file")
+		}
+		if err := file.Sync(); err != nil {
+			return err
+		}
+		return syncFirstInitMarkerDirectory(marker)
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, err := file.WriteString("spending: forensic first initialization consumption in progress\n"); err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
 		return err
 	}
 	return syncFirstInitMarkerDirectory(marker)

@@ -28,9 +28,12 @@ import (
 )
 
 type batch5Panel struct {
-	doc   *panel.RelayDocument
-	acks  []batch5Ack
-	posts []panel.RelayTrafficBatch
+	doc         *panel.RelayDocument
+	acks        []batch5Ack
+	ackAttempts []batch5Ack
+	ackHashes   []string
+	ackFailures int
+	posts       []panel.RelayTrafficBatch
 }
 
 type batch5Ack struct {
@@ -44,8 +47,15 @@ func (p *batch5Panel) FetchRelayConfigContext(_ context.Context) (*panel.RelayCo
 	return &panel.RelayConfigResponse{Version: p.doc.Version, Config: p.doc, Hash: &hash}, nil
 }
 
-func (p *batch5Panel) PostRelayAckContext(_ context.Context, version int, _ string, applied bool, errText string) error {
-	p.acks = append(p.acks, batch5Ack{version, applied, errText})
+func (p *batch5Panel) PostRelayAckContext(_ context.Context, version int, hash string, applied bool, errText string) error {
+	ack := batch5Ack{version, applied, errText}
+	p.ackAttempts = append(p.ackAttempts, ack)
+	if p.ackFailures > 0 {
+		p.ackFailures--
+		return errors.New("injected ACK transport failure")
+	}
+	p.acks = append(p.acks, ack)
+	p.ackHashes = append(p.ackHashes, hash)
 	return nil
 }
 

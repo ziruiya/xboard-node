@@ -178,7 +178,7 @@ func TestRejectedKernelReplacementKeepsRunningConfig(t *testing.T) {
 	candidate := &model.NodeSpec{Protocol: "vless", ServerPort: 5678}
 	s.lastConfig, s.lastConfigHash = previous, computeConfigHash(previous)
 	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "a"}})
-	if s.applyConfig(context.Background(), candidate, computeConfigHash(candidate), []model.UserSpec{{ID: 2, UUID: "b"}}) {
+	if s.applyConfig(context.Background(), candidate, computeConfigHash(candidate), []model.UserSpec{{ID: 2, UUID: "b"}}, nil) != configApplyFailed {
 		t.Fatal("rejected replacement was accepted")
 	}
 	if !k.running || k.startCalls != 0 || s.lastConfig != previous || len(s.lastUsers) != 1 || s.lastUsers[0].ID != 1 {

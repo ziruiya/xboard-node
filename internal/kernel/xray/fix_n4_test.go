@@ -253,3 +253,67 @@ func TestFixN4RemoveUsersSuccessAdvancesSnapshot(t *testing.T) {
 		t.Fatal("user 2 credential should be gone from kernel after successful removal")
 	}
 }
+
+// NU-L1 T-1 (adapted from lineage-3 H-16 test, R2
+// TestApplyRemoveUsersUMPartialFailureCanBeRetried): after a partial
+// failure the snapshot stays at the original set (FIX-N4 semantics),
+// and a caller retry against the target kept set converges both the
+// snapshot and the kernel accounts. The R2 original expected the
+// snapshot to advance to the successfully removed subset; main's
+// FIX-N4 semantics deliberately do not advance on any failure.
+func TestFixN4RemoveUsersRetryAfterPartialFailureConverges(t *testing.T) {
+	uuidC := "33333333-3333-3333-3333-333333333333"
+	um := &selectiveFailUserManager{
+		accounts: map[string]string{
+			userEmail(1): uuidA,
+			userEmail(2): uuidB,
+			userEmail(3): uuidC,
+		},
+		failRemoveFor: map[string]bool{userEmail(2): true},
+	}
+	users := []model.UserSpec{
+		{ID: 1, UUID: uuidA},
+		{ID: 2, UUID: uuidB},
+		{ID: 3, UUID: uuidC},
+	}
+	x := &Xray{users: append([]model.UserSpec(nil), users...)}
+	kept := []model.UserSpec{users[2]}
+
+	removed, err := x.applyRemoveUsersUM(um, users[:2], kept)
+	if err == nil {
+		t.Fatal("partial RemoveUser failure must return an error, not nil")
+	}
+	if removed != 0 {
+		t.Fatalf("removed = %d on failure, want 0 (snapshot not advanced)", removed)
+	}
+	if len(x.users) != 3 {
+		t.Fatalf("snapshot advanced on failure: x.users = %+v, want all 3 original users", x.users)
+	}
+	// Kernel fact after the partial failure: user 1 is really gone,
+	// user 2 (the failed one) is still live. Bookkeeping intentionally
+	// diverges until the caller converges it.
+	if _, ok := um.accounts[userEmail(1)]; ok {
+		t.Fatal("user 1 credential should be gone from kernel after its successful removal")
+	}
+	if got := um.accounts[userEmail(2)]; got != uuidB {
+		t.Fatalf("failed user's credential = %q, want still-effective %q", got, uuidB)
+	}
+
+	um.failRemoveFor = map[string]bool{}
+	removed, err = x.applyRemoveUsersUM(um, []model.UserSpec{users[1]}, kept)
+	if err != nil {
+		t.Fatalf("retry error = %v, want nil", err)
+	}
+	if removed != 1 {
+		t.Fatalf("retry removed = %d, want 1", removed)
+	}
+	if len(x.users) != 1 || x.users[0].ID != 3 {
+		t.Fatalf("snapshot after retry = %+v, want only user 3 kept", x.users)
+	}
+	if _, ok := um.accounts[userEmail(2)]; ok {
+		t.Fatal("user 2 credential should be gone from kernel after the retry")
+	}
+	if got := um.accounts[userEmail(3)]; got != uuidC {
+		t.Fatalf("kept user's credential = %q, want %q", got, uuidC)
+	}
+}

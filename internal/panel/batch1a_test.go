@@ -178,7 +178,7 @@ func TestBatch1AWSReadDeadlinesAndCancellation(t *testing.T) {
 			go func() { done <- agent.serveConnection(ctx, client, deadline) }()
 			if online {
 				_ = peer.SetWriteDeadline(time.Now().Add(time.Second))
-				if err := peer.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+				if err := peer.WriteJSON(wsMessage{Event: "auth.success", Data: json.RawMessage(`{"node_id":1}`)}); err != nil {
 					t.Fatal(err)
 				}
 				select {
@@ -225,7 +225,7 @@ func TestBatch1AWSSessionPublishesQueueAndDisconnectsWhileSending(t *testing.T) 
 	go func() { done <- agent.serveConnection(ctx, client, time.Second) }()
 	_ = peer.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_ = peer.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	if err := peer.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+	if err := peer.WriteJSON(wsMessage{Event: "auth.success", Data: json.RawMessage(`{"node_id":1}`)}); err != nil {
 		t.Fatal(err)
 	}
 	var first wsMessage

@@ -1,11 +1,60 @@
 package diagnostics
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestRD01_FirstInitRenameFailureCannotReauthorizeAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, FirstInitMarkerName)
+	rd2Write(t, marker, "authorization")
+
+	rename := func(old, new string) error {
+		if old == marker && new == marker+".consumed" {
+			return errors.New("injected marker rename failure")
+		}
+		return os.Rename(old, new)
+	}
+	firstInitMarkerRenameHook.Store(&rename)
+	defer firstInitMarkerRenameHook.Store(nil)
+	first := rd2NewChannel(t, dir, 240)
+	firstInitMarkerRenameHook.Store(nil)
+
+	if first.currentSubsystemState() != SubsystemDegradedDisabled ||
+		!first.forensicPersistenceDegraded.Load() {
+		t.Fatalf("failed marker consumption state=%s, degraded=%v",
+			first.currentSubsystemState(), first.forensicPersistenceDegraded.Load())
+	}
+	if raw, err := os.ReadFile(marker); err != nil || string(raw) != "authorization" {
+		t.Fatalf("live marker after rename failure=%q, error=%v", raw, err)
+	}
+	if raw, err := os.ReadFile(marker + ".spending"); err != nil || len(raw) == 0 {
+		t.Fatalf("missing durable spending marker: content=%q, error=%v", raw, err)
+	}
+	rd3PathAbsent(t, first.forensicState)
+	rd2StopChannel(t, first)
+
+	restart := rd2NewChannel(t, dir, 240)
+	restart.AuthorizeFirstInitialization(marker)
+	if restart.InitializeBrandNewLineage() || restart.admitsForensic() ||
+		restart.firstLineageAuth || !restart.forensicPersistenceDegraded.Load() {
+		t.Fatalf("restart reauthorized a zero-lineage initialization in state %s",
+			restart.currentSubsystemState())
+	}
+	cancel, done := rdRunChannel(t, restart)
+	t.Cleanup(func() {
+		cancel()
+		rd2Await(t, done, 2500*time.Millisecond, "spent-marker restart shutdown")
+	})
+	rdWaitFor(t, "spent-marker restart reaches DEGRADED_DISABLED", func() bool {
+		return restart.currentSubsystemState() == SubsystemDegradedDisabled
+	})
+	rd3PathAbsent(t, restart.forensicState)
+}
 
 func TestRD4_PERS_E_ResidualMarkerCannotAuthorizeAfterRenameFailure(t *testing.T) {
 	dir := t.TempDir()
@@ -79,6 +128,7 @@ func TestRD4_PERS_F_FirstInitializationMarkerGate(t *testing.T) {
 		}
 		rd3PathAbsent(t, marker)
 		rd3PathAbsent(t, marker+".spent")
+		rd3PathAbsent(t, marker+".spending")
 		if raw, err := os.ReadFile(marker + ".consumed"); err != nil || len(raw) != 0 {
 			t.Fatalf("consumed empty marker: content=%q, error=%v", raw, err)
 		}

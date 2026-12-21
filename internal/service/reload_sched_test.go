@@ -70,7 +70,7 @@ func schedService(t *testing.T) (*Service, *schedRecordingKernel) {
 	}()
 	base := &model.NodeSpec{Protocol: "vless", ServerPort: 1000}
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-a"}}
-	if !s.applyConfig(context.Background(), base, computeConfigHash(base), users) {
+	if s.applyConfig(context.Background(), base, computeConfigHash(base), users, nil) != configApplyApplied {
 		t.Fatal("initial apply failed")
 	}
 	if got, _ := k.stats(); got != 1 {
@@ -90,7 +90,7 @@ func TestApplyConfigUnchangedSkipsReload(t *testing.T) {
 	base := &model.NodeSpec{Protocol: "vless", ServerPort: 1000}
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-a"}}
 	for i := 0; i < 10; i++ {
-		if !s.applyConfig(context.Background(), base, computeConfigHash(base), users) {
+		if s.applyConfig(context.Background(), base, computeConfigHash(base), users, nil) != configApplyApplied {
 			t.Fatalf("unchanged apply %d rejected", i)
 		}
 	}
@@ -107,7 +107,7 @@ func TestApplyConfigOrdinaryChangesCoalesce(t *testing.T) {
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-a"}}
 	for _, port := range []int{1001, 1002, 1003} {
 		candidate := &model.NodeSpec{Protocol: "vless", ServerPort: port}
-		if !s.applyConfig(context.Background(), candidate, computeConfigHash(candidate), users) {
+		if s.applyConfig(context.Background(), candidate, computeConfigHash(candidate), users, nil) != configApplyQueued {
 			t.Fatalf("ordinary apply for port %d rejected", port)
 		}
 	}
@@ -139,7 +139,7 @@ func TestApplyConfigCredentialRotationBypassesDebounce(t *testing.T) {
 	s, k := schedService(t)
 	ordinary := &model.NodeSpec{Protocol: "vless", ServerPort: 2001}
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-a"}}
-	if !s.applyConfig(context.Background(), ordinary, computeConfigHash(ordinary), users) {
+	if s.applyConfig(context.Background(), ordinary, computeConfigHash(ordinary), users, nil) != configApplyQueued {
 		t.Fatal("ordinary apply rejected")
 	}
 	if got, _ := k.stats(); got != 1 {
@@ -148,7 +148,7 @@ func TestApplyConfigCredentialRotationBypassesDebounce(t *testing.T) {
 	// Same user ID, new UUID: a credential rotation must apply NOW and
 	// must supersede the pending ordinary apply.
 	rotated := []model.UserSpec{{ID: 1, UUID: "uuid-a-rotated"}}
-	if !s.applyConfig(context.Background(), ordinary, computeConfigHash(ordinary), rotated) {
+	if s.applyConfig(context.Background(), ordinary, computeConfigHash(ordinary), rotated, nil) != configApplyApplied {
 		t.Fatal("rotation apply rejected")
 	}
 	if got, _ := k.stats(); got != 2 {
@@ -199,7 +199,7 @@ func TestApplyConfigTLSRotationBypassesDebounce(t *testing.T) {
 	}
 	// An ordinary change is debounced while the material is unchanged.
 	ordinary := &model.NodeSpec{Protocol: "vless", ServerPort: 3001}
-	if !s.applyConfig(context.Background(), ordinary, computeConfigHash(ordinary), users) {
+	if s.applyConfig(context.Background(), ordinary, computeConfigHash(ordinary), users, nil) != configApplyQueued {
 		t.Fatal("ordinary apply rejected")
 	}
 	if got, _ := k.stats(); got != 1 {
@@ -213,7 +213,7 @@ func TestApplyConfigTLSRotationBypassesDebounce(t *testing.T) {
 	if !s.isSecuritySensitiveApply(nil) {
 		t.Fatal("TLS rotation not classified as security-sensitive")
 	}
-	if !s.applyConfig(context.Background(), ordinary, computeConfigHash(ordinary), users) {
+	if s.applyConfig(context.Background(), ordinary, computeConfigHash(ordinary), users, nil) != configApplyApplied {
 		t.Fatal("TLS rotation apply rejected")
 	}
 	if got, _ := k.stats(); got != 2 {
@@ -264,7 +264,7 @@ func TestDebouncedStaleSnapshotDroppedAfterSecurityApply(t *testing.T) {
 	ctx := context.Background()
 	ordinary := &model.NodeSpec{Protocol: "vless", ServerPort: 2001}
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-a"}}
-	if !s.applyConfig(ctx, ordinary, computeConfigHash(ordinary), users) {
+	if s.applyConfig(ctx, ordinary, computeConfigHash(ordinary), users, nil) != configApplyQueued {
 		t.Fatal("ordinary apply rejected")
 	}
 	if got, _ := k.stats(); got != 1 {
@@ -287,7 +287,7 @@ func TestDebouncedStaleSnapshotDroppedAfterSecurityApply(t *testing.T) {
 
 	// The security apply lands while the snapshot is in flight: the
 	// only user is revoked, effective immediately.
-	if !s.applyConfig(ctx, ordinary, computeConfigHash(ordinary), []model.UserSpec{}) {
+	if s.applyConfig(ctx, ordinary, computeConfigHash(ordinary), []model.UserSpec{}, nil) != configApplyApplied {
 		t.Fatal("revocation apply rejected")
 	}
 	if len(s.appliedState.Users) != 0 {
@@ -319,7 +319,7 @@ func TestFirePendingApplyIgnoresStaleTimerEpoch(t *testing.T) {
 	users := []model.UserSpec{{ID: 1, UUID: "uuid-a"}}
 
 	first := &model.NodeSpec{Protocol: "vless", ServerPort: 2101}
-	if !s.applyConfig(ctx, first, computeConfigHash(first), users) {
+	if s.applyConfig(ctx, first, computeConfigHash(first), users, nil) != configApplyQueued {
 		t.Fatal("first ordinary apply rejected")
 	}
 	s.applyMu.Lock()
@@ -327,7 +327,7 @@ func TestFirePendingApplyIgnoresStaleTimerEpoch(t *testing.T) {
 	s.applyMu.Unlock()
 
 	second := &model.NodeSpec{Protocol: "vless", ServerPort: 2102}
-	if !s.applyConfig(ctx, second, computeConfigHash(second), users) {
+	if s.applyConfig(ctx, second, computeConfigHash(second), users, nil) != configApplyQueued {
 		t.Fatal("second ordinary apply rejected")
 	}
 

@@ -53,12 +53,19 @@ func FullPoll(ctx context.Context) context.Context {
 	return context.WithValue(ctx, fullPollKey{}, true)
 }
 
+// IsFullPoll reports whether reconciliation requires an unconditional snapshot.
+func IsFullPoll(ctx context.Context) bool {
+	return ctx.Value(fullPollKey{}) != nil
+}
+
 type Snapshot struct {
 	ConfigRevision, UserRevision *uint64
 	// Commit advances validators for the resources accepted by the service loop.
-	Commit func(configApplied, usersApplied bool)
-	Config *model.NodeSpec
-	Users  []model.UserSpec
+	Commit                    func(configApplied, usersApplied bool)
+	ConfigETag, UserETag      *string
+	CommitConfig, CommitUsers func(applied bool)
+	Config                    *model.NodeSpec
+	Users                     []model.UserSpec
 }
 
 // TrafficBatchMeta is the report envelope of the persistent batch-id

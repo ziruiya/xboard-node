@@ -36,7 +36,7 @@ func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 		defer conn.Close()
 
 		// Send auth.success
-		if err := conn.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+		if err := conn.WriteJSON(wsMessage{Event: "auth.success", Data: json.RawMessage(`{"node_id":1}`)}); err != nil {
 			return
 		}
 
@@ -168,7 +168,7 @@ func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
 		mu.Unlock()
 
 		// Send auth.success
-		conn.WriteJSON(wsMessage{Event: "auth.success"})
+		conn.WriteJSON(wsMessage{Event: "auth.success", Data: json.RawMessage(`{"node_id":1}`)})
 
 		// Close immediately on first connection to trigger reconnect
 		if count == 1 {
