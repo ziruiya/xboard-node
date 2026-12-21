@@ -743,7 +743,7 @@ func (c *Config) validate() error {
 // CheckKernelEnabled is shared by configured and transport-selected kernels.
 func CheckKernelEnabled(kernelType string) error {
 	if kernelType == "xray" {
-		return fmt.Errorf("xray kernel disabled by code gate: fix N1-01, N1-05, N1-06, N1-07 and N1-17 and pass review before enabling xray")
+		return fmt.Errorf("xray kernel disabled by code gate")
 	}
 	return nil
 }

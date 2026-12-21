@@ -1,6 +1,6 @@
 # xboard-node
 
-Node backend for Xboard. Supports `sing-box` / `xray-core` dual kernels.
+Node backend. Supports `sing-box` / `xray-core` dual kernels.
 
 > **Disclaimer**: This project is for educational and learning purposes only.
 
@@ -22,24 +22,15 @@ docker run -d --restart=always --network=host \
   ghcr.io/ziruiya/xboard-node:latest
 ```
 
-### Docker Compose
-
-```bash
-git clone -b compose --depth 1 https://github.com/ziruiya/xboard-node.git
-cd xboard-node
-vim config/config.yml   # set panel.url / token / node_id
-docker compose up -d
-```
-
 ### Installer (Linux systemd)
 
 ```bash
 # Node mode
-curl -fsSL https://raw.githubusercontent.com/ziruiya/xboard-node/dev/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/ziruiya/xboard-node/main/install.sh | \
   sudo bash -s -- --mode node --panel https://panel.example.com --token TOKEN --node-id 1
 
 # Machine mode
-curl -fsSL https://raw.githubusercontent.com/ziruiya/xboard-node/dev/install.sh | \
+curl -fsSL https://raw.githubusercontent.com/ziruiya/xboard-node/main/install.sh | \
   sudo bash -s -- --mode machine --panel https://panel.example.com --token TOKEN --machine-id 1
 
 ## sctl

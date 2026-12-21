@@ -761,7 +761,6 @@ func runUpgrade(args []string) error {
 	// Backup existing binaries
 	backupBinary := defaultBinaryPath + ".bak"
 	backupCLI := defaultCLIPath + ".bak"
-	// Backup existing binaries
 	if fileExists(defaultBinaryPath) {
 		if err := copyFile(defaultBinaryPath, backupBinary); err != nil {
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup binary: %w", err))
@@ -2052,31 +2051,6 @@ func latestInstanceID(instances []*config.Config) (string, error) {
 	// F-N-01-38: an ID computation failure must surface, not turn
 	// into an empty id written to meta.
 	return instances[len(instances)-1].AutoInstanceID()
-}
-
-func regenerateServiceFile() error {
-	unit := fmt.Sprintf(`[Unit]
-Description=Node Backend
-Documentation=https://github.com/ziruiya/xboard-node
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=%s
-EnvironmentFile=-%s
-ExecStart=%s -c %s
-Restart=always
-RestartSec=5
-LimitNOFILE=1048576
-NoNewPrivileges=true
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-`, defaultInstallRoot, defaultCredentialsPath, defaultBinaryPath, defaultConfigPath)
-	return os.WriteFile(serviceFilePath, []byte(unit), 0o644)
 }
 
 func machineIDPtr(cfg *config.Config) *int {
